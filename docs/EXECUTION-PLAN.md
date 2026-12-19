@@ -12,7 +12,7 @@ The edited decision document is the source for all retained behavior. These upda
 - Charm's Bubble Tea v2 (`charm.land/bubbletea/v2`), Bubbles v2 and Lip Gloss v2 for drift review. Use the Elm-style model/update/view loop with a pure plan input and selection output. Check current module versions and minimum Go requirements when adding the UI dependency. ([Bubble Tea](https://github.com/charmbracelet/bubbletea), [Bubbles](https://github.com/charmbracelet/bubbles))
 - Default app data and Brewfile in `~/.local/share/frmnt/`; YAML config in `~/.config/frmnt/config.yml`; state database in `~/.local/state/frmnt/`. Honor explicit paths and XDG overrides. No automatic edits to `~/Brewfile`; import/link it only when explicitly requested. Preserve comments and links on managed manifests.
 - Default backend Malt, whose separate store already exists independently of Homebrew. Honor an existing absolute `MALT_PREFIX` or configured Malt prefix, otherwise use Malt's `/opt/malt`. Optional `backend: brew` uses native Homebrew's standard supported prefix `/opt/homebrew`. A custom Homebrew prefix is an explicit advanced configuration and requires a verified existing backend; no relocated bottle guarantee. Choosing Malt satisfies the default separate-store request without building a third package store. The user may configure each backend separately and switch profiles, with explicit selection and no implicit migration or installation.
-- Support formulae, casks, taps and eventually all supported Bundle ecosystems. Config has per-kind flags (`MANAGE_FORMULAE`, `MANAGE_CASKS`, `MANAGE_TAPS`, `MANAGE_APP_STORE`, `MANAGE_VSCODE`, `MANAGE_GO`, `MANAGE_CARGO`, `MANAGE_NPM`, `MANAGE_UV`, `MANAGE_KREW`, etc.). Formula/cask/tap management enabled initially. Optional ecosystems are disabled unless selected and their backend support is implemented. Disabled/unsupported declarations remain preserved and protected. Enabling an unsupported ecosystem is an explicit validation error, never silent cleanup.
+- Support formulae, casks, taps and eventually all supported Bundle ecosystems. Config has per-kind flags (`MANAGE_FORMULAE`, `MANAGE_CASKS`, `MANAGE_TAPS`, `MANAGE_APP_STORE`, `MANAGE_VSCODE`, `MANAGE_GO`, `MANAGE_CARGO`, `MANAGE_NPM`, `MANAGE_UV`, `MANAGE_KREW`, etc.). Formula/cask/tap management enabled initially. Optional ecosystems are disabled unless selected and their backend support is implemented. Where Malt does not implement a type (including App Store and VS Code), use an explicit separate ecosystem adapter in a later phase, never its implicit Homebrew fallback. Disabled/unsupported declarations remain preserved and protected. Enabling an unsupported ecosystem is an explicit validation error, never silent cleanup.
 - No `brew native` or arbitrary command passthrough. Known read-only native commands use explicit allowlisted mappings. Unsupported managed mutations fail with an explanation and never fall through into Malt's native brew delegation. Native executables remain independently available outside frmnt.
 - `frmnt shim install --name brew|malt` is optional, explicit and idempotent. Install only into frmnt-owned directory and emit shell setup guidance. Existing aliases, Stow files, Malt shim and Homebrew/Malt executables remain untouched. Default direct entrypoint is `frmnt`; with the current Zsh `brew` alias, ordinary PATH precedence alone cannot select our shim. The installation workflow must expose alias precedence and a deliberate per-session opt-in. No overwrite, automatic alias removal or auto-shim activation. Support `frmnt shim uninstall` removing only verified frmnt-owned files. A generated shim invokes absolute frmnt and explicitly selects its intended backend. No chaining through a backend shim.
 - Cache thresholds configurable, default 5 GiB warning and 10 GiB prompt after a safe successful install/update. Calculate only backend-confirmed cache directories. Prompt once per operation on a terminal; noninteractive commands report warning and exit normally. `frmnt gc --cache` explicitly cleans safe targets. Normal orphan collection follows package removal and temporary expiry. Warn and confirm for unexpectedly expanded drift/destructive plans.
@@ -24,9 +24,31 @@ Each snapshot belongs to exactly one backend + resolved prefix. Model package id
 
 Homebrew backend uses explicitly configured native absolute path; on this Mac `/opt/homebrew/bin/brew`. Malt backend uses `/opt/homebrew/bin/malt` (vendor cask executable) or configured absolute path, and explicit `MALT_PREFIX` and `MALT_BREW_PATH=/opt/homebrew/bin/brew`. Malt's unsupported commands can delegate to Homebrew. Accordingly use only Malt-supported commands for the selected operations, never ask Malt to forward `brew info` flags. Avoid `brew` found from PATH. Verify executable identities and recursion before production mutation.
 
-Homebrew uses `info --json=v2 --installed`, `tap`, native dependency/launchd and future explicit targeted uninstall. Installed keg runtime dependencies are preferred. Suppress implicit autoremove/cleanup during managed mutation where supported. Bundle cleanup resets the global trust store and will not be used as a blanket GC primitive. Malt uses `list --json`, `tap --json`, `deps --installed --json` for formula relationships and installed receipt detail as supported. Its local empty prefix currently returns successful empty stdout for package listing; require independent successful typed listings as corroboration if treating this as empty. Unknown cask or formula dependency metadata protects the affected scope. `malt run` may be considered in the exec phase only after its caching and dependency claims are proven. Both adapters must distinguish query failure and missing knowledge from confirmed emptiness.
+Homebrew uses `info --json=v2 --installed`, `tap`, native dependency/launchd and future explicit targeted uninstall. Installed keg runtime dependencies are preferred. Suppress implicit autoremove/cleanup during managed mutation where supported. Bundle cleanup resets the global trust store and will not be used as a blanket GC primitive. Malt uses `list --json`, `tap --json`, and `deps FORMULA --installed --json` for formula relationships and installed receipt detail as supported. A fresh Malt prefix can return successful empty stdout. Malt v0.25.9 also catches some per-section SQLite prepare/step failures and emits empty or partial arrays, including in its quiet list command. Corroborating typed listings helps detect inconsistent observations but cannot establish completeness by itself. Before permitting Malt deletion, independently verify installed receipts and database integrity/read coverage with a read-only, version-aware adapter; surface uncertainty to the planner and block destructive actions when it cannot prove a complete view. Unknown cask or formula dependency metadata protects the affected scope. `malt run` may be considered in the exec phase only after its caching and dependency claims are proven. Both adapters must distinguish query failure and missing knowledge from confirmed emptiness.
 
 Sources: [Homebrew inventory](https://docs.brew.sh/Homebrew-Inventory-and-SBOM), [Bundle](https://docs.brew.sh/Brew-Bundle-and-Brewfile), [Malt](https://github.com/indaco/malt).
+
+## Go package boundaries
+
+```mermaid
+flowchart TD
+    CLI[cmd/frmnt] --> Config[internal/config]
+    CLI --> Reconcile[internal/reconcile]
+    CLI --> UI[internal/tui: Bubble Tea]
+    Reconcile --> Manifest[internal/manifest]
+    Reconcile --> Plan[internal/plan]
+    Reconcile --> State[internal/state]
+    Reconcile --> Backend[internal/backend]
+    Plan --> Model[internal/model]
+    UI --> Model
+    Backend --> Brew[backend/homebrew]
+    Backend --> Malt[backend/malt]
+    Brew --> Runner[internal/command]
+    Malt --> Runner
+    Runner --> Native[Absolute native executables]
+```
+
+`internal/model` is a dependency-neutral contract. Config and commands are pure discovery/direct process primitives; adapters translate backend-specific observations. Manifest, plan and TUI models should be independently testable. A later execution layer is the only code that commits changes. Separate package ownership allows affordable agents to implement and review narrow units without needing the entire project in context.
 
 ## Shared contract and review workflow
 
@@ -52,6 +74,7 @@ All three can be written by affordable, lower-reasoning GPT coding agents indepe
 | 2.2 | Standard Brewfile parser/renderer with source spans | Shared model | Literal DSL entries, multi-line options, comments, CRLF, quoted strings, trust, disabled entries; unsupported Ruby diagnostic blocks cleanup. Never evaluate arbitrary Ruby in status |
 | 2.3 | Atomic manifest target editor | 2.2 | Snapshot/hash conflict, symlink target preservation, same-directory temp rename; fixture only, no Mac Brewfile changes |
 | 2.4 | Pure graph/plan/diff package | Gate 1, 2.2 | Installed closure, known/unknown edges, shared dependencies, zero-root drift, disabled types, stable deterministic plans; no native mutation |
+| 2.4b | Complete-inventory verification contract | Gate 1 | Explicit completeness signal, Malt read-only DB/receipt evidence, Homebrew installed cask receipts and unknown edges, and tests that uncertain inventory cannot authorize removal |
 | 2.5 | CLI plan/status adoption preview | 2.1, 2.4 | Idempotent read-only status, nonzero incomplete data, stable fingerprint, fixture golden JSON and readable text |
 
 Review parser and graph independently, then review read-only integrated status with both actual backends. Unknown data blocks destructive plan eligibility.
