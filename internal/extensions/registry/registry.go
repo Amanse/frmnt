@@ -43,7 +43,7 @@ func (a Adapter) run(ctx context.Context, k model.Kind, args ...string) (model.R
 	return r, nil
 }
 func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, error) {
-	lists := map[model.Kind][]string{"mas": {"list"}, "vscode": {"--list-extensions", "--show-versions"}, "cargo": {"install", "--list"}, "npm": {"list", "--global", "--depth=0", "--json"}, "uv": {"tool", "list"}, "krew": {"krew", "list"}}
+	lists := map[model.Kind][]string{"mas": {"list"}, "vscode": {"--list-extensions", "--show-versions"}, "cargo": {"install", "--list"}, "npm": {"list", "--global", "--depth=0", "--json"}, "uv": {"tool", "list"}, "krew": {"list"}}
 	args, ok := lists[k]
 	if !ok {
 		return nil, fmt.Errorf("unsupported registry %s", k)
@@ -59,11 +59,15 @@ func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, 
 		if err := validate(id); err != nil {
 			return err
 		}
-		if v == "" || strings.ContainsAny(v, " \t\r\n") || seen[n] {
+		if (v == "" && k != "krew") || strings.ContainsAny(v, " \t\r\n") || seen[n] {
 			return fmt.Errorf("invalid or duplicate %s entry %q", k, n)
 		}
 		seen[n] = true
-		out = append(out, model.Package{ID: id, Versions: []string{v}})
+		pkg := model.Package{ID: id}
+		if v != "" {
+			pkg.Versions = []string{v}
+		}
+		out = append(out, pkg)
 		return nil
 	}
 	bad := func() ([]model.Package, error) { return nil, fmt.Errorf("malformed %s inventory", k) }
@@ -87,6 +91,7 @@ func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, 
 	if s == "" {
 		return out, nil
 	}
+	root := false
 	for _, line := range strings.Split(strings.TrimSuffix(string(r.Stdout), "\n"), "\n") {
 		if line == "" {
 			continue
@@ -110,12 +115,13 @@ func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, 
 			}
 		case "cargo":
 			if strings.HasPrefix(line, " ") {
-				if strings.TrimSpace(line) == "" {
+				if !root || !cargoBin.MatchString(line) {
 					return bad()
 				}
 				continue
 			}
 			m := cargoLine.FindStringSubmatch(line)
+			root = m != nil
 			if m == nil {
 				return bad()
 			}
@@ -124,9 +130,13 @@ func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, 
 			}
 		case "uv":
 			if strings.HasPrefix(line, "- ") {
+				if !root || !uvBin.MatchString(line) {
+					return bad()
+				}
 				continue
 			}
 			m := uvLine.FindStringSubmatch(line)
+			root = m != nil
 			if m == nil {
 				return bad()
 			}
@@ -134,14 +144,21 @@ func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, 
 				return nil, e
 			}
 		case "krew":
-			if line == "PLUGIN VERSION" || line == "NAME VERSION" || strings.Fields(line)[0] == "PLUGIN" && len(strings.Fields(line)) == 2 {
-				continue
-			}
 			f := strings.Fields(line)
-			if len(f) != 2 {
+			if len(f) == 0 {
 				return bad()
 			}
-			if e := add(f[0], f[1]); e != nil {
+			if len(f) == 2 && (f[0] == "PLUGIN" || f[0] == "NAME") && f[1] == "VERSION" && len(out) == 0 {
+				continue
+			}
+			if len(f) > 2 {
+				return bad()
+			}
+			v := ""
+			if len(f) == 2 {
+				v = f[1]
+			}
+			if e := add(f[0], v); e != nil {
 				return nil, e
 			}
 		}
@@ -149,6 +166,8 @@ func (a Adapter) Inventory(ctx context.Context, k model.Kind) ([]model.Package, 
 	return out, nil
 }
 
+var cargoBin = regexp.MustCompile(`^    [A-Za-z0-9_+.-]+$`)
+var uvBin = regexp.MustCompile(`^- [A-Za-z0-9_+.-]+$`)
 var masLine = regexp.MustCompile(`^([0-9]+)\s+.+\s+\(([^()[:space:]]+)\)$`)
 var cargoLine = regexp.MustCompile(`^([A-Za-z0-9_-]+) v([^ :]+)(?: \([^)]*\))?:$`)
 var uvLine = regexp.MustCompile(`^([A-Za-z0-9._-]+) v([^ ]+)$`)
@@ -202,7 +221,7 @@ func (a Adapter) mutate(ctx context.Context, id model.ID, op string) error {
 	case "uv":
 		args = []string{"tool", map[string]string{"install": "install", "remove": "uninstall", "upgrade": "upgrade"}[op], n}
 	case "krew":
-		args = []string{"krew", map[string]string{"install": "install", "remove": "uninstall", "upgrade": "upgrade"}[op], n}
+		args = []string{map[string]string{"install": "install", "remove": "uninstall", "upgrade": "upgrade"}[op], n}
 	}
 	if len(args) == 0 {
 		return fmt.Errorf("unsupported operation %s", op)

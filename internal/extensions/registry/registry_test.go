@@ -29,7 +29,7 @@ func TestAdapters(t *testing.T) {
 		{"cargo", "ripgrep", "ripgrep v1.2:\n    rg\n", []string{"install", "ripgrep"}, []string{"uninstall", "ripgrep"}, []string{"install", "ripgrep", "--force"}},
 		{"npm", "@scope/pkg", `{"dependencies":{"@scope/pkg":{"version":"1.2"}}}`, []string{"install", "--global", "@scope/pkg"}, []string{"uninstall", "--global", "@scope/pkg"}, []string{"update", "--global", "@scope/pkg"}},
 		{"uv", "ruff", "ruff v1.2\n- ruff\n", []string{"tool", "install", "ruff"}, []string{"tool", "uninstall", "ruff"}, []string{"tool", "upgrade", "ruff"}},
-		{"krew", "ctx", "PLUGIN VERSION\nctx v1.2\n", []string{"krew", "install", "ctx"}, []string{"krew", "uninstall", "ctx"}, []string{"krew", "upgrade", "ctx"}},
+		{"krew", "ctx", "PLUGIN VERSION\nctx v1.2\n", []string{"install", "ctx"}, []string{"uninstall", "ctx"}, []string{"upgrade", "ctx"}},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.k), func(t *testing.T) {
@@ -71,5 +71,24 @@ func TestProtection(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatal(f.calls)
+	}
+}
+
+func TestContinuationValidation(t *testing.T) {
+	for _, tc := range []struct {
+		k     model.Kind
+		s     string
+		valid bool
+	}{
+		{"krew", "ctx\n", true}, {"krew", "ctx v1.0\n", true}, {"krew", "ctx\n   \nother", false},
+		{"cargo", "    binary\n", false}, {"cargo", "crate v1.0:\n    binary\n", true}, {"cargo", "crate v1.0:\n    !!!\n", false},
+		{"uv", "- binary\n", false}, {"uv", "ruff v1.0\n- ruff\n", true}, {"uv", "ruff v1.0\n- !!!\n", false},
+	} {
+		f := &fake{out: tc.s}
+		a := Adapter{Runner: f, Tools: map[model.Kind]string{tc.k: "/tool"}}
+		_, err := a.Inventory(context.Background(), tc.k)
+		if (err == nil) != tc.valid {
+			t.Errorf("%s %q: %v", tc.k, tc.s, err)
+		}
 	}
 }
