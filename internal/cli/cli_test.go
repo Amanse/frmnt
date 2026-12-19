@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"frmnt/internal/config"
+	"frmnt/internal/manifest"
 	"frmnt/internal/model"
 	"os"
 	"path/filepath"
@@ -45,5 +47,27 @@ func TestShimFreshConfiguration(t *testing.T) {
 	}
 	if _, e := os.Stat(p); !os.IsNotExist(e) {
 		t.Fatal(e)
+	}
+}
+
+type aliasRunner struct{}
+
+func (aliasRunner) Run(context.Context, model.Command) (model.Result, error) {
+	return model.Result{Stdout: []byte(`{"formulae":[{"full_name":"python@3"}],"casks":[]}`)}, nil
+}
+func TestProjectFormulaAliasRoots(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	doc, err := manifest.Parse([]byte("brew 'python'\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := App{Runner: aliasRunner{}}
+	roots, err := a.projectFormulaRoots(context.Background(), cfg, model.Snapshot{}, doc)
+	if err != nil || !reflect.DeepEqual(roots, []model.ID{{Kind: model.Formula, Name: "python@3"}}) {
+		t.Fatalf("%v %v", roots, err)
 	}
 }
