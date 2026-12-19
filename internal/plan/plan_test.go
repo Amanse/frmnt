@@ -158,3 +158,39 @@ func TestClearRemovesEverythingIgnoringPins(t *testing.T) {
 	checkIDs(t, p3.Remove, a, c)
 	checkIDs(t, p3.Retained, b)
 }
+
+func TestClearOrdersDependenciesHandlesCyclesAndUnsupportedKinds(t *testing.T) {
+	dep, a, c := f("dep"), f("a"), f("c")
+	tp := tap("owner/repo")
+	npm := model.ID{Kind: "npm", Name: "@scope/pkg"}
+	cycleA, cycleB := f("cycle-a"), f("cycle-b")
+	p, err := Clear(snapshot(pkg(a, dep), pkg(dep), pkg(tp), pkg(cycleA, cycleB), pkg(cycleB, cycleA), pkg(c), pkg(npm)), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs(t, p.Remove, a, c, dep, tp, cycleA, cycleB)
+	if len(p.Blocked) != 0 {
+		t.Fatalf("blocked: %+v", p.Blocked)
+	}
+	checkIDs(t, p.Retained, npm)
+	if p.Retained[0].Reason != "unsupported kind" {
+		t.Fatalf("reason: %+v", p.Retained)
+	}
+	// Active protection extends through the dependency closure.
+	protected, err := Clear(snapshot(pkg(a, dep), pkg(dep), pkg(c)), []model.ID{a})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs(t, protected.Remove, c)
+	checkIDs(t, protected.Retained, a, dep)
+}
+
+func TestClearRejectsMalformedInventory(t *testing.T) {
+	a := f("a")
+	if _, err := Clear(snapshot(pkg(a), pkg(a)), nil); err == nil {
+		t.Fatal("duplicate inventory accepted")
+	}
+	if _, err := Clear(snapshot(pkg(a)), []model.ID{{Kind: model.Formula, Name: "--bad"}}); err == nil {
+		t.Fatal("invalid protection accepted")
+	}
+}

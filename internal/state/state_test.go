@@ -161,3 +161,27 @@ func TestScopeKey(t *testing.T) {
 		t.Fatal("invalid key")
 	}
 }
+
+func TestRetainedLeasePersistsAndLegacyShapeLoads(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	if err := s.Update(ctx, testScope, func(d *Data) error {
+		d.Leases = []Lease{{Token: "retained", IDs: []model.ID{testID}, PID: 123, ProcessStart: "start", Started: fixedTime, Retained: true}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Load(ctx, testScope)
+	if err != nil || len(d.Leases) != 1 || !d.Leases[0].Retained {
+		t.Fatalf("retained flag lost: %+v %v", d, err)
+	}
+	// Older payloads written before Retained existed must still load.
+	legacy := `{"Managed":null,"Exempt":null,"Claims":null,"Leases":[{"Token":"old","IDs":[{"kind":"formula","name":"git"}],"PID":9,"ProcessStart":"start","Started":"2026-01-02T03:04:05Z"}],"Projects":null}`
+	if _, err := s.db.Exec("UPDATE state SET payload=? WHERE scope=?", []byte(legacy), testScope.Key()); err != nil {
+		t.Fatal(err)
+	}
+	d, err = s.Load(ctx, testScope)
+	if err != nil || len(d.Leases) != 1 || d.Leases[0].Retained {
+		t.Fatalf("legacy lease failed: %+v %v", d, err)
+	}
+}

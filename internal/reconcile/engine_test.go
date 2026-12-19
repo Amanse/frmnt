@@ -491,3 +491,100 @@ func TestClearIgnoresClaimsAndPins(t *testing.T) {
 		t.Fatalf("%+v %v calls=%v", r, err, f.calls)
 	}
 }
+
+func TestClearWorksWithMissingManifest(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a := formula("cowsay")
+	f.snapshot.Packages = []model.Package{packageOf(a)}
+	if err := os.Remove(e.Config.Paths.Brewfile); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }})
+	if err != nil || len(r.Removed) != 1 || has(f.snapshot, a) {
+		t.Fatalf("%+v %v calls=%v", r, err, f.calls)
+	}
+}
+
+func TestClearPrunesClaimsAndLeasesForRemovedPackages(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a, b := formula("cowsay"), formula("other")
+	f.snapshot.Packages = []model.Package{packageOf(a), packageOf(b)}
+	token, err := e.Reserve(ctx, []model.ID{a}, 4242, "old-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RetainLease(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		return db.Update(ctx, s, func(d *state.Data) error {
+			d.Claims = []state.Claim{{ID: a, Expires: e.now().Add(time.Hour)}, {ID: b, Expires: e.now().Add(time.Hour)}}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Leases) != 0 || len(d.Claims) != 0 {
+		t.Fatalf("dangling protection: %+v %v", d, err)
+	}
+}
+
+func TestLeaseCheckErrorIsConservativelyActive(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a := formula("go")
+	f.snapshot.Packages = []model.Package{packageOf(a)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return false, errors.New("ps unavailable") }
+	if _, err := e.Reserve(ctx, []model.ID{a}, 100, "start"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{a}}); err == nil || !strings.Contains(err.Error(), "active execution lease") {
+		t.Fatalf("erroring lease check did not protect package: %v", err)
+	}
+	r, err := e.Preview(ctx, Request{Kind: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, action := range r.Plan.Retained {
+		if action.ID == a && action.Reason == "protected" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("erroring lease check lost protection in preview: %+v", r.Plan)
+	}
+}
+
+func TestActiveLeaseDefersOverlappingRemoval(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a := formula("go")
+	f.snapshot.Packages = []model.Package{packageOf(a)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	if _, err := e.Reserve(ctx, []model.ID{a}, 100, "active"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.Run(ctx, Request{Kind: "uninstall", Remove: []model.ID{a}})
+	if err != nil {
+		t.Fatalf("leased removal should be deferred, not fail: %v", err)
+	}
+	if len(f.calls) != 0 || !has(f.snapshot, a) || len(r.Removed) != 0 {
+		t.Fatalf("calls=%v package=%t removed=%v", f.calls, has(f.snapshot, a), r.Removed)
+	}
+	found := false
+	for _, action := range r.Plan.Retained {
+		if action.ID == a && action.Reason == "protected" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("leased removal not reported as protected: %+v", r.Plan)
+	}
+}

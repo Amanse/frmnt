@@ -97,13 +97,18 @@ func ensureFrmntStore(cfg config.Config) error {
 		return err
 	}
 	dst := filepath.Join(prefix, "bin", "brew")
-	if old, err := os.ReadFile(dst); err == nil && bytes.Equal(old, script) {
-		if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0 {
+	if info, err := os.Lstat(dst); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("frmnt store brew entrypoint must not be a symlink: %s", dst)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("frmnt store brew entrypoint is not a regular file: %s", dst)
+		}
+		if old, readErr := os.ReadFile(dst); readErr == nil && bytes.Equal(old, script) && info.Mode().Perm()&0111 != 0 {
 			return nil
 		}
-	}
-	if info, err := os.Lstat(dst); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("frmnt store brew entrypoint must not be a symlink: %s", dst)
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".brew-*")
 	if err != nil {
@@ -168,7 +173,7 @@ func cleanupStoreClone(prefix string) error {
 	return os.MkdirAll(filepath.Join(libraryDir, "Taps"), 0700)
 }
 
-// storeCloneCheckout reports whether the store root contains the Homebrew// storeCloneCheckout reports whether the store root contains the Homebrew
+// storeCloneCheckout reports whether the store root contains the Homebrew
 // repository checkout created by an accidental `brew update`, rather than the
 // intended shared-library store layout.
 func storeCloneCheckout(prefix string) bool {

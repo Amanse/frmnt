@@ -427,3 +427,47 @@ func TestAdapterStreamsMutationOutputIntoCtxObserver(t *testing.T) {
 		t.Fatalf("lines %q", lines)
 	}
 }
+
+func TestStreamableMutationVerbs(t *testing.T) {
+	for _, args := range [][]string{{"install", "--formula", "x"}, {"uninstall", "--formula", "x"}, {"upgrade", "--cask", "x"}, {"update"}, {"cleanup"}} {
+		if !streamable(args) {
+			t.Fatalf("expected streamable: %v", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"tap"}, {"trust", "--json=v1", "--formula"}, {"info", "--json=v2", "--installed"}, {"list", "--formula"}, {"--prefix"}} {
+		if streamable(args) {
+			t.Fatalf("expected quiet: %v", args)
+		}
+	}
+}
+
+func TestAdapterStreamsOnlyMutationVerbs(t *testing.T) {
+	c, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Backend = model.Homebrew
+	f := &streamingFake{lines: []string{"mutation output"}}
+	a := Adapter{Config: c, Runner: f}
+	var lines []string
+	ctx := progress.WithObserver(context.Background(), func(ev progress.Event) {
+		if ev.Line != "" {
+			lines = append(lines, ev.Line)
+		}
+	})
+	if _, err := a.run(ctx, "tap"); err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 0 {
+		t.Fatalf("non-mutation command streamed: %q", lines)
+	}
+	if _, err := a.run(ctx, "install", "--formula", "thing"); err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 1 || lines[0] != "mutation output" {
+		t.Fatalf("mutation output not streamed: %q", lines)
+	}
+	if len(f.calls) != 2 {
+		t.Fatalf("calls: %+v", f.calls)
+	}
+}

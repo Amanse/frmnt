@@ -171,7 +171,11 @@ func TestProjectStoreConfig(t *testing.T) {
 		{"backend: brew\nproject_store: brew\n", "must differ"},
 		{"backend: malt\nproject_store: malt\n", "must differ"},
 		{"backend: brew\nproject_store: other\n", "project_store"},
+		{"backend: brew\nproject_store: Frmnt\n", "project_store"},
 		{"backend: brew\npaths:\n  data: /same\n  store: /same\n", "distinct"},
+		{"backend: brew\npaths:\n  store: /same\n  state: /same\n", "distinct"},
+		{"backend: brew\npaths:\n  store: relative\n", "absolute"},
+		{"backend: brew\npaths:\n  store: null\n", "paths.store"},
 	} {
 		write(tc.yaml)
 		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.contains) {

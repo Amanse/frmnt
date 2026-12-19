@@ -10,7 +10,7 @@ import (
 
 func TestSaveBackendPreservesConfig(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "config.yml")
-	original := "# user config\nbackend: malt # chosen\nMANAGE_CASKS: false\ncache:\n  warn_gib: 8\n  prompt_gib: 12\n"
+	original := "# user config\nbackend: malt # chosen\nproject_store: frmnt\npaths:\n  store: /custom/store\nMANAGE_CASKS: false\ncache:\n  warn_gib: 8\n  prompt_gib: 12\n"
 	if err := os.WriteFile(p, []byte(original), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -18,7 +18,7 @@ func TestSaveBackendPreservesConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, err := Load(p)
-	if err != nil || cfg.Backend != model.Homebrew || cfg.Manage.Casks || cfg.Cache.WarnGiB != 8 {
+	if err != nil || cfg.Backend != model.Homebrew || cfg.Manage.Casks || cfg.Cache.WarnGiB != 8 || cfg.ProjectStore != "frmnt" || cfg.Paths.Store != "/custom/store" {
 		t.Fatalf("%+v %v", cfg, err)
 	}
 	b, _ := os.ReadFile(p)

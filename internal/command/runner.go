@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -77,8 +78,16 @@ func run(ctx context.Context, spec model.Command, onLine func(string)) (model.Re
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 	} else {
-		outStream := &lineStream{onLine: onLine}
-		errStream := &lineStream{onLine: onLine}
+		// Serialize callbacks because stdout and stderr are copied by
+		// separate goroutines.
+		var mu sync.Mutex
+		callback := func(line string) {
+			mu.Lock()
+			defer mu.Unlock()
+			onLine(line)
+		}
+		outStream := &lineStream{onLine: callback}
+		errStream := &lineStream{onLine: callback}
 		streams = []*lineStream{outStream, errStream}
 		cmd.Stdout = io.MultiWriter(&stdout, outStream)
 		cmd.Stderr = io.MultiWriter(&stderr, errStream)

@@ -28,6 +28,10 @@ func TestProcess(t *testing.T) {
 	case "lines":
 		fmt.Fprint(os.Stdout, "first\nsecond\rthird\npartial")
 		os.Exit(0)
+	case "mixed":
+		fmt.Fprint(os.Stdout, "out1\nout2")
+		fmt.Fprint(os.Stderr, "err1\nerr2\n")
+		os.Exit(0)
 	case "wait":
 		time.Sleep(10 * time.Second)
 		os.Exit(0)
@@ -111,5 +115,27 @@ func TestExecRunnerStreamsLines(t *testing.T) {
 	want := []string{"first", "second", "third", "partial"}
 	if strings.Join(lines, "|") != strings.Join(want, "|") {
 		t.Fatalf("streamed %q, want %q", lines, want)
+	}
+}
+
+func TestExecRunnerStreamsStdoutAndStderr(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := model.Command{Executable: exe, Args: []string{"-test.run=^TestProcess$"}, Env: map[string]string{"FRMNT_TEST_CHILD": "1", "FRMNT_TEST_MODE": "mixed"}}
+	var lines []string
+	result, err := ExecRunner{}.RunStream(context.Background(), spec, func(line string) { lines = append(lines, line) })
+	if err != nil || string(result.Stdout) != "out1\nout2" || string(result.Stderr) != "err1\nerr2\n" {
+		t.Fatalf("%q %q %v", result.Stdout, result.Stderr, err)
+	}
+	want := map[string]bool{"out1": true, "out2": true, "err1": true, "err2": true}
+	if len(lines) != len(want) {
+		t.Fatalf("streamed lines %q, want %v", lines, want)
+	}
+	for _, line := range lines {
+		if !want[line] {
+			t.Fatalf("unexpected streamed line %q in %q", line, lines)
+		}
 	}
 }
