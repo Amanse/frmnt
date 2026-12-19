@@ -100,9 +100,9 @@ func Resolve(s model.Snapshot, roots []model.ID, command string, ambientPath str
 				return d, fmt.Errorf("invalid directory %s", path)
 			}
 			if i == 0 {
-				d.bin = path
+				d.bin = actual
 			} else {
-				d.sbin = path
+				d.sbin = actual
 			}
 		}
 		return d, nil
@@ -159,7 +159,7 @@ func Resolve(s model.Snapshot, roots []model.ID, command string, ambientPath str
 			candidate := filepath.Join(dir, command)
 			actual, e := filepath.EvalSymlinks(candidate)
 			if e == nil && within(d.keg, actual) && executable(candidate) {
-				return candidate
+				return actual
 			}
 		}
 		return ""

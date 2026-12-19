@@ -45,10 +45,10 @@ func TestResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if exe != filepath.Join(s.Prefix, "opt", "one", "bin", "one") {
+	if exe != filepath.Join(s.Prefix, "Cellar", "one", "1.0", "bin", "one") {
 		t.Fatal(exe)
 	}
-	want := strings.Join([]string{filepath.Join(s.Prefix, "opt", "one", "bin"), filepath.Join(s.Prefix, "opt", "two", "bin"), filepath.Join(s.Prefix, "opt", "dep", "bin"), "/usr/bin:/bin"}, ":")
+	want := strings.Join([]string{filepath.Join(s.Prefix, "Cellar", "one", "1.0", "bin"), filepath.Join(s.Prefix, "Cellar", "two", "1.0", "bin"), filepath.Join(s.Prefix, "Cellar", "dep", "1.0", "bin"), "/usr/bin:/bin"}, ":")
 	if path != want {
 		t.Fatalf("%s != %s", path, want)
 	}
@@ -103,5 +103,23 @@ func TestRun(t *testing.T) {
 	cancel()
 	if _, err = Run(ctx, "/bin/sh", "", nil, nil, nil, nil); err == nil {
 		t.Fatal("expected cancellation")
+	}
+}
+
+func TestRetargetOptDoesNotChangeResolvedCommand(t *testing.T) {
+	s, ids := fixture(t)
+	exe, path, err := Resolve(s, ids[:1], "one", "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := filepath.Join(s.Prefix, "opt", "one")
+	if err := os.Remove(opt); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(s.Prefix, "Cellar", "two", "1.0"), opt); err != nil {
+		t.Fatal(err)
+	}
+	if exe != filepath.Join(s.Prefix, "Cellar", "one", "1.0", "bin", "one") || strings.Contains(path, opt) {
+		t.Fatalf("unrestricted resolution: %s %s", exe, path)
 	}
 }
