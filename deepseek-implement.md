@@ -11,7 +11,7 @@ This file tracks every implementation change made on this branch so the work can
 - `1423825` — Add frmnt project Brewfile and report project manifest in results.
 - `a9b76a3` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
 - `0c3349f` — Add terminal colors, clearer status formatting, and live install progress bar with last native output line.
-- `5222fe0` — Mark retained leases so they are not auto-reaped after uncertain executions, and name the interactive TTY retention reason.
+- `cfe8359` — Mark retained leases so they are not auto-reaped after uncertain executions, and name the interactive TTY retention reason.
 - `e87b296` — Reap stale execution leases and scope lease conflicts to protected package changes.
 
 ## Implemented details
