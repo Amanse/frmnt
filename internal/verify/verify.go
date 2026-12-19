@@ -126,20 +126,18 @@ func (v Verifier) Verify(ctx context.Context, snapshot model.Snapshot) (model.Sn
 						deps[id] = true
 					}
 				}
-				if wasComplete {
-					actual := map[model.ID]bool{}
-					for _, id := range observed {
-						actual[id] = true
-					}
-					if len(actual) != len(deps) {
+				actual := map[model.ID]bool{}
+				for _, id := range observed {
+					actual[id] = true
+				}
+				if wasComplete && len(actual) != len(deps) {
+					p.DependenciesComplete = false
+				}
+				for id := range actual {
+					if !deps[id] {
 						p.DependenciesComplete = false
-					}
-					for id := range actual {
-						if !deps[id] {
-							p.DependenciesComplete = false
-							if seen[id] {
-								p.Dependencies = append(p.Dependencies, id)
-							}
+						if seen[id] {
+							p.Dependencies = append(p.Dependencies, id)
 						}
 					}
 				}

@@ -328,3 +328,15 @@ func TestBrewReceiptIdentityAndEdges(t *testing.T) {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
+
+func TestBrewPartialPositiveDependency(t *testing.T) {
+	root, v, s := brewFixture(t)
+	put(t, filepath.Join(root, "Cellar", "other", "1", "INSTALL_RECEIPT.json"), `{"source":{"tap":"homebrew/core","versions":{"stable":"1"}},"runtime_dependencies":[]}`, 0644)
+	s.Packages = append(s.Packages, model.Package{ID: model.ID{Kind: model.Formula, Name: "other"}, Versions: []string{"1"}})
+	s.Packages[0].DependenciesComplete = false
+	s.Packages[0].Dependencies = []model.ID{{Kind: model.Formula, Name: "other"}}
+	out, err := v.Verify(context.Background(), s)
+	if err != nil || !out.Verified || out.Packages[0].DependenciesComplete || !reflect.DeepEqual(out.Packages[0].Dependencies, s.Packages[0].Dependencies) {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
