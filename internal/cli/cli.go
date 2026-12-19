@@ -312,7 +312,9 @@ func (a App) render(o options, report statusReport) int {
 	fmt.Fprintf(a.Out, " • inventory verified: %t\n", report.Inventory.Verified)
 	if other := report.OtherBackend; other != nil {
 		if other.Error != "" {
-			fmt.Fprintf(a.Out, "Other backend %s: unavailable (%s)\n", other.Backend, other.Error)
+			if o.Verbose {
+				fmt.Fprintf(a.Out, "Other backend %s: unavailable (%s)\n", other.Backend, other.Error)
+			}
 		} else {
 			fmt.Fprintf(a.Out, "Other backend %s (%s): %d installed entries\n", other.Backend, other.Prefix, other.Installed)
 			if len(report.Inventory.Packages) == 0 && other.Installed > 0 && other.Verified {

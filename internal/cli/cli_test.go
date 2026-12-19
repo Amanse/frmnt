@@ -107,13 +107,14 @@ func TestRenderHidesRetainedAndGroupsWarnings(t *testing.T) {
 			"installed dependency metadata unavailable for cask beta",
 			"installed dependency metadata unavailable for cask gamma",
 		}},
-		Plan: &plan.Plan{Retained: []plan.Action{{ID: id, Reason: "desired"}}},
+		Plan:         &plan.Plan{Retained: []plan.Action{{ID: id, Reason: "desired"}}},
+		OtherBackend: &backendSummary{Backend: model.Malt, Error: "lstat /opt/malt: no such file or directory"},
 	}
 	if code := a.render(options{}, report); code != 0 {
 		t.Fatal(code)
 	}
 	text := out.String()
-	if strings.Contains(text, "huge-dependency") || !strings.Contains(text, "Retained: 1 packages") {
+	if strings.Contains(text, "huge-dependency") || strings.Contains(text, "Other backend") || !strings.Contains(text, "Retained: 1 packages") {
 		t.Fatal(text)
 	}
 	if strings.Contains(errOut.String(), "gamma") || !strings.Contains(errOut.String(), "3 packages") {
@@ -124,7 +125,7 @@ func TestRenderHidesRetainedAndGroupsWarnings(t *testing.T) {
 	if code := a.render(options{Verbose: true}, report); code != 0 {
 		t.Fatal(code)
 	}
-	if !strings.Contains(out.String(), "huge-dependency") || !strings.Contains(errOut.String(), "gamma") {
+	if !strings.Contains(out.String(), "huge-dependency") || !strings.Contains(out.String(), "Other backend malt: unavailable") || !strings.Contains(errOut.String(), "gamma") {
 		t.Fatal(out.String(), errOut.String())
 	}
 }
