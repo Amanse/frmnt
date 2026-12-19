@@ -160,6 +160,45 @@ func parseListing(data []byte, kind model.Kind) ([]model.Package, error) {
 			}
 			out = append(out, p...)
 		}
+		// Malt independently emits legacy arrays. They must agree with the
+		// installed array, including when the latter is empty.
+		for _, k := range []model.Kind{model.Formula, model.Cask} {
+			if kind != "" && kind != k {
+				continue
+			}
+			raw := l.Formulae
+			if k == model.Cask {
+				raw = l.Casks
+			}
+			legacy, err := decodeRows(raw, k)
+			if err != nil {
+				return nil, err
+			}
+			current := make(map[string]model.Package)
+			for _, p := range out {
+				if p.ID.Kind != k {
+					continue
+				}
+				name := p.ID.Name[strings.LastIndex(p.ID.Name, "/")+1:]
+				if _, exists := current[name]; exists {
+					return nil, fmt.Errorf("duplicate installed %s %q", k, name)
+				}
+				current[name] = p
+			}
+			for _, p := range legacy {
+				name := p.ID.Name[strings.LastIndex(p.ID.Name, "/")+1:]
+				match, ok := current[name]
+				if !ok || (strings.Contains(match.ID.Name, "/") && strings.Contains(p.ID.Name, "/") && match.ID.Name != p.ID.Name) ||
+					strings.Join(match.Versions, "\x00") != strings.Join(p.Versions, "\x00") ||
+					(match.Pinned != nil && p.Pinned != nil && *match.Pinned != *p.Pinned) {
+					return nil, fmt.Errorf("%s installed and legacy listings disagree for %q", k, name)
+				}
+				delete(current, name)
+			}
+			if len(current) != 0 {
+				return nil, fmt.Errorf("%s legacy listing missing installed entries", k)
+			}
+		}
 		return out, nil
 	}
 	// Older output may contain only the separate legacy arrays.
@@ -252,7 +291,7 @@ func (r *Reader) verifyNames(ctx context.Context, packages []model.Package) erro
 
 // Malt's installed rows omit tap attribution. Its supported --tap filter
 // supplies attribution for registered taps without querying Homebrew.
-func (r *Reader) attribute(ctx context.Context, packages []model.Package, taps []model.Package) error {
+func (r *Reader) attribute(ctx context.Context, packages []model.Package, taps []model.Package, proven map[model.ID]bool) error {
 	claimed := map[model.ID]string{}
 	for _, tap := range taps {
 		data, err := r.run(ctx, "list", "--tap", tap.ID.Name, "--json")
@@ -295,6 +334,7 @@ func (r *Reader) attribute(ctx context.Context, packages []model.Package, taps [
 				return fmt.Errorf("conflicting tap attribution for %s", p.ID.Name)
 			}
 			p.ID.Name = name
+			proven[p.ID] = true
 			found[key] = true
 		}
 	}
@@ -394,7 +434,13 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 	if err := r.verifyNames(ctx, packages); err != nil {
 		return s, err
 	}
-	if err := r.attribute(ctx, packages, taps); err != nil {
+	proven := make(map[model.ID]bool)
+	for _, p := range packages {
+		if strings.Contains(p.ID.Name, "/") {
+			proven[p.ID] = true
+		}
+	}
+	if err := r.attribute(ctx, packages, taps, proven); err != nil {
 		return s, err
 	}
 	packages = append(packages, taps...)
@@ -415,6 +461,9 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 	}
 	for i := range packages {
 		p := &packages[i]
+		if p.ID.Kind != model.Tap && !proven[p.ID] {
+			s.Warnings = append(s.Warnings, "Unknown tap provenance for "+string(p.ID.Kind)+": "+p.ID.Name)
+		}
 		switch p.ID.Kind {
 		case model.Formula:
 			// Malt's database lookup uses the bare keg name, even for

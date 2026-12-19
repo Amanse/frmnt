@@ -137,7 +137,7 @@ func TestFailedQueriesAndAmbiguousDependencies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Warnings) != 4 {
+	if len(s.Warnings) != 5 {
 		t.Fatalf("%+v", s)
 	}
 	for _, c := range f.calls {
@@ -177,7 +177,7 @@ func TestTapWithoutInstallationDatabase(t *testing.T) {
 	if err != nil || len(s.Packages) != 1 || s.Packages[0].ID != (model.ID{Kind: model.Tap, Name: "acme/tools"}) {
 		t.Fatalf("%+v %v", s, err)
 	}
-	f.outputs["list --json"] = `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}]}`
+	f.outputs["list --json"] = `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}],"formulae":[{"name":"foo","version":"1","pinned":false}],"casks":[]}`
 	_, err = makeReader(t, f).Inventory(context.Background())
 	if err == nil {
 		t.Fatal("accepted empty filtered output with installed packages")
@@ -186,11 +186,40 @@ func TestTapWithoutInstallationDatabase(t *testing.T) {
 
 func TestDependencyQueryFailureRemainsIncomplete(t *testing.T) {
 	f := &fake{outputs: map[string]string{
-		"list --json": `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}]}`,
+		"list --json": `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}],"formulae":[{"name":"foo","version":"1","pinned":false}],"casks":[]}`,
 		"tap --json":  "[]",
 	}, failures: map[string]error{"deps foo --installed --json": errors.New("failed")}}
 	s, err := makeReader(t, f).Inventory(context.Background())
 	if err != nil || len(s.Packages) != 1 || s.Packages[0].DependenciesComplete {
 		t.Fatalf("%+v %v", s, err)
+	}
+}
+
+func TestInstalledLegacyDisagreement(t *testing.T) {
+	for _, data := range []string{
+		`{"installed":[],"formulae":[{"name":"foo","version":"1"}],"casks":[]}`,
+		`{"installed":[{"name":"foo","type":"formula","version":"1","pinned":true}],"formulae":[{"name":"foo","version":"1","pinned":false}],"casks":[]}`,
+		`{"installed":[{"name":"foo","type":"formula","version":"1"}],"formulae":[{"name":"foo","version":"2"}],"casks":[]}`,
+		`{"installed":[],"formulae":[]}`,
+		`{"installed":[],"formulae":[],"casks":null}`,
+		`{"installed":[{"name":"foo","type":"cask","version":"1"}],"formulae":[],"casks":[]}`,
+	} {
+		if _, err := parseListing([]byte(data), ""); err == nil {
+			t.Errorf("accepted contradictory listing %s", data)
+		}
+	}
+}
+func TestUnknownTapProvenance(t *testing.T) {
+	f := &fake{outputs: map[string]string{
+		"list --json":                 `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}],"formulae":[{"name":"foo","version":"1","pinned":false}],"casks":[]}`,
+		"tap --json":                  "[]",
+		"deps foo --installed --json": `[{"formula":"foo","depends_on":[]}]`,
+	}}
+	s, err := makeReader(t, f).Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(s.Warnings, "\n"), "Unknown tap provenance for formula: foo") {
+		t.Fatalf("%+v", s)
 	}
 }
