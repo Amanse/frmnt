@@ -413,6 +413,11 @@ func Parse(source []byte) (Document, error) {
 			}
 			id.Name = strconv.FormatInt(n, 10)
 		}
+		canonical, canonicalErr := model.Canonical(id)
+		if canonicalErr != nil {
+			return Document{}, fmt.Errorf("line %d: %w", line, canonicalErr)
+		}
+		id = canonical
 		if trusted, ok := opts["trusted"]; ok {
 			if _, valid := trusted.(bool); !valid {
 				return Document{}, fmt.Errorf("line %d: trusted must be a boolean", line)
@@ -466,30 +471,12 @@ func Load(path string) (Document, error) {
 // normalize mirrors Bundle's case and tap-prefix normalization while retaining
 // non-core qualifiers so distinct third-party roots remain distinct.
 func normalize(id model.ID) model.ID {
-	switch id.Kind {
-	case model.Formula, model.Cask, model.Tap:
-		id.Name = strings.ToLower(id.Name)
-	default:
-		return id
+	if n, err := model.Canonical(id); err == nil {
+		return n
 	}
-	parts := strings.Split(id.Name, "/")
-	if id.Kind == model.Tap && len(parts) == 2 {
-		parts[1] = strings.TrimPrefix(parts[1], "homebrew-")
-	}
-	if (id.Kind == model.Formula || id.Kind == model.Cask) && len(parts) == 3 {
-		parts[1] = strings.TrimPrefix(parts[1], "homebrew-")
-		if id.Kind == model.Formula && ((parts[0] == "homebrew" && (parts[1] == "core" || parts[1] == "homebrew")) || (parts[0] == "linuxbrew" && parts[1] == "core")) {
-			id.Name = parts[2]
-			return id
-		}
-		if id.Kind == model.Cask && parts[0] == "homebrew" && parts[1] == "cask" {
-			id.Name = parts[2]
-			return id
-		}
-	}
-	id.Name = strings.Join(parts, "/")
 	return id
 }
+
 func directive(k model.Kind) (string, bool) {
 	for name, kind := range kinds {
 		if kind == k {
@@ -501,7 +488,7 @@ func directive(k model.Kind) (string, bool) {
 func (d Document) Add(id model.ID) ([]byte, error) {
 	id = normalize(id)
 	name, ok := directive(id.Kind)
-	if !ok || !validName(id.Name) {
+	if !ok || !validName(id.Name) || !model.IsCanonical(id) {
 		return nil, fmt.Errorf("invalid manifest ID %v", id)
 	}
 	for _, e := range d.Entries {
@@ -530,7 +517,7 @@ func (d Document) Add(id model.ID) ([]byte, error) {
 }
 func (d Document) Remove(id model.ID) ([]byte, error) {
 	id = normalize(id)
-	if _, ok := directive(id.Kind); !ok || !validName(id.Name) {
+	if _, ok := directive(id.Kind); !ok || !validName(id.Name) || !model.IsCanonical(id) {
 		return nil, fmt.Errorf("invalid manifest ID %v", id)
 	}
 	out := bytes.Clone(d.Source)

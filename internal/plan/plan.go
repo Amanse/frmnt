@@ -3,7 +3,6 @@ package plan
 
 import (
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -33,46 +32,8 @@ type Plan struct {
 	Blocked  []Action `json:"blocked"`
 }
 
-var kindPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
-var componentPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+_.@-]*$`)
-var ecosystemPattern = regexp.MustCompile(`^[A-Za-z0-9_@][A-Za-z0-9+_.@/-]*$`)
+func valid(id model.ID) bool { return model.IsCanonical(id) }
 
-func valid(id model.ID) bool {
-	if !kindPattern.MatchString(string(id.Kind)) {
-		return false
-	}
-	parts := strings.Split(id.Name, "/")
-	switch id.Kind {
-	case model.Formula, model.Cask:
-		if len(parts) != 1 && len(parts) != 3 {
-			return false
-		}
-		for _, p := range parts {
-			if !componentPattern.MatchString(p) {
-				return false
-			}
-		}
-	case model.Tap:
-		if len(parts) != 2 {
-			return false
-		}
-		for _, p := range parts {
-			if !componentPattern.MatchString(p) {
-				return false
-			}
-		}
-	default:
-		if !ecosystemPattern.MatchString(id.Name) {
-			return false
-		}
-		for _, p := range parts {
-			if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "-") {
-				return false
-			}
-		}
-	}
-	return true
-}
 func less(a, b model.ID) bool {
 	if a.Kind != b.Kind {
 		if a.Kind == model.Tap {

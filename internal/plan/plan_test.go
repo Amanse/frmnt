@@ -122,14 +122,14 @@ func TestRequiredClosureIsNotDrift(t *testing.T) {
 func TestInvalidIDs(t *testing.T) {
 	for _, id := range []model.ID{
 		f("--help"), f("a/b"), f("a//b"), f("a/b/--flag"), f("a/b/c/d"), f("a\nrm"),
-		tap("single"), tap("a/b/c"), tap("a/.."), {Kind: model.Cask, Name: "-flag"},
+		tap("single"), tap("owner/homebrew-repo"), f("homebrew/core/git"), tap("a/b/c"), tap("a/.."), {Kind: model.Cask, Name: "-flag"},
 		{Kind: "bad kind", Name: "name"}, {Kind: "npm", Name: "@scope/../pkg"},
 	} {
 		if _, err := Build(Input{Desired: []model.ID{id}}); err == nil {
 			t.Errorf("accepted %+v", id)
 		}
 	}
-	for _, id := range []model.ID{f("openssl@3"), f("owner/repo/foo@1.2"), tap("owner/homebrew-repo"), {Kind: "npm", Name: "@scope/pkg"}} {
+	for _, id := range []model.ID{f("openssl@3"), f("owner/repo/foo@1.2"), tap("owner/repo"), {Kind: "npm", Name: "@scope/pkg"}} {
 		if _, err := Build(Input{Desired: []model.ID{id}}); err != nil {
 			t.Errorf("rejected %+v: %v", id, err)
 		}
