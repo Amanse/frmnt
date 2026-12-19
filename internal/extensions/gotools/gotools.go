@@ -23,7 +23,7 @@ type Adapter struct {
 var importPath = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~+/-]*$`)
 
 func validID(id model.ID) error {
-	if id.Kind != Kind || !model.IsCanonical(id) || !importPath.MatchString(id.Name) || !strings.Contains(strings.Split(id.Name, "/")[0], ".") {
+	if id.Kind != Kind || !model.IsCanonical(id) || !importPath.MatchString(id.Name) || strings.Contains(id.Name, "...") || !strings.Contains(strings.Split(id.Name, "/")[0], ".") {
 		return fmt.Errorf("invalid Go command package %q", id.Name)
 	}
 	for _, part := range strings.Split(id.Name, "/") {

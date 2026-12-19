@@ -114,7 +114,7 @@ func TestInstallRouting(t *testing.T) {
 			t.Fatal(c)
 		}
 	}
-	for _, name := range []string{"-flag", "example.org/a@evil", "example.org/../x", "./local", "example.org//x"} {
+	for _, name := range []string{"-flag", "example.org/a@evil", "example.org/../x", "./local", "example.org//x", "example.org/tools/...", "example.org/a...b"} {
 		if err := a.Install(context.Background(), model.ID{Kind: Kind, Name: name}); err == nil {
 			t.Fatalf("accepted %s", name)
 		}
@@ -160,5 +160,18 @@ func TestFailClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestWildcardNeverInvokesRunner(t *testing.T) {
+	a, f, _ := fixture(t)
+	id := model.ID{Kind: Kind, Name: "example.org/tools/..."}
+	for _, op := range []func(context.Context, model.ID) error{a.Install, a.Upgrade, a.Remove} {
+		if err := op(context.Background(), id); err == nil {
+			t.Fatal("accepted wildcard")
+		}
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("unexpected commands: %v", f.calls)
 	}
 }
