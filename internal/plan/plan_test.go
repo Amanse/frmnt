@@ -100,3 +100,38 @@ func TestValidationAndDeterminism(t *testing.T) {
 		t.Fatalf("%v != %v", p, q)
 	}
 }
+
+func TestTapInstallAndRetention(t *testing.T) {
+	tp := tap("owner/repo")
+	missing := f("owner/repo/missing")
+	p := build(t, Input{Snapshot: snapshot(pkg(tp)), Desired: []model.ID{missing}, AllowDrift: true})
+	checkIDs(t, p.Retained, tp)
+	checkIDs(t, p.Remove)
+	p = build(t, Input{Snapshot: snapshot(pkg(tp)), Protected: []model.ID{missing}, AllowDrift: true})
+	checkIDs(t, p.Retained, tp)
+	p = build(t, Input{Snapshot: snapshot(), Desired: []model.ID{missing, tp}})
+	checkIDs(t, p.Install, tp, missing)
+}
+func TestRequiredClosureIsNotDrift(t *testing.T) {
+	a, b, c, x := f("a"), f("b"), f("c"), f("x")
+	p := build(t, Input{Snapshot: snapshot(pkg(a, b), pkg(b, c), pkg(c), pkg(x)), Desired: []model.ID{a}, AllowDrift: true})
+	checkIDs(t, p.Drift, x)
+	checkIDs(t, p.Retained, a, b, c)
+	checkIDs(t, p.Remove, x)
+}
+func TestInvalidIDs(t *testing.T) {
+	for _, id := range []model.ID{
+		f("--help"), f("a/b"), f("a//b"), f("a/b/--flag"), f("a/b/c/d"), f("a\nrm"),
+		tap("single"), tap("a/b/c"), tap("a/.."), {Kind: model.Cask, Name: "-flag"},
+		{Kind: "bad kind", Name: "name"}, {Kind: "npm", Name: "@scope/../pkg"},
+	} {
+		if _, err := Build(Input{Desired: []model.ID{id}}); err == nil {
+			t.Errorf("accepted %+v", id)
+		}
+	}
+	for _, id := range []model.ID{f("openssl@3"), f("owner/repo/foo@1.2"), tap("owner/homebrew-repo"), {Kind: "npm", Name: "@scope/pkg"}} {
+		if _, err := Build(Input{Desired: []model.ID{id}}); err != nil {
+			t.Errorf("rejected %+v: %v", id, err)
+		}
+	}
+}

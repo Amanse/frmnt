@@ -3,6 +3,7 @@ package plan
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -20,13 +21,57 @@ type Input struct {
 }
 
 type Action struct {
-	ID     model.ID
-	Reason string
+	ID     model.ID `json:"id"`
+	Reason string   `json:"reason"`
 }
-type Plan struct{ Install, Remove, Drift, Retained, Blocked []Action }
+
+type Plan struct {
+	Install  []Action `json:"install"`
+	Remove   []Action `json:"remove"`
+	Drift    []Action `json:"drift"`
+	Retained []Action `json:"retained"`
+	Blocked  []Action `json:"blocked"`
+}
+
+var kindPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+var componentPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+_.@-]*$`)
+var ecosystemPattern = regexp.MustCompile(`^[A-Za-z0-9_@][A-Za-z0-9+_.@/-]*$`)
 
 func valid(id model.ID) bool {
-	return id.Kind != "" && strings.TrimSpace(id.Name) == id.Name && id.Name != "" && !strings.ContainsAny(id.Name, "\x00\r\n\t ")
+	if !kindPattern.MatchString(string(id.Kind)) {
+		return false
+	}
+	parts := strings.Split(id.Name, "/")
+	switch id.Kind {
+	case model.Formula, model.Cask:
+		if len(parts) != 1 && len(parts) != 3 {
+			return false
+		}
+		for _, p := range parts {
+			if !componentPattern.MatchString(p) {
+				return false
+			}
+		}
+	case model.Tap:
+		if len(parts) != 2 {
+			return false
+		}
+		for _, p := range parts {
+			if !componentPattern.MatchString(p) {
+				return false
+			}
+		}
+	default:
+		if !ecosystemPattern.MatchString(id.Name) {
+			return false
+		}
+		for _, p := range parts {
+			if p == "" || p == "." || p == ".." || strings.HasPrefix(p, "-") {
+				return false
+			}
+		}
+	}
+	return true
 }
 func less(a, b model.ID) bool {
 	if a.Kind != b.Kind {
@@ -89,7 +134,11 @@ func Build(in Input) (Plan, error) {
 		}
 	}
 	desired, protect, managed, explicit := set(in.Desired), set(in.Protected), set(in.Managed), set(in.Remove)
-	for _, id := range ids(desired) {
+	installIDs := ids(desired)
+	sort.SliceStable(installIDs, func(i, j int) bool {
+		return installIDs[i].Kind == model.Tap && installIDs[j].Kind != model.Tap
+	})
+	for _, id := range installIDs {
 		if _, ok := pkgs[id]; !ok && enabled(in, id.Kind) && !explicit[id] {
 			out.Install = append(out.Install, Action{id, "desired and missing"})
 		}
@@ -97,6 +146,40 @@ func Build(in Input) (Plan, error) {
 	installed := map[model.ID]bool{}
 	for id := range pkgs {
 		installed[id] = true
+	}
+	// Establish the known closure of manifest and protected roots before
+	// classifying drift. A source tap is needed even when its root is missing.
+	required := map[model.ID]string{}
+	roots := map[model.ID]bool{}
+	for id := range desired {
+		roots[id] = true
+	}
+	for id := range protect {
+		roots[id] = true
+	}
+	closureQueue := ids(roots)
+	for _, id := range closureQueue {
+		if desired[id] {
+			required[id] = "desired"
+		} else {
+			required[id] = "protected"
+		}
+	}
+	for len(closureQueue) > 0 {
+		id := closureQueue[0]
+		closureQueue = closureQueue[1:]
+		deps := append([]model.ID(nil), pkgs[id].Dependencies...)
+		if tap, ok := sourceTap(id); ok {
+			deps = append(deps, tap)
+		}
+		sort.Slice(deps, func(i, j int) bool { return less(deps[i], deps[j]) })
+		for _, d := range deps {
+			if _, ok := required[d]; ok {
+				continue
+			}
+			required[d] = "required by " + id.Name
+			closureQueue = append(closureQueue, d)
+		}
 	}
 	retained := map[model.ID]string{}
 	candidates := map[model.ID]bool{}
@@ -107,6 +190,8 @@ func Build(in Input) (Plan, error) {
 			retained[id] = "desired"
 		case protect[id]:
 			retained[id] = "protected"
+		case required[id] != "":
+			retained[id] = required[id]
 		case !enabled(in, id.Kind):
 			retained[id] = "management disabled"
 		case p.Pinned != nil && *p.Pinned:
@@ -213,7 +298,7 @@ func Build(in Input) (Plan, error) {
 		blocked[id] = "dependency cycle or dependency of a cycle"
 	}
 	for _, id := range ids(installed) {
-		if !desired[id] && !managed[id] && !explicit[id] {
+		if required[id] == "" && !managed[id] && !explicit[id] {
 			out.Drift = append(out.Drift, Action{id, "installed outside managed roots"})
 		}
 		if reason, ok := retained[id]; ok {
