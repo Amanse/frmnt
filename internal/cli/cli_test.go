@@ -351,3 +351,75 @@ func TestProgressFrameShowsBarAndLastLine(t *testing.T) {
 		t.Fatalf("cleaned %q", got)
 	}
 }
+
+func TestEnsureFrmntStoreRepairsAccidentalHomebrewClone(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source-brew")
+	if err := os.MkdirAll(filepath.Join(src, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "Library", "Homebrew"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "bin", "brew"), []byte("#!/bin/bash\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "Library", "Homebrew", "brew.sh"), []byte("# fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Brew.Prefix = src
+	cfg.Brew.Executable = filepath.Join(src, "bin", "brew")
+	cfg.Paths.Data = filepath.Join(dir, "data")
+	cfg.Paths.Store = filepath.Join(cfg.Paths.Data, "store")
+	cfg.Paths.Brewfile = filepath.Join(cfg.Paths.Data, "Brewfile")
+	cfg.Paths.State = filepath.Join(dir, "state")
+	cfg.Paths.Config = filepath.Join(dir, "config.yml")
+	// Simulate `brew update --auto-update` cloning the whole repository into
+	// the store after an earlier initialization.
+	if err := os.MkdirAll(filepath.Join(cfg.Paths.Store, "Library", "Homebrew", "cmd"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.Paths.Store, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Store, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/Homebrew/brew\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.Paths.Store, "Cellar", "kept", "1.0"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cfg.Paths.Store, "docs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Store, "README.md"), []byte("clone fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Store, "Library", "README.md"), []byte("clone fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureFrmntStore(cfg); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Join(cfg.Paths.Store, "Library", "Homebrew"))
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("clone not repaired: %v %v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Paths.Store, ".git")); !os.IsNotExist(err) {
+		t.Fatalf(".git not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Paths.Store, "Cellar", "kept", "1.0")); err != nil {
+		t.Fatalf("installed package lost: %v", err)
+	}
+	for _, stray := range []string{filepath.Join(cfg.Paths.Store, "docs"), filepath.Join(cfg.Paths.Store, "README.md"), filepath.Join(cfg.Paths.Store, "Library", "README.md")} {
+		if _, err := os.Stat(stray); !os.IsNotExist(err) {
+			t.Fatalf("clone artifact retained %s: %v", stray, err)
+		}
+	}
+	if !frmntStoreReady(cfg) {
+		t.Fatal("repaired store not ready")
+	}
+}

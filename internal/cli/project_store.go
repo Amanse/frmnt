@@ -19,6 +19,7 @@ func (a App) projectStoreConfig(cfg config.Config) (config.Config, bool, error) 
 	case "", "frmnt":
 		pc := cfg
 		pc.Backend = model.Homebrew
+		pc.StoreSourceBrewExecutable = cfg.Brew.Executable
 		pc.Brew.Prefix = cfg.Paths.Store
 		pc.Brew.Executable = filepath.Join(cfg.Paths.Store, "bin", "brew")
 		pc.Paths.Brewfile = filepath.Join(cfg.Paths.Data, "project-store.Brewfile")

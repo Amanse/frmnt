@@ -920,7 +920,14 @@ func (a App) providerCandidates(ctx context.Context, cfg config.Config, e reconc
 		sort.Slice(installed, func(i, j int) bool { return installed[i].ID.Name < installed[j].ID.Name })
 		return installed, nil
 	}
-	r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"which-formula", cmd}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
+	// Provider discovery is global Homebrew metadata. Use the configured
+	// source Homebrew when this engine targets the derived frmnt store so
+	// which-formula never triggers an update/clone inside the disposable store.
+	brewExecutable := cfg.Brew.Executable
+	if cfg.StoreSourceBrewExecutable != "" {
+		brewExecutable = cfg.StoreSourceBrewExecutable
+	}
+	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"which-formula", cmd}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
 	if err != nil {
 		return nil, fmt.Errorf("provider discovery unavailable; use --formulae: %w", err)
 	}
@@ -977,6 +984,10 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	st := newStyles(a.Out)
 	adapter := mutate.Adapter{Config: cfg, Runner: a.Runner}
 	if o.Command == "update" {
+		if cfg.Paths.Store != "" && cfg.Brew.Prefix == cfg.Paths.Store {
+			fmt.Fprintln(a.Out, st.dim("frmnt store shares source Homebrew metadata; nothing to update"))
+			return 0
+		}
 		if o.DryRun {
 			fmt.Fprintln(a.Out, st.warning("Would update metadata"))
 			return 0

@@ -52,6 +52,10 @@ type Config struct {
 	Manage       Kinds         `yaml:",inline"`
 	Cache        Cache         `yaml:"cache"`
 	ProjectStore string        `yaml:"project_store"`
+	// StoreSourceBrewExecutable is the configured source Homebrew executable
+	// used for read-only metadata queries when Brew.Executable points at the
+	// derived frmnt store. It is derived in memory and never read from YAML.
+	StoreSourceBrewExecutable string `yaml:"-"`
 }
 
 // Defaults uses absolute XDG paths when supplied, and an existing absolute

@@ -59,17 +59,31 @@ func ensureFrmntStore(cfg config.Config) error {
 	link := filepath.Join(prefix, "Library", "Homebrew")
 	if info, err := os.Lstat(link); err == nil {
 		if info.Mode()&os.ModeSymlink == 0 {
-			return fmt.Errorf("frmnt store library path exists and is not a symlink: %s", link)
-		}
-		target, err := os.Readlink(link)
-		if err != nil {
-			return err
-		}
-		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(link), target)
-		}
-		if filepath.Clean(target) != library {
-			return fmt.Errorf("frmnt store library link points elsewhere: %s", link)
+			if info.IsDir() && storeCloneCheckout(prefix) {
+				// A store command that triggered `brew update --auto-update`
+				// can clone the full Homebrew repository into the store.
+				// Replace that accidental checkout with the intended shared
+				// library link while preserving installed Cellar packages.
+				if err := cleanupStoreClone(prefix); err != nil {
+					return err
+				}
+				if err := os.Symlink(library, link); err != nil {
+					return err
+				}
+			} else {
+				return fmt.Errorf("frmnt store library path exists and is not a symlink: %s", link)
+			}
+		} else {
+			target, err := os.Readlink(link)
+			if err != nil {
+				return err
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(link), target)
+			}
+			if filepath.Clean(target) != library {
+				return fmt.Errorf("frmnt store library link points elsewhere: %s", link)
+			}
 		}
 	} else if os.IsNotExist(err) {
 		if err := os.Symlink(library, link); err != nil {
@@ -109,6 +123,65 @@ func ensureFrmntStore(cfg config.Config) error {
 		return err
 	}
 	return os.Rename(name, dst)
+}
+
+// cleanupStoreClone removes accidental Homebrew repository checkout files
+// from a store prefix while preserving installed packages and prefix state.
+func cleanupStoreClone(prefix string) error {
+	if err := os.RemoveAll(filepath.Join(prefix, ".git")); err != nil {
+		return err
+	}
+	libraryDir := filepath.Join(prefix, "Library")
+	if err := os.RemoveAll(filepath.Join(libraryDir, "Homebrew")); err != nil {
+		return err
+	}
+	keepRoot := map[string]bool{
+		"bin": true, "sbin": true, "Cellar": true, "Caskroom": true, "opt": true,
+		"etc": true, "var": true, "share": true, "include": true, "lib": true,
+		"libexec": true, "Frameworks": true, "Library": true,
+	}
+	entries, err := os.ReadDir(prefix)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if keepRoot[entry.Name()] {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(prefix, entry.Name())); err != nil {
+			return err
+		}
+	}
+	// Library/Homebrew was just removed; keep only the store's Taps directory.
+	libraryEntries, err := os.ReadDir(libraryDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range libraryEntries {
+		if entry.Name() == "Taps" {
+			continue
+		}
+		if err := os.RemoveAll(filepath.Join(libraryDir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return os.MkdirAll(filepath.Join(libraryDir, "Taps"), 0700)
+}
+
+// storeCloneCheckout reports whether the store root contains the Homebrew// storeCloneCheckout reports whether the store root contains the Homebrew
+// repository checkout created by an accidental `brew update`, rather than the
+// intended shared-library store layout.
+func storeCloneCheckout(prefix string) bool {
+	git := filepath.Join(prefix, ".git")
+	if info, err := os.Stat(git); err != nil || !info.IsDir() {
+		return false
+	}
+	config, err := os.ReadFile(filepath.Join(git, "config"))
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(config, []byte("github.com/Homebrew/brew")) ||
+		bytes.Contains(config, []byte("github.com/homebrew/brew"))
 }
 
 func frmntStoreReady(cfg config.Config) bool {

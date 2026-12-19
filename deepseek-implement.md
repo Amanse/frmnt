@@ -16,6 +16,8 @@ This file tracks every implementation change made on this branch so the work can
 
 - `461706f` — Add dedicated frmnt store for projects, exec, and disposable non-system packages, with `frmnt gc` always clearing it.
 
+- `01e503a` — Prevent and repair accidental Homebrew clones in the frmnt store and use source Homebrew metadata for provider discovery.
+
 ## Implemented details
 
 ### 1. In-place adoption (`frmnt adopt`)
@@ -188,6 +190,25 @@ Tests added:
 - `internal/plan/plan_test.go` — `TestClearRemovesEverythingIgnoringPins` including active-protected closure.
 - `internal/reconcile/engine_test.go` — updated retained-lease clear expectation (`TestRetainedLeaseDoesNotBlockStoreClear`), `TestClearIgnoresClaimsAndPins`.
 - `internal/cli/cli_test.go` — updated default selection test, `TestEnsureFrmntStoreBootstrap`, `TestStoreInitCommand`, ephemeral config fixture.
+
+
+### 10. frmnt store accidental Homebrew clone repair and prevention
+
+Files: `internal/cli/store.go`, `internal/cli/project_store.go`, `internal/cli/operations.go`, `internal/cli/cli_test.go`, `internal/config/config.go`, `README.md`, `docs/EXECUTION-PLAN.md`.
+
+Problem: `frmnt x cowsay` (and other store operations that trigger Homebrew's `brew which-formula` on a cold executables cache) caused Homebrew's `executables.sh` to call `brew update --auto-update`, which ignores `HOMEBREW_NO_AUTO_UPDATE` and cloned the whole Homebrew repository into the frmnt store prefix. That replaced the `Library/Homebrew` symlink with a full checkout directory and made `frmnt store init`/`shell` fail with `frmnt store library path exists and is not a symlink`.
+
+Changes:
+
+- `providerCandidates` now uses the configured source Homebrew executable (`cfg.StoreSourceBrewExecutable`) for read-only `which-formula` metadata when the engine targets the derived frmnt store, so no update/clone is triggered inside the store.
+- `projectStoreConfig` records the source `brew.executable` in `Config.StoreSourceBrewExecutable` (in-memory only, `yaml:"-"`) before replacing `Brew.Executable` with the store entrypoint.
+- `upgrade` treats `frmnt update` as a no-op (`frmnt store shares source Homebrew metadata; nothing to update`) instead of running `brew update` in the store.
+- `ensureFrmntStore` detects an accidental Homebrew clone (non-symlink `Library/Homebrew` plus store `.git` with origin `github.com/Homebrew/brew`), removes `.git` and clone checkout artifacts while preserving `bin`, `Cellar`, `opt`, `var`, etc., restores `Library/Homebrew` as a symlink to the source Homebrew library, and ensures `Library/Taps` exists.
+- Local repair: ran `frmnt store init` on this Mac, which removed the accidental clone metadata and restored `~/.local/share/frmnt/store/Library/Homebrew -> /opt/homebrew/Library/Homebrew`; cleaned remaining clone docs/files; `store status` reports ready with the existing store package retained.
+
+Tests added:
+
+- `internal/cli/cli_test.go` — `TestEnsureFrmntStoreRepairsAccidentalHomebrewClone` verifies clone layout repair, `.git`/docs cleanup, preserved Cellar package, and symlink restoration.
 
 ### Verification performed
 
