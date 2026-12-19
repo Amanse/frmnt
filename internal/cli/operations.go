@@ -20,6 +20,7 @@ import (
 	"frmnt/internal/manifest"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
+	"frmnt/internal/progress"
 	"frmnt/internal/reconcile"
 	"frmnt/internal/shim"
 	"frmnt/internal/state"
@@ -76,14 +77,15 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 		if len(o.Args) > 0 {
 			return a.fail(errors.New("init accepts no arguments"), 2)
 		}
+		st := newStyles(a.Out)
 		if o.DryRun {
-			fmt.Fprintln(a.Out, "Would initialize", cfg.Paths.Brewfile)
+			fmt.Fprintln(a.Out, st.warning("Would initialize"), st.accent(cfg.Paths.Brewfile))
 			return 0
 		}
 		if err := e.Init(ctx); err != nil {
 			return a.fail(err, 1)
 		}
-		fmt.Fprintln(a.Out, cfg.Paths.Brewfile)
+		fmt.Fprintln(a.Out, st.success("Initialized"), st.accent(cfg.Paths.Brewfile))
 		return 0
 	case "status", "plan", "diff", "apply", "gc", "autoremove", "cleanup":
 		if len(o.Args) > 0 {
@@ -174,8 +176,9 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	}
 	if req.Prune || req.Zap {
 		req.Confirm = func(p plan.Plan) error {
+			st := newStyles(a.Err)
 			for _, v := range p.Remove {
-				fmt.Fprintf(a.Err, "Remove %s %s (%s)\n", v.ID.Kind, v.ID.Name, v.Reason)
+				fmt.Fprintf(a.Err, "%s %s %s %s\n", st.danger("Remove"), st.kind(v.ID.Kind), st.bold(v.ID.Name), st.dim("("+v.Reason+")"))
 			}
 			prompt := "Proceed with these removals?"
 			if req.Zap {
@@ -187,7 +190,9 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			return errors.New("drift removal declined")
 		}
 	}
-	r, err := e.Run(ctx, req)
+	runCtx, stopProgress := a.withProgress(ctx, o)
+	r, err := e.Run(runCtx, req)
+	stopProgress()
 	a.renderResult(o, cfg, r)
 	if err != nil {
 		return a.fail(err, 1)
@@ -204,14 +209,24 @@ func (a App) renderResult(o options, cfg config.Config, r reconcile.Result) int 
 	if o.JSON {
 		return a.writeJSON(r)
 	}
+	st := newStyles(a.Out)
 	if r.Operation != "" {
-		fmt.Fprintln(a.Out, "Operation", r.Operation)
-		for _, id := range r.Installed {
-			fmt.Fprintln(a.Out, "Installed", id.Kind, id.Name)
+		if len(r.Installed) > 0 {
+			fmt.Fprintln(a.Out, st.success("✓ Installed "+plural(len(r.Installed), "package", "packages")))
+			for _, id := range r.Installed {
+				fmt.Fprintf(a.Out, "  %s %s %s\n", st.success("+"), st.kind(id.Kind), st.bold(id.Name))
+			}
 		}
-		for _, id := range r.Removed {
-			fmt.Fprintln(a.Out, "Removed", id.Kind, id.Name)
+		if len(r.Removed) > 0 {
+			fmt.Fprintln(a.Out, st.success("✓ Removed "+plural(len(r.Removed), "package", "packages")))
+			for _, id := range r.Removed {
+				fmt.Fprintf(a.Out, "  %s %s %s\n", st.danger("-"), st.kind(id.Kind), st.bold(id.Name))
+			}
 		}
+		if len(r.Installed) > 0 || len(r.Removed) > 0 {
+			fmt.Fprintln(a.Out)
+		}
+		fmt.Fprintln(a.Out, st.dim("Operation "+r.Operation))
 	}
 	manifest := cfg.Paths.Brewfile
 	if o.File != "" {
@@ -231,7 +246,8 @@ func (a App) confirm(message string) bool {
 	if !isTTY(a.In) {
 		return false
 	}
-	fmt.Fprint(a.Err, message, " [y/N] ")
+	st := newStyles(a.Err)
+	fmt.Fprint(a.Err, st.bold(message), " [y/N] ")
 	line, _ := bufio.NewReader(a.In).ReadString('\n')
 	return strings.EqualFold(strings.TrimSpace(line), "y") || strings.EqualFold(strings.TrimSpace(line), "yes")
 }
@@ -394,14 +410,19 @@ func (a App) query(ctx context.Context, cfg config.Config, e reconcile.Engine, o
 		}
 		return a.writeJSON(packages)
 	}
+	st := newStyles(a.Out)
 	if o.Command == "list" && len(packages) == 0 {
 		other := a.otherSummary(ctx, cfg)
 		if other.Verified && other.Installed > 0 {
-			fmt.Fprintf(a.Err, "Selected %s store is empty; %s has %d installed entries. Run frmnt --backend %s adopt --dry-run to preview adoption.\n", cfg.Backend, other.Backend, other.Installed, other.Backend)
+			fmt.Fprintf(a.Err, "%s\n", newStyles(a.Err).warning(fmt.Sprintf("Selected %s store is empty; %s has %d installed entries. Run frmnt --backend %s adopt --dry-run to preview adoption.", cfg.Backend, other.Backend, other.Installed, other.Backend)))
 		}
 	}
 	for _, p := range packages {
-		fmt.Fprintln(a.Out, p.ID.Name, strings.Join(p.Versions, " "))
+		line := st.bold(p.ID.Name)
+		if len(p.Versions) > 0 {
+			line += " " + st.dim(strings.Join(p.Versions, " "))
+		}
+		fmt.Fprintln(a.Out, line)
 	}
 	return 0
 }
@@ -449,8 +470,9 @@ func (a App) shim(cfg config.Config, o options) int {
 	if err != nil {
 		return a.fail(err, 1)
 	}
+	st := newStyles(a.Out)
 	if o.DryRun {
-		fmt.Fprintln(a.Out, "Would run shim", o.Args[0], filepath.Join(dir, name))
+		fmt.Fprintln(a.Out, st.warning("Would run shim"), st.accent(o.Args[0]), st.dim(filepath.Join(dir, name)))
 		return 0
 	}
 	switch o.Args[0] {
@@ -462,14 +484,15 @@ func (a App) shim(cfg config.Config, o options) int {
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		fmt.Fprintln(a.Out, "Installed owned shim", p)
+		fmt.Fprintln(a.Out, st.success("✓ Installed owned shim"), st.accent(p))
 		line, _ := shim.Env(dir)
 		fmt.Fprintln(a.Out, line)
-		fmt.Fprintln(a.Err, "Existing aliases and functions may take priority. Your shell configuration was not edited.")
+		fmt.Fprintln(a.Err, newStyles(a.Err).warning("Existing aliases and functions may take priority. Your shell configuration was not edited."))
 	case "uninstall", "remove":
 		if err := shim.Remove(dir, name, exe, cfg.Backend); err != nil {
 			return a.fail(err, 1)
 		}
+		fmt.Fprintln(a.Out, st.success("✓ Removed owned shim"), st.dim(filepath.Join(dir, name)))
 	case "env":
 		line, err := shim.Env(dir)
 		if err != nil {
@@ -485,6 +508,7 @@ func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
 	if len(o.Args) == 0 {
 		return a.fail(errors.New("project add PATH, list, or remove PATH"), 2)
 	}
+	st := newStyles(a.Out)
 	switch o.Args[0] {
 	case "list":
 		d, err := e.ReadState(ctx)
@@ -494,8 +518,11 @@ func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
 		if o.JSON {
 			return a.writeJSON(d.Projects)
 		}
+		if len(d.Projects) == 0 {
+			fmt.Fprintln(a.Out, st.dim("No registered projects"))
+		}
 		for _, p := range d.Projects {
-			fmt.Fprintln(a.Out, p.Path)
+			fmt.Fprintln(a.Out, st.accent(p.Path))
 		}
 		return 0
 	case "move":
@@ -503,29 +530,33 @@ func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
 			return a.fail(errors.New("project move OLD NEW"), 2)
 		}
 		if o.DryRun {
+			fmt.Fprintln(a.Out, st.warning("Would move project"), st.dim(o.Args[1]), st.dim("→"), st.accent(o.Args[2]))
 			return 0
 		}
 		if err := e.MoveProject(ctx, o.Args[1], o.Args[2]); err != nil {
 			return a.fail(err, 1)
 		}
+		fmt.Fprintln(a.Out, st.success("✓ Moved project"), st.accent(o.Args[2]))
 		return 0
 	case "add", "remove":
 		if len(o.Args) != 2 {
 			return a.fail(errors.New("project path required"), 2)
 		}
 		if o.DryRun {
-			fmt.Fprintln(a.Out, "Would", o.Args[0], o.Args[1])
+			fmt.Fprintln(a.Out, st.warning("Would "+o.Args[0]), st.accent(o.Args[1]))
 			return 0
 		}
 		if o.Args[0] == "add" {
 			if err := e.RegisterProject(ctx, o.Args[1]); err != nil {
 				return a.fail(err, 1)
 			}
+			fmt.Fprintln(a.Out, st.success("✓ Registered project"), st.accent(o.Args[1]))
 			return 0
 		}
 		if err := e.RemoveProject(ctx, o.Args[1]); err != nil {
 			return a.fail(err, 1)
 		}
+		fmt.Fprintln(a.Out, st.success("✓ Removed project"), st.accent(o.Args[1]))
 		return 0
 	}
 	return a.fail(errors.New("unknown project command"), 2)
@@ -538,11 +569,13 @@ func (a App) history(ctx context.Context, e reconcile.Engine, o options) int {
 	if o.JSON {
 		return a.writeJSON(h)
 	}
+	st := newStyles(a.Out)
 	if len(h) == 0 {
-		fmt.Fprintln(a.Out, "No recorded operations")
+		fmt.Fprintln(a.Out, st.dim("No recorded operations"))
+		return 0
 	}
 	for _, op := range h {
-		fmt.Fprintf(a.Out, "%s %s %s %s\n", op.ID, op.Started.Format(time.RFC3339), op.Kind, op.Status)
+		fmt.Fprintf(a.Out, "%s  %s  %s  %s\n", st.dim(op.ID), st.dim(op.Started.Format(time.RFC3339)), st.accent(op.Kind), st.operationStatus(op.Status))
 	}
 	return 0
 }
@@ -551,12 +584,21 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 	if err != nil {
 		return a.fail(err, 1)
 	}
+	st := newStyles(a.Out)
 	if len(o.Args) == 0 {
 		if o.JSON {
 			return a.writeJSON(d.Leases)
 		}
+		if len(d.Leases) == 0 {
+			fmt.Fprintln(a.Out, st.dim("No active execution leases"))
+			return 0
+		}
 		for _, l := range d.Leases {
-			fmt.Fprintf(a.Out, "%s pid=%d %v\n", l.Token, l.PID, l.IDs)
+			ids := make([]string, len(l.IDs))
+			for i, id := range l.IDs {
+				ids[i] = string(id.Kind) + " " + id.Name
+			}
+			fmt.Fprintf(a.Out, "%s  %s  %s\n", st.title(l.Token), st.dim(fmt.Sprintf("pid=%d", l.PID)), st.bold(strings.Join(ids, ", ")))
 		}
 		return 0
 	}
@@ -564,6 +606,7 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 		return a.fail(errors.New("leases release TOKEN --yes requires you to verify the process is inactive"), 2)
 	}
 	if o.DryRun {
+		fmt.Fprintln(a.Out, st.warning("Would release lease"), st.title(o.Args[1]))
 		return 0
 	}
 	for _, l := range d.Leases {
@@ -577,6 +620,7 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 	if err := e.Release(ctx, o.Args[1], nil); err != nil {
 		return a.fail(err, 1)
 	}
+	fmt.Fprintln(a.Out, st.success("✓ Released lease"), st.title(o.Args[1]))
 	return 0
 }
 func projectMutation(command string) bool {
@@ -604,15 +648,18 @@ func (a App) gcProjects(ctx context.Context, cfg config.Config, o options) int {
 		return a.renderResult(o, pc, r)
 	}
 	req.Confirm = func(p plan.Plan) error {
+		st := newStyles(a.Err)
 		for _, v := range p.Remove {
-			fmt.Fprintf(a.Err, "Remove %s %s (%s)\n", v.ID.Kind, v.ID.Name, v.Reason)
+			fmt.Fprintf(a.Err, "%s %s %s %s\n", st.danger("Remove"), st.kind(v.ID.Kind), st.bold(v.ID.Name), st.dim("("+v.Reason+")"))
 		}
 		if o.Yes || a.confirm("Empty the project store and remove these packages?") {
 			return nil
 		}
 		return errors.New("project store cleanup declined")
 	}
-	r, err := pe.Run(ctx, req)
+	runCtx, stopProgress := a.withProgress(ctx, o)
+	r, err := pe.Run(runCtx, req)
+	stopProgress()
 	a.renderResult(o, pc, r)
 	if err != nil {
 		return a.fail(err, 1)
@@ -769,10 +816,12 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := e.Release(c, lease, cache); err != nil {
-			fmt.Fprintln(a.Err, "lease retained:", err)
+			fmt.Fprintln(a.Err, newStyles(a.Err).warning("lease retained:"), err)
 		}
 	}
-	r, err := e.Run(ctx, req)
+	runCtx, stopProgress := a.withProgress(ctx, o)
+	r, err := e.Run(runCtx, req)
+	stopProgress()
 	if err != nil {
 		release(nil)
 		return a.fail(err, 1)
@@ -788,15 +837,15 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	}
 	code, uncertain, err := execenv.RunTracked(ctx, executable, path, args, a.In, a.Out, a.Err)
 	if err != nil {
-		fmt.Fprintln(a.Err, "execution lease retained:", lease)
+		fmt.Fprintln(a.Err, newStyles(a.Err).warning("execution lease retained:"), lease)
 		return a.fail(err, 1)
 	}
 	if code >= 128 {
-		fmt.Fprintln(a.Err, "execution lease retained after signal:", lease)
+		fmt.Fprintln(a.Err, newStyles(a.Err).warning("execution lease retained after signal:"), lease)
 		return code
 	}
 	if uncertain {
-		fmt.Fprintln(a.Err, "Background execution could not be ruled out; lease retained:", lease)
+		fmt.Fprintln(a.Err, newStyles(a.Err).warning("Background execution could not be ruled out; lease retained:"), lease)
 		return code
 	}
 	var cache []model.ID
@@ -810,8 +859,11 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			cleanup = addedPackageIDs(beforeObserved, r.Snapshot)
 		}
 		if len(cleanup) > 0 {
-			if _, err := e.Run(ctx, reconcile.Request{Kind: "exec-gc", Remove: cleanup}); err != nil {
-				fmt.Fprintln(a.Err, "temporary cleanup pending:", err)
+			cleanupCtx, stopCleanupProgress := a.withProgress(ctx, o)
+			_, err := e.Run(cleanupCtx, reconcile.Request{Kind: "exec-gc", Remove: cleanup})
+			stopCleanupProgress()
+			if err != nil {
+				fmt.Fprintln(a.Err, newStyles(a.Err).warning("temporary cleanup pending:"), err)
 			}
 		}
 	}
@@ -911,16 +963,22 @@ func (a App) chooseProvider(ctx context.Context, o options, command string, cand
 	return model.ID{}, fmt.Errorf("%d providers for %s (%s); use --formulae=<name> on a noninteractive terminal or run on a TTY to choose", len(candidates), command, strings.Join(names, ", "))
 }
 func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	progressCtx, stopProgress := a.withProgress(ctx, o)
+	defer stopProgress()
+	ctx = progressCtx
+	st := newStyles(a.Out)
 	adapter := mutate.Adapter{Config: cfg, Runner: a.Runner}
 	if o.Command == "update" {
 		if o.DryRun {
-			fmt.Fprintln(a.Out, "Would update metadata")
+			fmt.Fprintln(a.Out, st.warning("Would update metadata"))
 			return 0
 		}
+		progress.Emit(ctx, progress.Event{Action: "Updating metadata"})
 		err := e.WithState(ctx, func(_ *state.Store, _ state.Scope) error { return adapter.Update(ctx) })
 		if err != nil {
 			return a.fail(err, 1)
 		}
+		progress.Emit(ctx, progress.Event{Action: "Updating metadata", Done: true})
 		a.cacheNotice(ctx, cfg, e, o)
 		return 0
 	}
@@ -943,11 +1001,18 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	if o.DryRun {
 		for _, id := range ids {
 			if id.Kind != model.Tap {
-				fmt.Fprintln(a.Out, "Would upgrade", id.Name)
+				fmt.Fprintln(a.Out, st.warning("Would upgrade"), st.accent(id.Name))
 			}
 		}
 		return 0
 	}
+	totalUpgrades := 0
+	for _, id := range ids {
+		if id.Kind != model.Tap {
+			totalUpgrades++
+		}
+	}
+	upgradeIndex := 0
 	err = e.WithState(ctx, func(db *state.Store, s state.Scope) error {
 		d, err := db.Load(ctx, s)
 		if err != nil {
@@ -979,6 +1044,8 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 					return err
 				}
 			}
+			upgradeIndex++
+			progress.Emit(ctx, progress.Event{Action: "Upgrading", ID: id, Index: upgradeIndex, Total: totalUpgrades})
 			extra, err := extensions.Discover(cfg, a.Runner)
 			if err != nil {
 				return err
@@ -1010,7 +1077,8 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 					return err
 				}
 			}
-			fmt.Fprintln(a.Out, "Upgraded", id.Name)
+			progress.Emit(ctx, progress.Event{Action: "Upgrading", ID: id, Index: upgradeIndex, Total: totalUpgrades, Done: true})
+			fmt.Fprintln(a.Out, st.success("✓ Upgraded"), st.bold(id.Name))
 		}
 		return nil
 	})
@@ -1021,13 +1089,18 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	return 0
 }
 func (a App) cache(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	st := newStyles(a.Out)
 	if o.DryRun {
-		fmt.Fprintln(a.Out, "Would clean stale native cache and old versions")
+		fmt.Fprintln(a.Out, st.warning("Would clean stale native cache and old versions"))
 		return 0
 	}
 	if !o.Yes && !a.confirm("Clean native cache and stale package versions?") {
 		return a.fail(errors.New("cache cleanup not confirmed"), 1)
 	}
+	progressCtx, stopProgress := a.withProgress(ctx, o)
+	defer stopProgress()
+	ctx = progressCtx
+	progress.Emit(ctx, progress.Event{Action: "Cleaning cache"})
 	err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
 		d, err := db.Load(ctx, s)
 		if err != nil {
@@ -1048,6 +1121,8 @@ func (a App) cache(ctx context.Context, cfg config.Config, e reconcile.Engine, o
 	if err != nil {
 		return a.fail(err, 1)
 	}
+	progress.Emit(ctx, progress.Event{Action: "Cleaning cache", Done: true})
+	fmt.Fprintln(a.Out, st.success("✓ Cleaned stale native cache and old versions"))
 	return 0
 }
 func (a App) cacheNotice(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) {
@@ -1081,7 +1156,7 @@ func (a App) cacheNotice(ctx context.Context, cfg config.Config, e reconcile.Eng
 	}
 	gib := float64(total) / (1 << 30)
 	if gib >= float64(cfg.Cache.WarnGiB) {
-		fmt.Fprintf(a.Err, "Package cache: %.1f GiB; consider frmnt gc --cache\n", gib)
+		fmt.Fprintln(a.Err, newStyles(a.Err).warning(fmt.Sprintf("Package cache: %.1f GiB; consider frmnt gc --cache", gib)))
 	}
 	if gib >= float64(cfg.Cache.PromptGiB) && isTTY(a.In) && a.confirm("Clean cache now?") {
 		o.Yes = true
@@ -1122,7 +1197,9 @@ func (a App) restore(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	if !o.Yes && !a.confirm("Restore the previous Brewfile and reconcile its package membership?") {
 		return a.fail(errors.New("restore declined"), 1)
 	}
-	r, err = e.Run(ctx, req)
+	runCtx, stopProgress := a.withProgress(ctx, o)
+	r, err = e.Run(runCtx, req)
+	stopProgress()
 	a.renderResult(o, cfg, r)
 	if err != nil {
 		return a.fail(err, 1)
@@ -1196,13 +1273,14 @@ func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		if err != nil {
 			return a.fail(err, 1)
 		}
+		st := newStyles(a.Out)
 		if len(r.Plan.Install) > 0 {
 			for _, entry := range r.Plan.Install {
-				fmt.Fprintln(a.Out, "Missing", entry.ID.Name)
+				fmt.Fprintln(a.Out, st.danger("Missing"), st.bold(entry.ID.Name))
 			}
 			return 1
 		}
-		fmt.Fprintln(a.Out, "Brewfile dependencies are present")
+		fmt.Fprintln(a.Out, st.success("✓ Brewfile dependencies are present"))
 		return 0
 	case "list":
 		p := o.File
@@ -1213,9 +1291,10 @@ func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		if err != nil {
 			return a.fail(err, 1)
 		}
+		st := newStyles(a.Out)
 		for _, entry := range d.Entries {
 			if o.Kind == "" || o.Kind == entry.ID.Kind {
-				fmt.Fprintln(a.Out, entry.ID.Name)
+				fmt.Fprintln(a.Out, st.bold(entry.ID.Name))
 			}
 		}
 		return 0
@@ -1239,7 +1318,7 @@ func (a App) edit(ctx context.Context, e reconcile.Engine, o options) int {
 		path = e.Config.Paths.Brewfile
 	}
 	if o.DryRun {
-		fmt.Fprintln(a.Out, "Would edit", path)
+		fmt.Fprintln(a.Out, newStyles(a.Out).warning("Would edit"), newStyles(a.Out).accent(path))
 		return 0
 	}
 	if path == e.Config.Paths.Brewfile {
@@ -1291,9 +1370,10 @@ func (a App) nativeControl(ctx context.Context, cfg config.Config, e reconcile.E
 	if err != nil {
 		return a.fail(err, 2)
 	}
+	st := newStyles(a.Out)
 	if o.DryRun {
 		for _, id := range ids {
-			fmt.Fprintln(a.Out, "Would", action, id.Name)
+			fmt.Fprintln(a.Out, st.warning("Would "+action), st.accent(id.Name))
 		}
 		return 0
 	}
@@ -1330,6 +1410,9 @@ func (a App) nativeControl(ctx context.Context, cfg config.Config, e reconcile.E
 	})
 	if err != nil {
 		return a.fail(err, 1)
+	}
+	for _, id := range ids {
+		fmt.Fprintln(a.Out, st.success("✓ "+capitalize(action)), st.bold(id.Name))
 	}
 	return 0
 }

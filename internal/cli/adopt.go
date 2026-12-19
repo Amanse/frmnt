@@ -121,26 +121,28 @@ func (a App) writeAdoption(o options, r adoptionReport) int {
 	if o.JSON {
 		return a.writeJSON(r)
 	}
+	st := newStyles(a.Out)
 	if r.AutoSelected {
-		fmt.Fprintf(a.Out, "Selected the populated %s backend because the configured store is empty.\n", r.Backend)
+		fmt.Fprintln(a.Out, st.warning("Selected the populated "+string(r.Backend)+" backend because the configured store is empty."))
 	}
-	fmt.Fprintf(a.Out, "%s • %s\nBrewfile %s\n", r.Backend, r.Prefix, r.Manifest)
+	fmt.Fprintf(a.Out, "  %s %s %s\n", st.bold(string(r.Backend)), st.dim("•"), st.accent(r.Prefix))
+	fmt.Fprintf(a.Out, "  %s %s\n", st.bold("Brewfile"), st.accent(r.Manifest))
 	if r.Installed == 0 {
-		fmt.Fprintln(a.Out, "No installed packages in this backend to adopt. Use --backend to choose another store.")
+		fmt.Fprintln(a.Out, st.warning("No installed packages in this backend to adopt. Use --backend to choose another store."))
 		return 0
 	}
-	verb := "Adopted"
 	if o.DryRun {
-		verb = "Would adopt"
+		fmt.Fprintln(a.Out, st.warning("Would adopt"), st.bold(fmt.Sprint(len(r.Managed))), "installed entries", st.dim(fmt.Sprintf("(%d permanent declarations, %d new Brewfile lines; %d protected by other claims)", len(r.Roots), len(r.Added), len(r.Protected))))
+	} else {
+		fmt.Fprintln(a.Out, st.success("✓ Adopted"), st.bold(fmt.Sprint(len(r.Managed))), "installed entries", st.dim(fmt.Sprintf("(%d permanent declarations, %d new Brewfile lines; %d protected by other claims)", len(r.Roots), len(r.Added), len(r.Protected))))
 	}
-	fmt.Fprintf(a.Out, "%s %d installed entries (%d permanent declarations, %d new Brewfile lines; %d protected by other claims).\n", verb, len(r.Managed), len(r.Roots), len(r.Added), len(r.Protected))
 	for _, id := range r.Added {
-		fmt.Fprintf(a.Out, "  + %s %s\n", id.Kind, id.Name)
+		fmt.Fprintf(a.Out, "  %s %s %s\n", st.success("+"), st.kind(id.Kind), st.bold(id.Name))
 	}
 	if r.DefaultBackendSaved {
-		fmt.Fprintf(a.Out, "Default backend: %s. Existing packages were imported in place.\n", r.Backend)
+		fmt.Fprintf(a.Out, "%s %s%s\n", st.bold("Default backend:"), st.accent(string(r.Backend)), st.dim(". Existing packages were imported in place."))
 	} else if o.DryRun {
-		fmt.Fprintf(a.Out, "Would set %s as the default backend.\n", r.Backend)
+		fmt.Fprintf(a.Out, "%s %s%s\n", st.warning("Would set"), st.accent(string(r.Backend)), st.dim(" as the default backend."))
 	}
 	return 0
 }

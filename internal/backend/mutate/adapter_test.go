@@ -11,6 +11,7 @@ import (
 
 	"frmnt/internal/config"
 	"frmnt/internal/model"
+	"frmnt/internal/progress"
 )
 
 type fakeRunner struct {
@@ -386,5 +387,43 @@ func TestBrewOfficialNamesAvoidImplicitTap(t *testing.T) {
 	args(t, f, 0, "install", "--formula", "thing")
 	if len(f.calls) != 1 {
 		t.Fatal(f.calls)
+	}
+}
+
+type streamingFake struct {
+	fakeRunner
+	lines []string
+}
+
+func (f *streamingFake) RunStream(_ context.Context, c model.Command, onLine func(string)) (model.Result, error) {
+	f.calls = append(f.calls, c)
+	for _, line := range f.lines {
+		onLine(line)
+	}
+	return model.Result{}, nil
+}
+
+func TestAdapterStreamsMutationOutputIntoCtxObserver(t *testing.T) {
+	c, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Backend = model.Homebrew
+	f := &streamingFake{lines: []string{"==> Pouring thing"}}
+	a := Adapter{Config: c, Runner: f}
+	var lines []string
+	ctx := progress.WithObserver(context.Background(), func(ev progress.Event) {
+		if ev.Line != "" {
+			lines = append(lines, ev.Line)
+		}
+	})
+	if err := a.Install(ctx, id(model.Formula, "thing"), Options{AllowSource: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 1 || !reflect.DeepEqual(f.calls[0].Args, []string{"install", "--formula", "thing"}) {
+		t.Fatalf("calls %+v", f.calls)
+	}
+	if len(lines) != 1 || lines[0] != "==> Pouring thing" {
+		t.Fatalf("lines %q", lines)
 	}
 }

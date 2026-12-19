@@ -25,6 +25,9 @@ func TestProcess(t *testing.T) {
 	case "fail":
 		fmt.Fprint(os.Stderr, "failure")
 		os.Exit(7)
+	case "lines":
+		fmt.Fprint(os.Stdout, "first\nsecond\rthird\npartial")
+		os.Exit(0)
 	case "wait":
 		time.Sleep(10 * time.Second)
 		os.Exit(0)
@@ -90,5 +93,23 @@ func TestCancellationTerminatesDescendants(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > time.Second {
 		t.Fatalf("cancellation took %s", elapsed)
+	}
+}
+
+func TestExecRunnerStreamsLines(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := ExecRunner{}
+	spec := model.Command{Executable: exe, Args: []string{"-test.run=^TestProcess$"}, Env: map[string]string{"FRMNT_TEST_CHILD": "1", "FRMNT_TEST_MODE": "lines"}}
+	var lines []string
+	result, err := runner.RunStream(context.Background(), spec, func(line string) { lines = append(lines, line) })
+	if err != nil || string(result.Stdout) != "first\nsecond\rthird\npartial" {
+		t.Fatalf("%q %v", result.Stdout, err)
+	}
+	want := []string{"first", "second", "third", "partial"}
+	if strings.Join(lines, "|") != strings.Join(want, "|") {
+		t.Fatalf("streamed %q, want %q", lines, want)
 	}
 }

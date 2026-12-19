@@ -14,6 +14,7 @@ import (
 
 	"frmnt/internal/config"
 	"frmnt/internal/model"
+	"frmnt/internal/progress"
 )
 
 type Adapter struct {
@@ -76,11 +77,32 @@ func (a Adapter) run(ctx context.Context, args ...string) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("unsupported backend %q", a.Config.Backend)
 	}
-	result, err := a.Runner.Run(ctx, cmd)
+	var result model.Result
+	var err error
+	if streamer, ok := a.Runner.(interface {
+		RunStream(context.Context, model.Command, func(string)) (model.Result, error)
+	}); ok && progress.HasObserver(ctx) && streamable(args) {
+		result, err = streamer.RunStream(ctx, cmd, func(line string) { progress.Line(ctx, line) })
+	} else {
+		result, err = a.Runner.Run(ctx, cmd)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", a.Config.Backend, strings.Join(args, " "), err)
 	}
 	return bytes.TrimSpace(result.Stdout), nil
+}
+
+// streamable limits live output forwarding to package mutation commands.
+// Metadata and trust JSON queries stay quiet so they do not flash as progress.
+func streamable(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "install", "uninstall", "upgrade", "update", "reinstall", "cleanup", "purge", "zap", "link", "unlink":
+		return true
+	}
+	return false
 }
 
 func flag(k model.Kind) string { return "--" + string(k) }

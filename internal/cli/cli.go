@@ -154,10 +154,11 @@ func (a App) Run(ctx context.Context, args []string) int {
 	}
 	switch o.Command {
 	case "help":
-		fmt.Fprintln(a.Out, "frmnt — declarative package management\n\nUsage: frmnt [--backend malt|brew] [--config PATH] [--file PATH] [--verbose] COMMAND\n\n  init                 Create an empty managed Brewfile\n  adopt [--dry-run]    Import installed packages and select their backend\n  status [--json]      Installed state and drift\n  plan / diff          Preview reconciliation\n  apply                Apply the Brewfile\n  install / uninstall  Declare or remove packages\n  exec / x             Run formula tools temporarily\n  run / shell          Registered project environment\n  project              Register/list/remove projects\n  gc                   Collect managed orphan packages\n  upgrade / update     Explicit package/metadata updates\n  shim                 Install/remove frmnt-owned shim\n  history              View operation journal\n  version              Wrapper version\n\nNative-compatible path queries: --prefix, --cellar, --caskroom")
+		a.help()
 		return 0
 	case "version", "wrapper-version":
-		fmt.Fprintln(a.Out, "frmnt", Version)
+		st := newStyles(a.Out)
+		fmt.Fprintln(a.Out, st.dim("frmnt"), st.title(Version))
 		return 0
 	}
 	cfg, err := config.Load(o.Config)
@@ -294,6 +295,42 @@ type statusReport struct {
 	OtherBackend    *backendSummary `json:"other_backend,omitempty"`
 }
 
+func (a App) help() {
+	st := newStyles(a.Out)
+	var b strings.Builder
+	fmt.Fprintln(&b, st.title("frmnt")+" "+st.dim("— declarative package management"))
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, st.bold("Usage"), st.dim("frmnt [--backend malt|brew] [--config PATH] [--file PATH] [--verbose] COMMAND"))
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, st.bold("Commands"))
+	rows := [][2]string{
+		{"init", "Create an empty managed Brewfile"},
+		{"adopt [--dry-run]", "Import installed packages and select their backend"},
+		{"status [--json]", "Installed state and drift"},
+		{"plan / diff", "Preview reconciliation"},
+		{"apply", "Apply the Brewfile"},
+		{"install / uninstall", "Declare or remove packages"},
+		{"exec / x", "Run formula tools temporarily"},
+		{"run / shell", "Registered project environment"},
+		{"project", "Register/list/remove projects"},
+		{"gc", "Collect managed orphan packages"},
+		{"upgrade / update", "Explicit package/metadata updates"},
+		{"shim", "Install/remove frmnt-owned shim"},
+		{"history", "View operation journal"},
+		{"version", "Wrapper version"},
+	}
+	for _, row := range rows {
+		fmt.Fprintf(&b, "  %s %s\n", st.accent(fmt.Sprintf("%-20s", row[0])), st.dim(row[1]))
+	}
+	fmt.Fprintln(&b)
+	fmt.Fprintln(&b, st.dim("Native-compatible path queries: --prefix, --cellar, --caskroom"))
+	_, _ = io.WriteString(a.Out, b.String())
+}
+
+func planIsSynced(p *plan.Plan) bool {
+	return p != nil && len(p.Install) == 0 && len(p.Remove) == 0 && len(p.Drift) == 0 && len(p.Blocked) == 0
+}
+
 func (a App) render(o options, report statusReport) int {
 	if report.Inventory.Packages == nil {
 		report.Inventory.Packages = []model.Package{}
@@ -306,64 +343,113 @@ func (a App) render(o options, report statusReport) int {
 		}
 		return 0
 	}
-	fmt.Fprintf(a.Out, "%s • %s\nBrewfile %s\n", report.Backend, report.Inventory.Prefix, report.Manifest)
-	fmt.Fprintf(a.Out, "%d installed entries", len(report.Inventory.Packages))
-	if report.Managed != nil {
-		fmt.Fprintf(a.Out, " • %d managed", *report.Managed)
+	st := newStyles(a.Out)
+	var b strings.Builder
+	p := report.Plan
+	synced := !report.ManifestMissing && report.Inventory.Verified && planIsSynced(p)
+	switch {
+	case report.ManifestMissing:
+		fmt.Fprintln(&b, st.warning("! Brewfile missing"))
+	case synced:
+		fmt.Fprintln(&b, st.success("✓ All in sync"))
+	case report.Plan != nil && planIsSynced(p) && !report.Inventory.Verified:
+		fmt.Fprintln(&b, st.warning("! Inventory unverified"))
+	case p != nil:
+		var parts []string
+		if len(p.Install) > 0 {
+			parts = append(parts, fmt.Sprintf("%d to install", len(p.Install)))
+		}
+		if len(p.Remove) > 0 {
+			parts = append(parts, fmt.Sprintf("%d to remove", len(p.Remove)))
+		}
+		if len(p.Drift) > 0 {
+			parts = append(parts, fmt.Sprintf("%d drift", len(p.Drift)))
+		}
+		if len(p.Blocked) > 0 {
+			parts = append(parts, fmt.Sprintf("%d blocked", len(p.Blocked)))
+		}
+		headline := st.warning("! Out of sync")
+		if len(p.Blocked) > 0 {
+			headline = st.danger("✗ Attention needed")
+		}
+		if len(parts) > 0 {
+			headline += "  " + st.dim("("+strings.Join(parts, " · ")+")")
+		}
+		fmt.Fprintln(&b, headline)
 	}
-	fmt.Fprintf(a.Out, " • inventory verified: %t\n", report.Inventory.Verified)
+	fmt.Fprintf(&b, "  %s %s %s\n", st.bold(string(report.Backend)), st.dim("•"), st.accent(report.Inventory.Prefix))
+	fmt.Fprintf(&b, "  %s %s\n", st.bold("Brewfile"), st.accent(report.Manifest))
+	counts := []string{st.bold(fmt.Sprint(len(report.Inventory.Packages))) + " installed entries"}
+	if report.Managed != nil {
+		counts = append(counts, st.bold(fmt.Sprint(*report.Managed))+" managed")
+	}
+	verified := fmt.Sprintf("inventory verified: %t", report.Inventory.Verified)
+	if report.Inventory.Verified {
+		verified = st.success(verified)
+	} else {
+		verified = st.danger(verified)
+	}
+	counts = append(counts, verified)
+	fmt.Fprintf(&b, "  %s\n", strings.Join(counts, " "+st.dim("•")+" "))
 	if other := report.OtherBackend; other != nil {
 		if other.Error != "" {
 			if o.Verbose {
-				fmt.Fprintf(a.Out, "Other backend %s: unavailable (%s)\n", other.Backend, other.Error)
+				fmt.Fprintf(&b, "  %s %s: %s (%s)\n", st.bold("Other backend"), st.accent(string(other.Backend)), st.dim("unavailable"), st.dim(other.Error))
 			}
 		} else {
-			fmt.Fprintf(a.Out, "Other backend %s (%s): %d installed entries\n", other.Backend, other.Prefix, other.Installed)
+			fmt.Fprintf(&b, "  %s %s (%s): %d installed entries\n", st.bold("Other backend"), st.accent(string(other.Backend)), st.dim(other.Prefix), other.Installed)
 			if len(report.Inventory.Packages) == 0 && other.Installed > 0 && other.Verified {
-				fmt.Fprintf(a.Out, "Selected store is empty. Run frmnt --backend %s adopt --dry-run to preview adopting the existing packages.\n", other.Backend)
+				fmt.Fprintf(&b, "  %s\n", st.warning(fmt.Sprintf("Selected store is empty. Run frmnt --backend %s adopt --dry-run to preview adopting the existing packages.", other.Backend)))
 			}
 		}
 	}
 	if report.ManifestMissing {
-		fmt.Fprintln(a.Out, "Brewfile is missing. No reconciliation planned.")
+		fmt.Fprintf(&b, "  %s\n", st.dim("Brewfile is missing. No reconciliation planned."))
 	}
-	a.renderWarnings(report.Inventory.Warnings, o.Verbose)
-	if report.Plan != nil {
-		p := report.Plan
-		for _, group := range []struct {
+	if p != nil {
+		groups := []struct {
 			name    string
+			marker  string
 			actions []plan.Action
+			paint   func(string) string
 		}{
-			{"Install", p.Install}, {"Remove", p.Remove}, {"Drift", p.Drift}, {"Blocked", p.Blocked},
-		} {
+			{"Install", "+", p.Install, st.success},
+			{"Remove", "-", p.Remove, st.danger},
+			{"Drift", "!", p.Drift, st.warning},
+			{"Blocked", "x", p.Blocked, st.danger},
+		}
+		for _, group := range groups {
 			if len(group.actions) == 0 {
 				continue
 			}
-			fmt.Fprintln(a.Out, group.name)
+			fmt.Fprintf(&b, "\n%s %s\n", group.paint(group.marker+" "+group.name), st.dim(fmt.Sprintf("(%d)", len(group.actions))))
 			for _, act := range group.actions {
-				fmt.Fprintf(a.Out, "  %s %s — %s\n", act.ID.Kind, act.ID.Name, act.Reason)
+				fmt.Fprintf(&b, "  %s %s %s %s %s\n", group.paint(group.marker), st.kind(act.ID.Kind), st.bold(act.ID.Name), st.dim("—"), st.dim(act.Reason))
 			}
 		}
 		if len(p.Retained) > 0 {
 			if !o.Verbose {
-				fmt.Fprintf(a.Out, "Retained: %d packages (hidden; use --verbose or --json for details)\n", len(p.Retained))
+				fmt.Fprintf(&b, "\n%s %s\n", st.dim(fmt.Sprintf("Retained: %d packages", len(p.Retained))), st.dim("(hidden; use --verbose or --json for details)"))
 			} else {
-				fmt.Fprintln(a.Out, "Retained")
+				fmt.Fprintf(&b, "\n%s %s\n", st.dim("Retained"), st.dim(fmt.Sprintf("(%d)", len(p.Retained))))
 				for _, act := range p.Retained {
-					fmt.Fprintf(a.Out, "  %s %s — %s\n", act.ID.Kind, act.ID.Name, act.Reason)
+					fmt.Fprintf(&b, "  %s %s %s %s %s\n", st.dim("·"), st.dim(string(act.ID.Kind)), st.dim(act.ID.Name), st.dim("—"), st.dim(act.Reason))
 				}
 			}
 		}
 	}
+	_, _ = io.WriteString(a.Out, b.String())
+	a.renderWarnings(report.Inventory.Warnings, o.Verbose)
 	return 0
 }
 
 // renderWarnings keeps default diagnostics concise by grouping repetitive
 // per-package inventory warnings. --verbose prints each original line.
 func (a App) renderWarnings(warnings []string, verbose bool) {
+	st := newStyles(a.Err)
 	if verbose {
 		for _, w := range warnings {
-			fmt.Fprintln(a.Err, "warning:", w)
+			fmt.Fprintln(a.Err, st.warning("warning:"), w)
 		}
 		return
 	}
@@ -395,20 +481,21 @@ func (a App) renderWarnings(warnings []string, verbose bool) {
 			}
 		}
 		if !matched {
-			fmt.Fprintln(a.Err, "warning:", w)
+			fmt.Fprintln(a.Err, st.warning("warning:"), w)
 		}
 	}
 	for _, prefix := range order {
 		g := groups[prefix]
 		if len(g.names) == 1 {
-			fmt.Fprintln(a.Err, "warning:", strings.TrimSpace(prefix), g.names[0])
+			fmt.Fprintln(a.Err, st.warning("warning:"), strings.TrimSpace(prefix), g.names[0])
 		} else {
-			fmt.Fprintf(a.Err, "warning: %s (%d packages; use --verbose or --json for details)\n", strings.TrimSpace(prefix), len(g.names))
+			fmt.Fprintf(a.Err, "%s %s %s\n", st.warning("warning:"), st.bold(strings.TrimSpace(prefix)), st.dim(fmt.Sprintf("(%d packages; use --verbose or --json for details)", len(g.names))))
 		}
 	}
 }
 
 func (a App) fail(err error, code int) int {
-	fmt.Fprintln(a.Err, "frmnt:", err)
+	st := newStyles(a.Err)
+	fmt.Fprintln(a.Err, st.danger("frmnt:"), st.danger(err.Error()))
 	return code
 }

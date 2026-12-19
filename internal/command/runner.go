@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,7 +22,23 @@ type ExecRunner struct{}
 
 var _ model.Runner = ExecRunner{}
 
+// Run executes a command and buffers stdout and stderr.
 func (ExecRunner) Run(ctx context.Context, spec model.Command) (model.Result, error) {
+	return run(ctx, spec, nil)
+}
+
+// RunStream executes a command like Run, additionally reporting each complete
+// stdout or stderr line to onLine as it arrives. Output splitting treats both
+// newline and carriage return as line boundaries so native progress output
+// updates the reported line instead of growing without bound.
+func (ExecRunner) RunStream(ctx context.Context, spec model.Command, onLine func(string)) (model.Result, error) {
+	if onLine == nil {
+		return run(ctx, spec, nil)
+	}
+	return run(ctx, spec, onLine)
+}
+
+func run(ctx context.Context, spec model.Command, onLine func(string)) (model.Result, error) {
 	if !filepath.IsAbs(spec.Executable) {
 		return model.Result{}, fmt.Errorf("executable must be absolute")
 	}
@@ -55,9 +72,21 @@ func (ExecRunner) Run(ctx context.Context, spec model.Command) (model.Result, er
 	sort.Strings(env)
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var streams []*lineStream
+	if onLine == nil {
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+	} else {
+		outStream := &lineStream{onLine: onLine}
+		errStream := &lineStream{onLine: onLine}
+		streams = []*lineStream{outStream, errStream}
+		cmd.Stdout = io.MultiWriter(&stdout, outStream)
+		cmd.Stderr = io.MultiWriter(&stderr, errStream)
+	}
 	err := cmd.Run()
+	for _, stream := range streams {
+		stream.Flush()
+	}
 	result := model.Result{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -66,4 +95,43 @@ func (ExecRunner) Run(ctx context.Context, spec model.Command) (model.Result, er
 		return result, fmt.Errorf("run %s: %w", spec.Executable, err)
 	}
 	return result, nil
+}
+
+// lineStream splits a byte stream into lines for live progress updates while
+// preserving the complete bytes in the destination buffer.
+type lineStream struct {
+	pending []byte
+	onLine  func(string)
+}
+
+func (s *lineStream) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b == '\n' || b == '\r' {
+			s.emit()
+			continue
+		}
+		s.pending = append(s.pending, b)
+	}
+	return len(p), nil
+}
+
+func (s *lineStream) Flush() {
+	if len(s.pending) > 0 {
+		s.emit()
+	}
+}
+
+func (s *lineStream) emit() {
+	line := strings.TrimSpace(string(s.pending))
+	s.pending = s.pending[:0]
+	if line == "" {
+		return
+	}
+	// Avoid retaining an unbounded partial line from a chatty malformed tool.
+	if len(line) > 4096 {
+		line = line[len(line)-4096:]
+	}
+	if s.onLine != nil {
+		s.onLine(line)
+	}
 }

@@ -19,6 +19,7 @@ import (
 	"frmnt/internal/manifest"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
+	"frmnt/internal/progress"
 	"frmnt/internal/state"
 )
 
@@ -535,7 +536,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if err = db.Record(ctx, scope, op); err != nil {
 		return result, err
 	}
-	for _, id := range promotions {
+	for i, id := range promotions {
 		if promote, ok := e.Mutator.(promoter); ok {
 			if !s.Verified {
 				return result, errors.New("inventory unverified before promotion")
@@ -549,9 +550,11 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			if err = db.Record(ctx, scope, op); err != nil {
 				return result, err
 			}
+			progress.Emit(ctx, progress.Event{Action: "Linking", ID: id, Index: i + 1, Total: len(promotions)})
 			if err = promote.Promote(ctx, id, o.NoLink); err != nil {
 				return result, err
 			}
+			progress.Emit(ctx, progress.Event{Action: "Linking", ID: id, Index: i + 1, Total: len(promotions), Done: true})
 			s, err = e.Observe(ctx)
 			if err != nil || !s.Verified || !has(s, id) {
 				return result, errors.New("promotion could not be verified")
@@ -570,7 +573,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			}
 		}
 	}
-	for _, a := range p.Install {
+	for i, a := range p.Install {
 		if has(s, a.ID) {
 			continue
 		}
@@ -605,6 +608,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			}
 		}
 		prev := s
+		progress.Emit(ctx, progress.Event{Action: "Installing", ID: a.ID, Index: i + 1, Total: len(p.Install)})
 		if err = e.Mutator.Install(ctx, a.ID, opt); err != nil {
 			return result, fmt.Errorf("install %s: %w", a.ID.Name, err)
 		}
@@ -639,6 +643,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 				return result, fmt.Errorf("service %s: %w", a.ID.Name, err)
 			}
 		}
+		progress.Emit(ctx, progress.Event{Action: "Installing", ID: a.ID, Index: i + 1, Total: len(p.Install), Done: true})
 	}
 	// Every desired root currently observed, plus its known installed closure, is managed.
 	if s.Verified {
@@ -666,6 +671,8 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			return result, fmt.Errorf("removal plan expanded after installation: %s; rerun apply", a.ID.Name)
 		}
 	}
+	removalTotal := len(p.Remove)
+	removedCount := 0
 	for len(p.Remove) > 0 {
 		a := p.Remove[0]
 		if !allowed[a.ID] {
@@ -723,6 +730,8 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 				return result, fmt.Errorf("stop service %s: %w", a.ID.Name, err)
 			}
 		}
+		removedCount++
+		progress.Emit(ctx, progress.Event{Action: "Removing", ID: a.ID, Index: removedCount, Total: removalTotal})
 		if req.Zap && contains(req.Remove, a.ID) {
 			z, ok := e.Mutator.(zapper)
 			if !ok {
@@ -755,6 +764,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 		result.Snapshot = s
 		result.Removed = append(result.Removed, a.ID)
+		progress.Emit(ctx, progress.Event{Action: "Removing", ID: a.ID, Index: removedCount, Total: removalTotal, Done: true})
 	}
 	result.Plan = p
 	result.Snapshot = s

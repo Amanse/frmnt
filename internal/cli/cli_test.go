@@ -165,3 +165,82 @@ func TestGCProjectsEphemeralIsActionable(t *testing.T) {
 		t.Fatalf("code=%d %s", code, errOut.String())
 	}
 }
+
+func TestRenderSyncedHeadlineAndColor(t *testing.T) {
+	var out, errOut bytes.Buffer
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("FORCE_COLOR", "1")
+	a := App{Out: &out, Err: &errOut}
+	report := statusReport{
+		Backend:   model.Homebrew,
+		Manifest:  "/tmp/Brewfile",
+		Inventory: model.Snapshot{Prefix: "/opt/homebrew", Verified: true},
+		Plan:      &plan.Plan{},
+	}
+	if code := a.render(options{}, report); code != 0 {
+		t.Fatal(code)
+	}
+	text := out.String()
+	if !strings.Contains(text, "\x1b[") {
+		t.Fatalf("forced color output has no ANSI: %q", text)
+	}
+	firstLine := strings.SplitN(text, "\n", 2)[0]
+	if !strings.Contains(firstLine, "All in sync") || !strings.Contains(firstLine, "\x1b[1;38;5;79m") {
+		t.Fatalf("headline is not highlighted: %q", firstLine)
+	}
+	if !strings.Contains(text, "inventory verified: true") {
+		t.Fatalf("missing status details: %q", text)
+	}
+	out.Reset()
+	report.Plan = &plan.Plan{Install: []plan.Action{{ID: model.ID{Kind: model.Formula, Name: "jq"}, Reason: "desired and missing"}}}
+	if code := a.render(options{}, report); code != 0 {
+		t.Fatal(code)
+	}
+	if first := strings.SplitN(out.String(), "\n", 2)[0]; !strings.Contains(first, "Out of sync") || !strings.Contains(first, "\x1b[1;38;5;179m") {
+		t.Fatalf("drift headline missing: %q", first)
+	}
+}
+
+func TestRenderPlainOutputHasNoANSI(t *testing.T) {
+	var out, errOut bytes.Buffer
+	t.Setenv("NO_COLOR", "1")
+	a := App{Out: &out, Err: &errOut}
+	report := statusReport{
+		Backend:   model.Malt,
+		Manifest:  "/tmp/Brewfile",
+		Inventory: model.Snapshot{Prefix: "/opt/malt", Verified: true},
+		Plan:      &plan.Plan{},
+	}
+	if code := a.render(options{}, report); code != 0 {
+		t.Fatal(code)
+	}
+	if strings.Contains(out.String(), "\x1b[") || !strings.Contains(out.String(), "All in sync") {
+		t.Fatalf("unexpected plain output: %q", out.String())
+	}
+}
+
+func TestProgressFrameShowsBarAndLastLine(t *testing.T) {
+	st := styleSet{color: false}
+	id := model.ID{Kind: model.Formula, Name: "alpha"}
+	lines := progressFrame("Installing", id, 1, 2, 5, false, "\x1b[31m==> Pouring alpha\x1b[0m", 100, st)
+	if len(lines) != 3 {
+		t.Fatalf("lines: %q", lines)
+	}
+	if !strings.Contains(lines[0], "[1/2] Installing formula alpha") {
+		t.Fatalf("header: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "█") || !strings.Contains(lines[1], "░") || !strings.Contains(lines[1], "%") {
+		t.Fatalf("bar: %q", lines[1])
+	}
+	if !strings.Contains(lines[2], "==> Pouring alpha") || strings.Contains(lines[2], "\x1b") {
+		t.Fatalf("detail: %q", lines[2])
+	}
+	for _, line := range lines {
+		if len([]rune(line)) > 100 {
+			t.Fatalf("line too wide: %q", line)
+		}
+	}
+	if got := cleanProgressLine("tab\there\x07"); got != "tab here" {
+		t.Fatalf("cleaned %q", got)
+	}
+}

@@ -10,6 +10,7 @@ This file tracks every implementation change made on this branch so the work can
 - `678847f` — Hide unavailable other backend unless verbose.
 - `1423825` — Add frmnt project Brewfile and report project manifest in results.
 - `a9b76a3` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
+- `0b20423` — Add terminal colors, clearer status formatting, and live install progress bar with last native output line.
 
 ## Implemented details
 
@@ -101,6 +102,34 @@ Migration note for this Mac:
 
 - `go@1.26` was installed into the system Homebrew store by the earlier `--project apply`. Under the new system-scope rules it is a managed package with no system declaration and appears as an explicit `Remove` candidate in `frmnt plan` (`managed package no longer desired`), not as a system desired package. Running `frmnt gc` (or `frmnt uninstall go@1.26`) removes that legacy system-store package; subsequent `frmnt run -- go ...` uses ephemeral/no-link semantics by default (or the configured dedicated project store).
 - A physically separate store requires a second backend installation. On this Mac Homebrew is the only available backend; Malt is configured as an optional second backend but its executable `/opt/homebrew/bin/malt` and `/opt/malt` prefix are currently absent. `project_store: ephemeral` works with the single Homebrew store; `project_store: malt` will become active once that backend is installed/configured.
+
+
+### 6. Terminal coloring, formatting, and live mutation progress
+
+Files: `internal/cli/style.go`, `internal/cli/progress.go`, `internal/cli/progress_test.go`, `internal/cli/cli.go`, `internal/cli/operations.go`, `internal/cli/adopt.go`, `internal/cli/cli_test.go`, `internal/progress/progress.go`, `internal/command/runner.go`, `internal/command/runner_test.go`, `internal/backend/mutate/adapter.go`, `internal/backend/mutate/adapter_test.go`, `internal/reconcile/engine.go`, `README.md`, `docs/EXECUTION-PLAN.md`.
+
+Formatting/color:
+
+- `styleSet` (`internal/cli/style.go`) applies ANSI emphasis only for interactive terminals; disabled by `NO_COLOR` or `TERM=dumb`, enabled by `FORCE_COLOR`/`CLICOLOR_FORCE` or TTY detection. Redirected output, tests and `--json` stay plain.
+- `frmnt status`/`plan` now leads with a bold green `✓ All in sync` when the plan has no pending actions and inventory is verified; otherwise a highlighted `! Out of sync` / `✗ Attention needed` headline with counts, `! Brewfile missing`, or `! Inventory unverified`. Details are indented below; `Install`/`Remove`/`Drift`/`Blocked` groups are color-coded with markers and counts; `Retained` remains summarized unless verbose.
+- Package names are bold, kinds and paths accented, verified state green/red, warnings amber, errors red. Styled outputs cover status/plan/result, help/version, adopt, init, project, history, leases, shim, query list/info, bundle check/list, upgrade/update/cache, confirmation prompts and action confirmations.
+- Warnings are emitted after the main human report so the highlighted headline is the first thing on a terminal; grouped warning text and `--verbose` behavior are unchanged.
+- Native-compatible path output, raw `brew`/`malt` search/version passthrough, and JSON remain unstyled.
+
+Live install progress:
+
+- New lightweight `internal/progress` package carries transient events (`Action`, package `ID`, `Index`/`Total`, `Line`, `Done`) through `context.Context`; no required method was added to the stable `model.Runner` interface.
+- `command.ExecRunner` adds optional `RunStream(ctx, spec, onLine)` which splits stdout/stderr lines on `\n` and `\r`, forwards non-empty lines, flushes a trailing partial line, and still returns the complete buffered stdout/stderr and same cancellation/error behavior as `Run`.
+- `mutate.Adapter` uses `RunStream` when the runner implements it and a progress observer is active, but only for mutation verbs (`install`, `uninstall`, `upgrade`, `update`, `reinstall`, `cleanup`, `purge`, `zap`, `link`, `unlink`) so metadata/trust JSON does not flash.
+- Reconcile engine emits indexed `Installing`/`Removing`/`Linking` events around package mutations; CLI `upgrade`, `update`, and `cache` emit their own events.
+- `internal/cli/progress.go` renders a transient three-line status panel to stderr on a TTY: `[i/N] Installing formula name`, an animated Unicode bar with percentage tied to package progress, and `↳ <latest clean native output line>`. Output lines are ANSI-stripped/control-cleaned, truncated to terminal width, and the panel is cleared (and cursor restored) before final results/errors. Non-TTY/JSON/dry-run/`TERM=dumb` paths emit no control sequences.
+
+Tests added:
+
+- `internal/command/runner_test.go` — `TestExecRunnerStreamsLines` verifies newline/carriage-return/partial-line streaming with full buffered result preserved.
+- `internal/backend/mutate/adapter_test.go` — `TestAdapterStreamsMutationOutputIntoCtxObserver`.
+- `internal/cli/cli_test.go` — `TestRenderSyncedHeadlineAndColor`, `TestRenderPlainOutputHasNoANSI`, `TestProgressFrameShowsBarAndLastLine`.
+- `internal/cli/progress_test.go` — `TestProgressDisplayDrawsAndClears` verifies header, bar, last line, clear escape sequence and cursor restore.
 
 ### Verification performed
 

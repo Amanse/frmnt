@@ -79,6 +79,12 @@ These commands may change package state when actually invoked. Begin with `--dry
 
 When a bare `exec`/`x` command has multiple provider formulae (for example `go`), an interactive terminal shows a comma-style fuzzy picker; use `--formulae=NAME` for noninteractive selection. Plan output keeps `Retained` summarized to a count; pass `--verbose`/`-v` or `--json` for the full retained list and all inventory warnings. Read-only native-compatible prefix queries and selected `bundle` aliases are supported. Unknown commands are rejected rather than forwarded to another package manager. Use native Homebrew or Malt independently when needed.
 
+## Terminal output
+
+Human output is styled only on an interactive terminal (respect `NO_COLOR` and `TERM=dumb`; `FORCE_COLOR=1`/`CLICOLOR_FORCE=1` force ANSI). The most important state is highlighted first: `frmnt status`/`plan` prints a bold green `All in sync` headline when nothing needs action, or a highlighted `Out of sync` / attention headline with counts and colored `Install`, `Remove`, `Drift`, and `Blocked` groups. Warnings and errors use amber/red labels; package names, paths, and verification state are emphasized. `--json` remains unstyled machine output.
+
+While a native mutation runs on a terminal (install, remove, upgrade, update, cache cleanup), frmnt shows a transient two-part progress panel on stderr: `[1/N] Installing formula NAME`, an animated progress bar tied to package count, and the latest line of native backend output below it. The panel is cleared before the final result and is omitted on noninteractive/redirected output, `--json`, and dry runs.
+
 ## Optional shim
 
 ```sh
