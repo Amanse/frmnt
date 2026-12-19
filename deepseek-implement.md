@@ -16,7 +16,7 @@ This file tracks every implementation change made on this branch so the work can
 
 - `461706f` — Add dedicated frmnt store for projects, exec, and disposable non-system packages, with `frmnt gc` always clearing it.
 
-- `01e503a` — Prevent and repair accidental Homebrew clones in the frmnt store and use source Homebrew metadata for provider discovery.
+- `2cf7c4e` — Prevent and repair accidental Homebrew clones in the frmnt store and use source Homebrew metadata for provider discovery.
 
 ## Implemented details
 
