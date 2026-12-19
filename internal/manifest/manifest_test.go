@@ -228,3 +228,49 @@ func TestRejectExecutableHashKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeNameNormalization(t *testing.T) {
+	src := []byte("tap 'Acme/homebrew-tools'\n" +
+		"brew 'Acme/homebrew-tools/Foo'\n" +
+		"cask 'Acme/homebrew-tools/Bar'\n" +
+		"brew 'Homebrew/homebrew-core/Git'\n" +
+		"brew 'Homebrew/homebrew/Jq'\n" +
+		"cask 'Homebrew/homebrew-cask/Firefox'\n")
+	d, err := Parse(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []model.ID{
+		{Kind: model.Tap, Name: "acme/tools"},
+		{Kind: model.Formula, Name: "acme/tools/foo"},
+		{Kind: model.Cask, Name: "acme/tools/bar"},
+		{Kind: model.Formula, Name: "git"},
+		{Kind: model.Formula, Name: "jq"},
+		{Kind: model.Cask, Name: "firefox"},
+	}
+	for i, id := range want {
+		if d.Entries[i].ID != id {
+			t.Fatalf("%d: got %+v want %+v", i, d.Entries[i].ID, id)
+		}
+	}
+	if !bytes.Equal(d.Source, src) {
+		t.Fatal("source changed")
+	}
+	out, err := d.Add(model.ID{Kind: model.Formula, Name: "ACME/homebrew-tools/FOO"})
+	if err != nil || !bytes.Equal(out, src) {
+		t.Fatalf("%q %v", out, err)
+	}
+	if _, err = Parse([]byte("brew 'Git'\nbrew 'homebrew/core/git', link: false\n")); err == nil {
+		t.Fatal("missed conflicting normalized entries")
+	}
+}
+func TestLeadingZeroIntegersRejected(t *testing.T) {
+	for _, src := range []string{"mas 'Xcode', id: 0123", "brew 'git', args: [-012]", "brew 'git', args: [00]"} {
+		if _, err := Parse([]byte(src)); err == nil {
+			t.Errorf("accepted %s", src)
+		}
+	}
+	if _, err := Parse([]byte("brew 'git', args: [0, -1, 123]")); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -201,6 +201,10 @@ func (p *parser) value(depth int) (any, error) {
 			return n, p.err
 		}
 	case "int":
+		digits := strings.TrimPrefix(t.val, "-")
+		if len(digits) > 1 && digits[0] == '0' {
+			return nil, p.fail("leading-zero integer unsupported")
+		}
 		n, e := strconv.ParseInt(t.val, 10, 64)
 		if e != nil {
 			return nil, p.fail("invalid integer")
@@ -458,13 +462,32 @@ func Load(path string) (Document, error) {
 	}
 	return Parse(b)
 }
+
+// normalize mirrors Bundle's case and tap-prefix normalization while retaining
+// non-core qualifiers so distinct third-party roots remain distinct.
 func normalize(id model.ID) model.ID {
 	switch id.Kind {
-	case model.Formula:
-		id.Name = strings.TrimPrefix(id.Name, "homebrew/core/")
-	case model.Cask:
-		id.Name = strings.TrimPrefix(id.Name, "homebrew/cask/")
+	case model.Formula, model.Cask, model.Tap:
+		id.Name = strings.ToLower(id.Name)
+	default:
+		return id
 	}
+	parts := strings.Split(id.Name, "/")
+	if id.Kind == model.Tap && len(parts) == 2 {
+		parts[1] = strings.TrimPrefix(parts[1], "homebrew-")
+	}
+	if (id.Kind == model.Formula || id.Kind == model.Cask) && len(parts) == 3 {
+		parts[1] = strings.TrimPrefix(parts[1], "homebrew-")
+		if id.Kind == model.Formula && ((parts[0] == "homebrew" && (parts[1] == "core" || parts[1] == "homebrew")) || (parts[0] == "linuxbrew" && parts[1] == "core")) {
+			id.Name = parts[2]
+			return id
+		}
+		if id.Kind == model.Cask && parts[0] == "homebrew" && parts[1] == "cask" {
+			id.Name = parts[2]
+			return id
+		}
+	}
+	id.Name = strings.Join(parts, "/")
 	return id
 }
 func directive(k model.Kind) (string, bool) {
