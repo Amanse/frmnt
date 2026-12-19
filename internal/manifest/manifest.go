@@ -5,6 +5,7 @@ package manifest
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"reflect"
 	"strconv"
@@ -32,7 +33,7 @@ var kinds = map[string]model.Kind{
 }
 var options = map[string]map[string]bool{
 	"brew":   keys("args,link, restart_service, start_service, conflict, conflicts_with"),
-	"cask":   keys("args,appdir,greedy,require_sha,conflicts_with"),
+	"cask":   keys("args,appdir,greedy,require_sha,conflicts_with,trusted"),
 	"tap":    keys("clone_target,branch,force_auto_update,custom_remote"),
 	"mas":    keys("id,version"),
 	"vscode": keys("version"), "go": keys("args"), "cargo": keys("args"),
@@ -289,9 +290,13 @@ func (p *parser) key() (string, error) {
 		return "", p.fail("expected literal key")
 	}
 	k := p.t.val
+	bare := p.t.kind == "word"
 	p.advance()
 	if p.t.kind != ":" && p.t.kind != "=>" {
 		return "", p.fail("expected : or =>")
+	}
+	if p.t.kind == "=>" && bare {
+		return "", p.fail("bare hash key is executable")
 	}
 	p.advance()
 	return k, p.err
@@ -334,8 +339,16 @@ func Parse(source []byte) (Document, error) {
 			return Document{}, p.fail("expected literal package name")
 		}
 		id := model.ID{Kind: kind, Name: p.t.val}
-		if !validName(id.Name) {
+		if name == "mas" {
+			if id.Name == "" || strings.ContainsAny(id.Name, "\r\n\x00") {
+				return Document{}, p.fail("invalid App Store name")
+			}
+		} else if !validName(id.Name) {
 			return Document{}, p.fail("invalid package name")
+		}
+		id = normalize(id)
+		if id.Name == "" {
+			return Document{}, p.fail("invalid normalized package name")
 		}
 		end := p.t.end
 		p.advance()
@@ -345,6 +358,15 @@ func Parse(source []byte) (Document, error) {
 			p.skipNL()
 			if paren && p.t.kind == ")" {
 				break
+			}
+			if name == "tap" && p.t.kind == "str" && len(opts) == 0 {
+				if p.t.val == "" || strings.ContainsAny(p.t.val, "\r\n\x00") {
+					return Document{}, p.fail("invalid tap URL")
+				}
+				opts["url"] = p.t.val
+				end = p.t.end
+				p.advance()
+				continue
 			}
 			k, e := p.key()
 			if e != nil {
@@ -379,6 +401,18 @@ func Parse(source []byte) (Document, error) {
 		}
 		if p.t.kind != "\n" && p.t.kind != "eof" {
 			return Document{}, p.fail("unexpected syntax after declaration")
+		}
+		if name == "mas" {
+			n, ok := opts["id"].(int64)
+			if !ok || n <= 0 {
+				return Document{}, fmt.Errorf("line %d: mas requires a positive integer id", line)
+			}
+			id.Name = strconv.FormatInt(n, 10)
+		}
+		if trusted, ok := opts["trusted"]; ok {
+			if _, valid := trusted.(bool); !valid {
+				return Document{}, fmt.Errorf("line %d: trusted must be a boolean", line)
+			}
 		}
 		if old, ok := seen[id]; ok && !reflect.DeepEqual(old, opts) {
 			return Document{}, fmt.Errorf("line %d: conflicting declarations for %s %s", line, kind, id.Name)
@@ -418,11 +452,20 @@ func Load(path string) (Document, error) {
 	if st.Size() > 16<<20 {
 		return Document{}, fmt.Errorf("manifest exceeds 16 MiB")
 	}
-	b, e := os.ReadFile(path)
+	b, e := io.ReadAll(io.LimitReader(f, (16<<20)+1))
 	if e != nil {
 		return Document{}, e
 	}
 	return Parse(b)
+}
+func normalize(id model.ID) model.ID {
+	switch id.Kind {
+	case model.Formula:
+		id.Name = strings.TrimPrefix(id.Name, "homebrew/core/")
+	case model.Cask:
+		id.Name = strings.TrimPrefix(id.Name, "homebrew/cask/")
+	}
+	return id
 }
 func directive(k model.Kind) (string, bool) {
 	for name, kind := range kinds {
@@ -433,6 +476,7 @@ func directive(k model.Kind) (string, bool) {
 	return "", false
 }
 func (d Document) Add(id model.ID) ([]byte, error) {
+	id = normalize(id)
 	name, ok := directive(id.Kind)
 	if !ok || !validName(id.Name) {
 		return nil, fmt.Errorf("invalid manifest ID %v", id)
@@ -450,10 +494,19 @@ func (d Document) Add(id model.ID) ([]byte, error) {
 	if len(out) > 0 && out[len(out)-1] != '\n' {
 		out = append(out, nl...)
 	}
-	out = append(out, []byte(name+" '"+id.Name+"'"+nl)...)
+	if id.Kind == "mas" {
+		n, err := strconv.ParseInt(id.Name, 10, 64)
+		if err != nil || n <= 0 || strconv.FormatInt(n, 10) != id.Name {
+			return nil, fmt.Errorf("invalid App Store ID %q", id.Name)
+		}
+		out = append(out, []byte(name+" '"+id.Name+"', id: "+id.Name+nl)...)
+	} else {
+		out = append(out, []byte(name+" '"+id.Name+"'"+nl)...)
+	}
 	return out, nil
 }
 func (d Document) Remove(id model.ID) ([]byte, error) {
+	id = normalize(id)
 	if _, ok := directive(id.Kind); !ok || !validName(id.Name) {
 		return nil, fmt.Errorf("invalid manifest ID %v", id)
 	}

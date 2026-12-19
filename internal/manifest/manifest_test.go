@@ -168,3 +168,63 @@ func TestRemoveMultilineComments(t *testing.T) {
 		t.Fatalf("%q", out)
 	}
 }
+
+func TestRealBundleForms(t *testing.T) {
+	source := []byte("cask \"indaco/tap/malt\", trusted: true\n" +
+		"brew 'homebrew/core/git'\n" +
+		"cask 'homebrew/cask/visual-studio-code'\n" +
+		"mas 'Xcode 16', id: 123\n" +
+		"tap 'acme/tools', 'https://example.org/acme.git', branch: 'main'\n")
+	d, err := Parse(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []model.ID{
+		{Kind: model.Cask, Name: "indaco/tap/malt"},
+		{Kind: model.Formula, Name: "git"},
+		{Kind: model.Cask, Name: "visual-studio-code"},
+		{Kind: "mas", Name: "123"},
+		{Kind: model.Tap, Name: "acme/tools"},
+	}
+	for i, id := range ids {
+		if d.Entries[i].ID != id {
+			t.Fatalf("entry %d: %+v", i, d.Entries[i])
+		}
+	}
+	if d.Entries[0].Options["trusted"] != true || d.Entries[4].Options["url"] != "https://example.org/acme.git" {
+		t.Fatal(d.Entries)
+	}
+	out, err := d.Remove(model.ID{Kind: model.Formula, Name: "homebrew/core/git"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(out, []byte("homebrew/core/git")) || !bytes.Contains(out, []byte("mas 'Xcode 16', id: 123")) {
+		t.Fatalf("%q", out)
+	}
+	out, err = d.Add(model.ID{Kind: "mas", Name: "456"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = Parse(out); err != nil {
+		t.Fatal(err)
+	}
+}
+func TestRejectExecutableHashKeys(t *testing.T) {
+	for _, src := range []string{
+		"brew 'git', args => []",
+		"brew 'git', args: { foo => [] }",
+		"cask 'foo', trusted: 'true'",
+		"mas 'Xcode 16'",
+		"mas 'Xcode 16', id: '123'",
+		"brew 'homebrew/core/'",
+	} {
+		if _, err := Parse([]byte(src)); err == nil {
+			t.Errorf("accepted %s", src)
+		}
+	}
+	for _, src := range []string{"brew 'git', args: { :foo => [], 'bar' => true }"} {
+		if _, err := Parse([]byte(src)); err != nil {
+			t.Errorf("%s: %v", src, err)
+		}
+	}
+}

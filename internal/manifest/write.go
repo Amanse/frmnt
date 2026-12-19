@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 )
 
 // Write replaces the resolved regular file atomically. A nil before denotes
 // creation of an absent path. Existing files must match before exactly.
+// The byte-only API cannot detect a same-content symlink retarget between
+// Load and Write. Identity is checked throughout the Write operation itself.
+// An uncooperative writer can still race the final check and rename.
 func Write(path string, before, after []byte) error {
 	if path == "" {
 		return fmt.Errorf("empty manifest path")
@@ -107,9 +111,13 @@ func checkContent(path string, original os.FileInfo, before []byte) error {
 	if !os.SameFile(info, original) {
 		return fmt.Errorf("manifest identity changed")
 	}
-	b, err := os.ReadFile(path)
+	b, err := io.ReadAll(io.LimitReader(f, int64(len(before))+1))
 	if err != nil {
 		return err
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(current, original) {
+		return fmt.Errorf("manifest identity changed")
 	}
 	if !bytes.Equal(b, before) {
 		return fmt.Errorf("manifest content changed")
