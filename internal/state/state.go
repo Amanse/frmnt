@@ -37,6 +37,9 @@ type Lease struct {
 	PID          int
 	ProcessStart string
 	Started      time.Time
+	// Retained marks a lease kept because background descendants could not be
+	// ruled out. It is never auto-reaped and requires explicit release.
+	Retained bool `json:",omitempty"`
 }
 type Project struct {
 	Path  string

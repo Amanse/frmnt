@@ -11,7 +11,9 @@ This file tracks every implementation change made on this branch so the work can
 - `1423825` — Add frmnt project Brewfile and report project manifest in results.
 - `a9b76a3` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
 - `0c3349f` — Add terminal colors, clearer status formatting, and live install progress bar with last native output line.
+- `5222fe0` — Mark retained leases so they are not auto-reaped after uncertain executions, and name the interactive TTY retention reason.
 - `e87b296` — Reap stale execution leases and scope lease conflicts to protected package changes.
+
 ## Implemented details
 
 ### 1. In-place adoption (`frmnt adopt`)
@@ -148,6 +150,22 @@ Tests added:
 
 - `internal/cli/lease_test.go` — `TestLeaseActiveUsesProcessStartIdentity` matches start timestamp, treats reused PID as stale, and missing output as stale.
 - `internal/reconcile/engine_test.go` — `TestStaleLeaseIsPrunedAutomatically`, `TestActiveLeaseAllowsUnrelatedInstall`, `TestActiveLeaseBlocksOverlappingPromotion`, `TestPreviewIgnoresStaleLease`, `TestActiveLeaseRetainsClearedStorePackages`.
+
+
+### 8. Retained lease marker and explicit interactive warning
+
+Problem addressed: interactive TTY executions are deliberately treated as uncertain because the child shares the terminal foreground group and can leave background descendants. The previous stale-lease reaping checked the frmnt process PID, so an intentionally retained lease became `stale` and was auto-reaped after frmnt exited, undermining that protection.
+
+- Added `Lease.Retained bool` (`json:",omitempty"`) in `internal/state/state.go`; old records without it remain valid. `Engine.RetainLease` sets it.
+- `Engine.leaseIsActive` and CLI `leaseActive` always treat `Retained` leases as active/null-stale; stale reaping never removes them. Explicit `frmnt leases release TOKEN --yes` still removes them because `Release` skips pruning and matches the token.
+- `execute` marks the lease retained with a background-timeout context before printing retained warnings for RunTracked error, exit >=128, and uncertain execution. Interactive TTY uncertain warnings now say `Interactive terminal execution; background descendants cannot be ruled out; lease retained:`. Noninteractive background uncertainty keeps the existing message.
+- `frmnt leases` labels retained leases `retained` instead of `stale`/`active`.
+- Current local lease `d3b19a1932b6998c624f90df996ba0f8` predates the marker and remains `stale`; it will be reaped or can be released explicitly.
+
+Tests added:
+
+- `internal/cli/lease_test.go` — `TestLeaseActiveTreatsRetainedAsActive`.
+- `internal/reconcile/engine_test.go` — `TestRetainedLeaseSurvivesStaleProcessIdentity` verifies retained lease survives stale process callback and retains cleared-store packages.
 
 ### Verification performed
 

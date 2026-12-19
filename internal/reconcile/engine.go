@@ -346,7 +346,7 @@ func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, 
 	return
 }
 func (e Engine) leaseIsActive(ctx context.Context, lease state.Lease) bool {
-	if e.LeaseActive == nil {
+	if lease.Retained || e.LeaseActive == nil {
 		return true
 	}
 	active, err := e.LeaseActive(ctx, lease)

@@ -36,3 +36,11 @@ func TestLeaseActiveUsesProcessStartIdentity(t *testing.T) {
 		t.Fatalf("missing start must be stale: active=%t err=%v", active, err)
 	}
 }
+
+func TestLeaseActiveTreatsRetainedAsActive(t *testing.T) {
+	a := App{Runner: leaseRunner{stdout: ""}}
+	active, err := a.leaseActive(context.Background(), state.Lease{PID: 4242, ProcessStart: "gone", Retained: true})
+	if err != nil || !active {
+		t.Fatalf("retained lease was reaped: active=%t err=%v", active, err)
+	}
+}

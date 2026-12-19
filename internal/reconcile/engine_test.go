@@ -443,3 +443,28 @@ func TestActiveLeaseRetainsClearedStorePackages(t *testing.T) {
 		t.Fatalf("leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
 	}
 }
+
+func TestRetainedLeaseSurvivesStaleProcessIdentity(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	leased, drift := formula("leased"), formula("drift")
+	f.snapshot.Packages = []model.Package{packageOf(leased), packageOf(drift)}
+	token, err := e.Reserve(ctx, []model.ID{leased}, 4242, "old-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = e.RetainLease(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return false, nil }
+	if _, err = e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f.snapshot, leased) || has(f.snapshot, drift) {
+		t.Fatalf("retained lease lost: leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Leases) != 1 || !d.Leases[0].Retained {
+		t.Fatalf("%+v %v", d.Leases, err)
+	}
+}

@@ -15,6 +15,9 @@ import (
 // exists with the same start timestamp. A missing process is conclusively
 // stale; any uncertain observation is conservatively treated as active.
 func (a App) leaseActive(ctx context.Context, lease state.Lease) (bool, error) {
+	if lease.Retained {
+		return true, nil
+	}
 	if lease.PID <= 0 || strings.TrimSpace(lease.ProcessStart) == "" {
 		return true, nil
 	}

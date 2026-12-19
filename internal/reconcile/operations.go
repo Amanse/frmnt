@@ -131,6 +131,22 @@ func (e Engine) Reserve(ctx context.Context, ids []model.ID, pid int, start stri
 	})
 	return token, err
 }
+
+// RetainLease marks a lease as explicitly retained because an execution may
+// have background descendants. Retained leases are never auto-reaped.
+func (e Engine) RetainLease(ctx context.Context, token string) error {
+	return e.withStateDb(ctx, false, func(db *state.Store, s state.Scope) error {
+		return db.Update(ctx, s, func(d *state.Data) error {
+			for i := range d.Leases {
+				if d.Leases[i].Token == token {
+					d.Leases[i].Retained = true
+					return nil
+				}
+			}
+			return fmt.Errorf("lease not found: %s", token)
+		})
+	})
+}
 func (e Engine) ExtendLease(ctx context.Context, token string, snapshot model.Snapshot) error {
 	scope := e.Scope()
 	if !snapshot.Verified || snapshot.Backend != scope.Backend || snapshot.Prefix != scope.Prefix {

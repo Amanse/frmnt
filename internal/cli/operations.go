@@ -599,8 +599,9 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 				ids[i] = string(id.Kind) + " " + id.Name
 			}
 			status := st.success("active")
-			active, checkErr := a.leaseActive(ctx, l)
-			if checkErr != nil {
+			if l.Retained {
+				status = st.warning("retained")
+			} else if active, checkErr := a.leaseActive(ctx, l); checkErr != nil {
 				status = st.warning("unknown")
 			} else if !active {
 				status = st.warning("stale")
@@ -842,17 +843,29 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		release(nil)
 		return a.fail(err, 1)
 	}
+	retain := func(message string) {
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if markErr := e.RetainLease(c, lease); markErr != nil {
+			fmt.Fprintln(a.Err, newStyles(a.Err).warning("could not mark lease retained:"), markErr)
+		}
+		fmt.Fprintln(a.Err, newStyles(a.Err).warning(message), lease)
+	}
 	code, uncertain, err := execenv.RunTracked(ctx, executable, path, args, a.In, a.Out, a.Err)
 	if err != nil {
-		fmt.Fprintln(a.Err, newStyles(a.Err).warning("execution lease retained:"), lease)
+		retain("execution lease retained:")
 		return a.fail(err, 1)
 	}
 	if code >= 128 {
-		fmt.Fprintln(a.Err, newStyles(a.Err).warning("execution lease retained after signal:"), lease)
+		retain("execution lease retained after signal:")
 		return code
 	}
 	if uncertain {
-		fmt.Fprintln(a.Err, newStyles(a.Err).warning("Background execution could not be ruled out; lease retained:"), lease)
+		if isTTY(a.In) || isTTY(a.Out) || isTTY(a.Err) {
+			retain("Interactive terminal execution; background descendants cannot be ruled out; lease retained:")
+		} else {
+			retain("Background execution could not be ruled out; lease retained:")
+		}
 		return code
 	}
 	var cache []model.ID
