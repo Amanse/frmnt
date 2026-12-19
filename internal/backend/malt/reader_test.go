@@ -63,11 +63,11 @@ func makeReader(t *testing.T, f *fake) *Reader {
 }
 func TestInventory(t *testing.T) {
 	f := &fake{outputs: map[string]string{
-		"list --json":                            `{"formulae":[{"name":"foo","version":"1","tap":"homebrew/core","pinned":true},{"name":"bar","version":"2"}],"casks":[{"token":"foo","version":"3","tap":"homebrew/cask"}]}`,
-		"tap --json":                             `[{"name":"acme/tools","commit_sha":null}]`,
-		"list --tap acme/tools --json":           `{"installed":[{"name":"bar","type":"formula","version":"2","pinned":false}],"formulae":[{"name":"bar","version":"2","pinned":false}],"casks":[]}`,
-		"deps foo --installed --json":            `[{"formula":"foo","depends_on":["acme/tools/bar"]}]`,
-		"deps acme/tools/bar --installed --json": `[{"formula":"bar","depends_on":[]}]`,
+		"list --json":                  `{"formulae":[{"name":"foo","version":"1","tap":"homebrew/core","pinned":true},{"name":"bar","version":"2"}],"casks":[{"token":"foo","version":"3","tap":"homebrew/cask"}]}`,
+		"tap --json":                   `[{"name":"acme/tools","commit_sha":null}]`,
+		"list --tap acme/tools --json": `{"installed":[{"name":"bar","type":"formula","version":"2","pinned":false}],"formulae":[{"name":"bar","version":"2","pinned":false}],"casks":[]}`,
+		"deps foo --installed --json":  `[{"formula":"foo","depends_on":["bar"]}]`,
+		"deps bar --installed --json":  `[{"formula":"bar","depends_on":[]}]`,
 	}}
 	s, err := makeReader(t, f).Inventory(context.Background())
 	if err != nil {
@@ -89,6 +89,9 @@ func TestInventory(t *testing.T) {
 		t.Fatalf("%+v", cask)
 	}
 	for _, c := range f.calls {
+		if c.Args[0] == "deps" && strings.Contains(c.Args[1], "/") {
+			t.Fatalf("qualified native lookup: %+v", c)
+		}
 		if c.Executable != "/opt/homebrew/bin/malt" || c.Env["MALT_PREFIX"] != "/opt/malt" || c.Env["MALT_BREW_PATH"] != "/opt/homebrew/bin/brew" {
 			t.Fatalf("unsafe command %+v", c)
 		}
@@ -137,6 +140,11 @@ func TestFailedQueriesAndAmbiguousDependencies(t *testing.T) {
 	if len(s.Warnings) != 4 {
 		t.Fatalf("%+v", s)
 	}
+	for _, c := range f.calls {
+		if c.Args[0] == "deps" && c.Args[1] == "x" {
+			t.Fatalf("ambiguous native lookup: %+v", c)
+		}
+	}
 	for _, p := range s.Packages {
 		if p.DependenciesComplete {
 			t.Fatalf("unexpected complete %+v", p)
@@ -156,5 +164,33 @@ func TestPaths(t *testing.T) {
 		if _, err := New(paths[0], paths[1], paths[2], &fake{}); err == nil {
 			t.Errorf("accepted %v", paths)
 		}
+	}
+}
+
+func TestTapWithoutInstallationDatabase(t *testing.T) {
+	f := &fake{outputs: map[string]string{
+		"list --json": "", "list --formula --json": "", "list --cask --json": "",
+		"tap --json":                   `[{"name":"acme/tools","commit_sha":null}]`,
+		"list --tap acme/tools --json": "",
+	}}
+	s, err := makeReader(t, f).Inventory(context.Background())
+	if err != nil || len(s.Packages) != 1 || s.Packages[0].ID != (model.ID{Kind: model.Tap, Name: "acme/tools"}) {
+		t.Fatalf("%+v %v", s, err)
+	}
+	f.outputs["list --json"] = `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}]}`
+	_, err = makeReader(t, f).Inventory(context.Background())
+	if err == nil {
+		t.Fatal("accepted empty filtered output with installed packages")
+	}
+}
+
+func TestDependencyQueryFailureRemainsIncomplete(t *testing.T) {
+	f := &fake{outputs: map[string]string{
+		"list --json": `{"installed":[{"name":"foo","type":"formula","version":"1","pinned":false}]}`,
+		"tap --json":  "[]",
+	}, failures: map[string]error{"deps foo --installed --json": errors.New("failed")}}
+	s, err := makeReader(t, f).Inventory(context.Background())
+	if err != nil || len(s.Packages) != 1 || s.Packages[0].DependenciesComplete {
+		t.Fatalf("%+v %v", s, err)
 	}
 }

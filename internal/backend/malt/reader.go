@@ -260,6 +260,12 @@ func (r *Reader) attribute(ctx context.Context, packages []model.Package, taps [
 			return err
 		}
 		if len(data) == 0 {
+			// A missing installation database produces no stdout even when
+			// taps exist. Accept this only after both package kinds have been
+			// corroborated empty by verifyNames and the global listing.
+			if len(packages) == 0 {
+				continue
+			}
 			return fmt.Errorf("empty filtered listing for %s", tap.ID.Name)
 		}
 		rows, err := parseListing(data, "")
@@ -411,12 +417,17 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 		p := &packages[i]
 		switch p.ID.Kind {
 		case model.Formula:
-			data, err := r.run(ctx, "deps", p.ID.Name, "--installed", "--json")
-			if ctx.Err() != nil {
-				return s, ctx.Err()
-			}
-			if err == nil {
-				p.Dependencies, p.DependenciesComplete = parseDeps(data, p.ID.Name, byName)
+			// Malt's database lookup uses the bare keg name, even for
+			// packages attributed to a tap. Never query an ambiguous name.
+			short := p.ID.Name[strings.LastIndex(p.ID.Name, "/")+1:]
+			if len(byName[short]) == 1 {
+				data, err := r.run(ctx, "deps", short, "--installed", "--json")
+				if ctx.Err() != nil {
+					return s, ctx.Err()
+				}
+				if err == nil {
+					p.Dependencies, p.DependenciesComplete = parseDeps(data, short, byName)
+				}
 			}
 			if !p.DependenciesComplete {
 				s.Warnings = append(s.Warnings, "Incomplete formula dependencies: "+p.ID.Name)
