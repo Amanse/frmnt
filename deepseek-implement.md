@@ -9,7 +9,7 @@ This file tracks every implementation change made on this branch so the work can
 - `d8656f9` — Add package adoption, provider picker, and concise diagnostics.
 - `678847f` — Hide unavailable other backend unless verbose.
 - `1423825` — Add frmnt project Brewfile and report project manifest in results.
-- `dc0a425` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
+- `a9b76a3` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
 
 ## Implemented details
 
