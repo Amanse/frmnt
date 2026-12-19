@@ -21,6 +21,15 @@ import (
 	"frmnt/internal/state"
 )
 
+type zapper interface {
+	Zap(context.Context, model.ID) error
+}
+type promoter interface {
+	Promote(context.Context, model.ID, bool) error
+}
+type serviceMutator interface {
+	Service(context.Context, model.ID, string) error
+}
 type Mutator interface {
 	Install(context.Context, model.ID, mutate.Options) error
 	Remove(context.Context, model.ID) error
@@ -39,6 +48,9 @@ type Request struct {
 	Prune, AdoptAll, AllowSource, Temporary bool
 	OwnLease                                string
 	uninstallScope                          []model.ID
+	Replace                                 []byte
+	ReplaceSet                              bool
+	Zap                                     bool
 	Confirm                                 func(plan.Plan) error
 }
 type Result struct {
@@ -131,10 +143,12 @@ func (e Engine) desired(target string, doc manifest.Document, data state.Data) (
 	}
 	if target != e.Config.Paths.Brewfile {
 		d, err := manifest.Load(e.Config.Paths.Brewfile)
-		if err != nil {
+		if errors.Is(err, os.ErrNotExist) && len(data.Managed) == 0 && len(data.Projects) == 0 {
+			v.files[e.Config.Paths.Brewfile] = nil
+			v.identities[e.Config.Paths.Brewfile] = nil
+		} else if err != nil {
 			return v, fmt.Errorf("global Brewfile: %w", err)
-		}
-		if err = add(e.Config.Paths.Brewfile, d); err != nil {
+		} else if err = add(e.Config.Paths.Brewfile, d); err != nil {
 			return v, err
 		}
 	}
@@ -225,6 +239,9 @@ func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Requ
 	return p, nil
 }
 func edit(doc manifest.Document, req Request) (manifest.Document, error) {
+	if req.ReplaceSet {
+		return manifest.Parse(req.Replace)
+	}
 	if req.Temporary || req.Kind == "exec-gc" {
 		return doc, nil
 	}
@@ -267,7 +284,7 @@ func loadTarget(path string, allowMissing bool) (manifest.Document, bool, error)
 }
 func (e Engine) prepare(s model.Snapshot, data state.Data, req Request) (before, after manifest.Document, exists bool, v desiredView, p plan.Plan, err error) {
 	path := e.target(req)
-	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init")
+	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init" || req.AdoptAll)
 	if err != nil {
 		return
 	}
@@ -310,6 +327,11 @@ func (e Engine) Preview(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	other, err := state.LoadReadOnly(ctx, e.StatePath(), e.otherScope())
+	if err != nil {
+		return Result{}, err
+	}
+	d = sharedProtection(d, other)
 	_, _, _, _, p, err := e.prepare(s, d, req)
 	return Result{Plan: p, Snapshot: s}, err
 }
@@ -332,9 +354,21 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	}
 	defer db.Close()
 	scope := e.Scope()
-	data, err := db.Load(ctx, scope)
+	data, err := e.loadProtection(ctx, db, scope)
 	if err != nil {
 		return result, err
+	}
+	if target := e.target(req); target != e.Config.Paths.Brewfile {
+		registered := false
+		for _, p := range data.Projects {
+			if p.Path == target {
+				registered = true
+				break
+			}
+		}
+		if !registered {
+			return result, fmt.Errorf("alternate manifest must be registered as a project for mutation: %s", target)
+		}
 	}
 	s, err := e.Observe(ctx)
 	if err != nil {
@@ -372,12 +406,42 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			}
 		}
 	}
+	for _, a := range p.Remove {
+		if a.ID.Kind == model.Cask {
+			if e.CheckCask == nil {
+				return result, errors.New("cross-backend cask collision check required")
+			}
+			if err = e.CheckCask(ctx, a.ID); err != nil {
+				return result, err
+			}
+		}
+	}
+	var promotions []model.ID
+	if req.Kind == "install" && !req.Temporary {
+		for _, id := range req.Add {
+			if id.Kind == model.Formula && has(s, id) {
+				if _, wasDeclared := oldView.entries[id]; !wasDeclared {
+					promotions = append(promotions, id)
+				}
+			}
+		}
+	}
 	for _, l := range data.Leases {
-		if l.Token != req.OwnLease && (len(p.Install) > 0 || len(p.Remove) > 0) {
+		if l.Token != req.OwnLease && (len(p.Install) > 0 || len(p.Remove) > 0 || len(promotions) > 0) {
 			return result, fmt.Errorf("active execution lease %s prevents package changes", l.Token)
 		}
 	}
-	if req.Prune && len(p.Remove) > 0 {
+	if req.Zap {
+		if e.Config.Backend != model.Homebrew {
+			return result, errors.New("zap is supported only by native Homebrew")
+		}
+		for _, id := range req.Remove {
+			if id.Kind != model.Cask {
+				return result, errors.New("zap requires casks")
+			}
+		}
+	}
+	if (req.Prune || req.Zap) && len(p.Remove) > 0 {
 		if req.Confirm == nil {
 			return result, errors.New("drift removal requires a confirmed plan")
 		}
@@ -389,7 +453,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	for _, a := range p.Remove {
 		allowed[a.ID] = true
 	}
-	op := state.Operation{ID: newID(), Kind: req.Kind, Status: "planned", Before: before.Source, After: after.Source, Started: e.now()}
+	op := state.Operation{ID: newID(), Kind: req.Kind, Status: "planned", Before: before.Source, After: after.Source, ManifestPath: e.target(req), Started: e.now()}
 	result.Operation = op.ID
 	if err = db.Record(ctx, scope, op); err != nil {
 		return result, err
@@ -445,6 +509,41 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if err = db.Record(ctx, scope, op); err != nil {
 		return result, err
 	}
+	for _, id := range promotions {
+		if promote, ok := e.Mutator.(promoter); ok {
+			if !s.Verified {
+				return result, errors.New("inventory unverified before promotion")
+			}
+			o, err := installOptions(v.entries[id], req, id)
+			if err != nil {
+				return result, err
+			}
+			op.Status = "promoting"
+			op.Message = id.Name
+			if err = db.Record(ctx, scope, op); err != nil {
+				return result, err
+			}
+			if err = promote.Promote(ctx, id, o.NoLink); err != nil {
+				return result, err
+			}
+			s, err = e.Observe(ctx)
+			if err != nil || !s.Verified || !has(s, id) {
+				return result, errors.New("promotion could not be verified")
+			}
+			if err = db.Update(ctx, scope, func(d *state.Data) error {
+				var kept []state.Claim
+				for _, c := range d.Claims {
+					if c.ID != id {
+						kept = append(kept, c)
+					}
+				}
+				d.Claims = kept
+				return nil
+			}); err != nil {
+				return result, err
+			}
+		}
+	}
 	for _, a := range p.Install {
 		if has(s, a.ID) {
 			continue
@@ -498,6 +597,22 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 		result.Snapshot = s
 		result.Installed = append(result.Installed, a.ID)
+		if action, serviceErr := serviceAction(v.entries[a.ID]); serviceErr != nil {
+			return result, serviceErr
+		} else if action != "" {
+			svc, ok := e.Mutator.(serviceMutator)
+			if !ok {
+				return result, errors.New("service backend unavailable")
+			}
+			op.Status = "service"
+			op.Message = action + " " + a.ID.Name
+			if err = db.Record(ctx, scope, op); err != nil {
+				return result, err
+			}
+			if err = svc.Service(ctx, a.ID, action); err != nil {
+				return result, fmt.Errorf("service %s: %w", a.ID.Name, err)
+			}
+		}
 	}
 	// Every desired root currently observed, plus its known installed closure, is managed.
 	if s.Verified {
@@ -508,7 +623,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			return result, err
 		}
 	}
-	data, err = db.Load(ctx, scope)
+	data, err = e.loadProtection(ctx, db, scope)
 	if err != nil {
 		return result, err
 	}
@@ -537,7 +652,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		if err != nil {
 			return result, err
 		}
-		data, err = db.Load(ctx, scope)
+		data, err = e.loadProtection(ctx, db, scope)
 		if err != nil {
 			return result, err
 		}
@@ -566,7 +681,32 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		if err = checkFiles(v); err != nil {
 			return result, err
 		}
-		if err = e.Mutator.Remove(ctx, a.ID); err != nil {
+		if a.ID.Kind == model.Cask {
+			if err = e.CheckCask(ctx, a.ID); err != nil {
+				return result, err
+			}
+		}
+		if action, serviceErr := serviceAction(oldView.entries[a.ID]); serviceErr != nil {
+			return result, serviceErr
+		} else if action != "" {
+			svc, ok := e.Mutator.(serviceMutator)
+			if !ok {
+				return result, errors.New("service backend unavailable")
+			}
+			if err = svc.Service(ctx, a.ID, "stop"); err != nil {
+				return result, fmt.Errorf("stop service %s: %w", a.ID.Name, err)
+			}
+		}
+		if req.Zap && contains(req.Remove, a.ID) {
+			z, ok := e.Mutator.(zapper)
+			if !ok {
+				return result, errors.New("zap backend unavailable")
+			}
+			err = z.Zap(ctx, a.ID)
+		} else {
+			err = e.Mutator.Remove(ctx, a.ID)
+		}
+		if err != nil {
 			return result, fmt.Errorf("remove %s: %w", a.ID.Name, err)
 		}
 		s, err = e.Observe(ctx)
@@ -579,7 +719,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		if err = db.Update(ctx, scope, func(d *state.Data) error { d.Managed = without(d.Managed, a.ID); return nil }); err != nil {
 			return result, err
 		}
-		data, err = db.Load(ctx, scope)
+		data, err = e.loadProtection(ctx, db, scope)
 		if err != nil {
 			return result, err
 		}
@@ -696,6 +836,20 @@ func installOptions(entry manifest.Entry, req Request, id model.ID) (mutate.Opti
 				return o, fmt.Errorf("trusted option requires bool")
 			}
 			o.Trusted = b
+		case "link":
+			b, ok := v.(bool)
+			if !ok {
+				return o, fmt.Errorf("link option requires bool")
+			}
+			o.NoLink = !b
+		case "start_service", "restart_service":
+			if _, err := serviceAction(entry); err != nil {
+				return o, err
+			}
+		case "id":
+			if id.Kind != "mas" {
+				return o, fmt.Errorf("unsupported id option for %s", id.Name)
+			}
 		case "url":
 			url, ok := v.(string)
 			if !ok {
@@ -749,4 +903,64 @@ func refreshProjects(d *state.Data, roots map[string][]model.ID) {
 			d.Projects[i].Roots = ids
 		}
 	}
+}
+
+func serviceAction(entry manifest.Entry) (string, error) {
+	if v, ok := entry.Options["restart_service"]; ok {
+		switch fmt.Sprint(v) {
+		case "true", "changed":
+			return "restart", nil
+		case "false":
+		default:
+			return "", fmt.Errorf("unsupported restart_service option for %s", entry.ID.Name)
+		}
+	}
+	if v, ok := entry.Options["start_service"]; ok {
+		b, valid := v.(bool)
+		if !valid {
+			return "", fmt.Errorf("start_service requires bool")
+		}
+		if b {
+			return "start", nil
+		}
+	}
+	return "", nil
+}
+
+func (e Engine) otherScope() state.Scope {
+	if e.Config.Backend == model.Homebrew {
+		return state.Scope{Backend: model.Malt, Prefix: e.Config.Malt.Prefix}
+	}
+	return state.Scope{Backend: model.Homebrew, Prefix: e.Config.Brew.Prefix}
+}
+func (e Engine) loadProtection(ctx context.Context, db *state.Store, scope state.Scope) (state.Data, error) {
+	d, err := db.Load(ctx, scope)
+	if err != nil {
+		return d, err
+	}
+	other, err := db.Load(ctx, e.otherScope())
+	if err != nil {
+		return d, err
+	}
+	return sharedProtection(d, other), nil
+}
+func sharedProtection(d, other state.Data) state.Data {
+	var candidates []model.ID
+	candidates = append(candidates, other.Managed...)
+	candidates = append(candidates, other.Exempt...)
+	for _, p := range other.Projects {
+		candidates = append(candidates, p.Roots...)
+	}
+	for _, c := range other.Claims {
+		candidates = append(candidates, c.ID)
+	}
+	for _, l := range other.Leases {
+		candidates = append(candidates, l.IDs...)
+	}
+	for _, id := range candidates {
+		if id.Kind != model.Formula && id.Kind != model.Cask && id.Kind != model.Tap {
+			d.Exempt = union(d.Exempt, []model.ID{id})
+		}
+	}
+	return d
 }

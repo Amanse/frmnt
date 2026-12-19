@@ -87,6 +87,9 @@ func shape(b []byte, typ reflect.Type) error {
 			}
 			raw, ok := m[name]
 			if !ok {
+				if strings.Contains(f.Tag.Get("json"), ",omitempty") {
+					continue
+				}
 				return fmt.Errorf("missing field %q", name)
 			}
 			delete(m, name)
@@ -167,6 +170,9 @@ func validateData(d Data) error {
 	return nil
 }
 func validateOperation(op Operation) error {
+	if op.ManifestPath != "" && (!filepath.IsAbs(op.ManifestPath) || filepath.Clean(op.ManifestPath) != op.ManifestPath || strings.ContainsRune(op.ManifestPath, 0)) {
+		return errors.New("invalid operation manifest path")
+	}
 	if strings.TrimSpace(op.ID) == "" || strings.TrimSpace(op.Kind) == "" || strings.TrimSpace(op.Status) == "" || op.Started.IsZero() {
 		return errors.New("incomplete operation")
 	}

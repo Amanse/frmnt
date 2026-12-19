@@ -13,6 +13,7 @@ import (
 	"frmnt/internal/backend/homebrew"
 	"frmnt/internal/backend/mutate"
 	"frmnt/internal/config"
+	"frmnt/internal/extensions"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
 	"frmnt/internal/reconcile"
@@ -79,7 +80,11 @@ func parse(args []string) (options, error) {
 			case "--name":
 				o.Name = value
 			}
-		case "--json", "--dry-run", "--prune", "--yes", "--allow-source", "--adopt-all", "--select", "--cache", "--ephemeral", "--keep", "--project", "--formula", "--cask", "--tap":
+		case "--no-upgrade":
+			if inline {
+				return o, errors.New("--no-upgrade takes no value")
+			}
+		case "--json", "--dry-run", "--prune", "--yes", "--allow-source", "--adopt-all", "--select", "--cache", "--ephemeral", "--keep", "--project", "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
 			if inline {
 				return o, fmt.Errorf("%s does not take a value", key)
 			}
@@ -99,14 +104,18 @@ func parse(args []string) (options, error) {
 			case "--select":
 				o.Select = true
 			case "--cache":
-				o.Cache = true
+				if o.Command == "" {
+					o.Command = "--cache"
+				} else {
+					o.Cache = true
+				}
 			case "--ephemeral":
 				o.Ephemeral = true
 			case "--keep":
 				o.Keep = true
 			case "--project":
 				o.Project = true
-			case "--formula", "--cask", "--tap":
+			case "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
 				k := model.Kind(strings.TrimPrefix(key, "--"))
 				if o.Kind != "" && o.Kind != k {
 					return o, errors.New("package kind flags conflict")
@@ -115,7 +124,7 @@ func parse(args []string) (options, error) {
 			}
 		case "-h", "--help":
 			o.Command = "help"
-		case "--version", "--prefix", "--cellar", "--caskroom":
+		case "--version", "--prefix", "--cellar", "--caskroom", "--repository", "--repo":
 			if o.Command != "" {
 				return o, fmt.Errorf("unexpected %s", key)
 			}
@@ -159,9 +168,6 @@ func (a App) Run(ctx context.Context, args []string) int {
 		if err != nil {
 			return a.fail(err, 2)
 		}
-		if !o.Project && o.Command != "run" && o.Command != "shell" {
-			cfg.Paths.Brewfile = o.File
-		}
 	}
 	if err = cfg.Validate(); err != nil {
 		return a.fail(err, 2)
@@ -169,12 +175,51 @@ func (a App) Run(ctx context.Context, args []string) int {
 	if o.Command == "--version" {
 		return a.nativeVersion(ctx, cfg)
 	}
-	if o.Command == "--prefix" || o.Command == "--cellar" || o.Command == "--caskroom" {
+	if o.Command == "--prefix" || o.Command == "--cellar" || o.Command == "--caskroom" || o.Command == "--cache" || o.Command == "--repository" || o.Command == "--repo" {
 		prefix := cfg.Malt.Prefix
 		if cfg.Backend == model.Homebrew {
 			prefix = cfg.Brew.Prefix
 		}
-		if o.Command == "--cellar" {
+		if len(o.Args) > 0 {
+			if o.Command != "--prefix" || len(o.Args) != 1 {
+				return a.fail(errors.New("unexpected prefix query arguments"), 2)
+			}
+			id, err := model.Canonical(model.ID{Kind: model.Formula, Name: o.Args[0]})
+			if err != nil {
+				return a.fail(err, 2)
+			}
+			s, err := a.inventory(ctx, cfg)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			found := false
+			for _, p := range s.Packages {
+				if p.ID == id {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return a.fail(fmt.Errorf("formula not installed: %s", id.Name), 1)
+			}
+			prefix = filepath.Join(prefix, "opt", id.Name[strings.LastIndex(id.Name, "/")+1:])
+		} else if o.Command == "--cache" {
+			if cfg.Backend == model.Malt {
+				prefix = filepath.Join(prefix, "cache")
+			} else {
+				r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"--cache"}})
+				if err != nil {
+					return a.fail(err, 1)
+				}
+				prefix = strings.TrimSpace(string(r.Stdout))
+			}
+		} else if (o.Command == "--repository" || o.Command == "--repo") && cfg.Backend == model.Homebrew {
+			r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"--repository"}})
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			prefix = strings.TrimSpace(string(r.Stdout))
+		} else if o.Command == "--cellar" {
 			prefix = filepath.Join(prefix, "Cellar")
 		} else if o.Command == "--caskroom" {
 			prefix = filepath.Join(prefix, "Caskroom")
@@ -185,7 +230,18 @@ func (a App) Run(ctx context.Context, args []string) int {
 	if a.Runner == nil {
 		return a.fail(errors.New("native command runner required"), 1)
 	}
-	engine := reconcile.Engine{Config: cfg, Inventory: func(c context.Context) (model.Snapshot, error) { return a.inventory(c, cfg) }, Mutator: mutate.Adapter{Config: cfg, Runner: a.Runner}, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }}
+	extra, err := extensions.Discover(cfg, a.Runner)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	combined := extensions.Combined{Native: mutate.Adapter{Config: cfg, Runner: a.Runner}, Extra: extra}
+	engine := reconcile.Engine{Config: cfg, Inventory: func(c context.Context) (model.Snapshot, error) {
+		s, err := a.inventory(c, cfg)
+		if err != nil {
+			return s, err
+		}
+		return extra.Append(c, s)
+	}, Mutator: combined, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }}
 	return a.dispatch(ctx, cfg, engine, o)
 }
 

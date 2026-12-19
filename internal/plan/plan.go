@@ -87,14 +87,14 @@ func Build(in Input) (Plan, error) {
 		}
 		pkgs[p.ID] = p
 	}
-	for _, list := range [][]model.ID{in.Desired, in.Protected, in.Managed, in.Remove} {
+	for _, list := range [][]model.ID{in.Desired, in.Protected, in.Managed, in.Remove, in.Snapshot.ImplicitRoots} {
 		for _, id := range list {
 			if !valid(id) {
 				return out, fmt.Errorf("invalid input ID: %+v", id)
 			}
 		}
 	}
-	desired, protect, managed, explicit := set(in.Desired), set(in.Protected), set(in.Managed), set(in.Remove)
+	desired, protect, managed, explicit := set(in.Desired), set(append(append([]model.ID(nil), in.Protected...), in.Snapshot.ImplicitRoots...)), set(in.Managed), set(in.Remove)
 	installIDs := ids(desired)
 	sort.SliceStable(installIDs, func(i, j int) bool {
 		return installIDs[i].Kind == model.Tap && installIDs[j].Kind != model.Tap

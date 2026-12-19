@@ -32,9 +32,9 @@ var kinds = map[string]model.Kind{
 	"flatpak": "flatpak", "whalebrew": "whalebrew", "snap": "snap", "trust": "trust",
 }
 var options = map[string]map[string]bool{
-	"brew":   keys("args,link, restart_service, start_service, conflict, conflicts_with"),
+	"brew":   keys("args,link, restart_service, start_service, conflict, conflicts_with,trusted"),
 	"cask":   keys("args,appdir,greedy,require_sha,conflicts_with,trusted"),
-	"tap":    keys("clone_target,branch,force_auto_update,custom_remote"),
+	"tap":    keys("clone_target,branch,force_auto_update,custom_remote,trusted"),
 	"mas":    keys("id,version"),
 	"vscode": keys("version"), "go": keys("args"), "cargo": keys("args"),
 	"npm": keys("args"), "uv": keys("args"), "krew": keys("args"),

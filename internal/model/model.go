@@ -50,6 +50,8 @@ type Snapshot struct {
 	// Verified indicates independent evidence of inventory and store identity.
 	// Typed listings alone never establish it. Individual edges can remain unknown.
 	Verified bool `json:"verified"`
+	// ImplicitRoots protect package-manager executables needed by enabled ecosystems.
+	ImplicitRoots []ID `json:"implicit_roots,omitempty"`
 }
 
 // Reader is the read-only backend interface for the first review batch.

@@ -149,3 +149,43 @@ func Env(dir string) (string, error) {
 	}
 	return "export PATH=" + quote(dir) + ":\"$PATH\"", nil
 }
+
+// PrepareDirectory creates only missing private path components and refuses symlink traversal.
+func PrepareDirectory(dir string) error {
+	if !validPath(dir) || dir == string(filepath.Separator) {
+		return fmt.Errorf("unsafe shim directory %q", dir)
+	}
+	var missing []string
+	at := dir
+	for {
+		fi, err := os.Lstat(at)
+		if err == nil {
+			if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("unsafe directory %s", at)
+			}
+			real, e := filepath.EvalSymlinks(at)
+			if e != nil || real != at {
+				return fmt.Errorf("shim directory traverses symlink: %s", at)
+			}
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, at)
+		next := filepath.Dir(at)
+		if next == at {
+			return err
+		}
+		at = next
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := os.Mkdir(missing[i], 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := directory(missing[i]); err != nil {
+			return err
+		}
+	}
+	return directory(dir)
+}

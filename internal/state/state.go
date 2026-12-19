@@ -55,6 +55,7 @@ type Operation struct {
 	Status        string
 	Before, After []byte
 	Message       string
+	ManifestPath  string `json:"ManifestPath,omitempty"`
 	Started       time.Time
 }
 
@@ -260,7 +261,7 @@ func (s *Store) Record(ctx context.Context, scope Scope, op Operation) error {
 		if err = validateOperation(previous); err != nil {
 			return err
 		}
-		if previous.ID != op.ID || previous.Kind != op.Kind || !previous.Started.Equal(op.Started) || previous.Status == "" {
+		if previous.ID != op.ID || previous.Kind != op.Kind || previous.ManifestPath != op.ManifestPath || !previous.Started.Equal(op.Started) || previous.Status == "" {
 			return errors.New("operation identity mismatch")
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {

@@ -23,6 +23,7 @@ type Adapter struct {
 type Options struct {
 	AllowSource bool
 	Temporary   bool
+	NoLink      bool
 	Trusted     bool
 	TapURL      string
 }
@@ -102,7 +103,7 @@ func (a Adapter) Install(ctx context.Context, id model.ID, o Options) (err error
 	if o.TapURL != "" && id.Kind != model.Tap {
 		return fmt.Errorf("tap URL requires a tap")
 	}
-	if o.Temporary && id.Kind != model.Formula {
+	if (o.Temporary || o.NoLink) && id.Kind != model.Formula {
 		return fmt.Errorf("temporary installation requires a formula")
 	}
 	if o.AllowSource && id.Kind != model.Formula {
@@ -166,7 +167,7 @@ func (a Adapter) Install(ctx context.Context, id model.ID, o Options) (err error
 		if a.Config.Backend == model.Homebrew && !o.AllowSource {
 			args = append(args, "--force-bottle")
 		}
-		if o.Temporary {
+		if o.Temporary || o.NoLink {
 			if a.Config.Backend == model.Homebrew {
 				args = append(args, "--skip-link")
 			} else {
@@ -177,6 +178,13 @@ func (a Adapter) Install(ctx context.Context, id model.ID, o Options) (err error
 	}
 	args = append(args, name)
 	_, err = a.run(ctx, args...)
+	if err == nil && o.NoLink && a.Config.Backend == model.Malt {
+		short, e := a.maltShortName(ctx, id)
+		if e != nil {
+			return e
+		}
+		_, err = a.run(ctx, "unlink", short)
+	}
 	return err
 }
 
@@ -497,4 +505,119 @@ func (a Adapter) bottles(ctx context.Context, name string) error {
 		}
 	}
 	return nil
+}
+
+// Service controls only a verified package selected by the reconciler. The
+// native service manager remains responsible for launchd and application data.
+func (a Adapter) Service(ctx context.Context, id model.ID, action string) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := validateID(id); err != nil {
+		return err
+	}
+	if id.Kind != model.Formula {
+		return fmt.Errorf("services require formulae")
+	}
+	switch action {
+	case "start", "stop", "restart":
+	default:
+		return fmt.Errorf("unsupported service action")
+	}
+	name := id.Name
+	if a.Config.Backend == model.Malt {
+		short, e := a.maltShortName(ctx, id)
+		if e != nil {
+			return e
+		}
+		name = short
+	}
+	_, err := a.run(ctx, "services", action, name)
+	return err
+}
+
+// Promote records explicit intent and links a previously temporary formula
+// without overriding native link conflicts or keg-only restrictions.
+func (a Adapter) Promote(ctx context.Context, id model.ID, noLink bool) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := validateID(id); err != nil || id.Kind != model.Formula {
+		return fmt.Errorf("promotion requires a canonical formula")
+	}
+	if a.Config.Backend == model.Malt {
+		if noLink {
+			return nil
+		}
+		name, err := a.maltShortName(ctx, id)
+		if err != nil {
+			return err
+		}
+		_, err = a.run(ctx, "link", name)
+		return err
+	}
+	raw, err := a.run(ctx, "info", "--json=v2", "--formula", id.Name)
+	if err != nil {
+		return err
+	}
+	var data struct {
+		Formulae []struct {
+			KegOnly   bool    `json:"keg_only"`
+			LinkedKeg *string `json:"linked_keg"`
+			FullName  string  `json:"full_name"`
+		} `json:"formulae"`
+	}
+	if err = json.Unmarshal(raw, &data); err != nil || len(data.Formulae) != 1 || data.Formulae[0].FullName != id.Name {
+		return fmt.Errorf("cannot establish formula identity for promotion: %s", id.Name)
+	}
+	if _, err = a.run(ctx, "tab", "--installed-on-request", "--formula", id.Name); err != nil {
+		return err
+	}
+	f := data.Formulae[0]
+	if !noLink && !f.KegOnly && (f.LinkedKeg == nil || *f.LinkedKeg == "") {
+		_, err = a.run(ctx, "link", id.Name)
+		return err
+	}
+	return nil
+}
+
+func (a Adapter) Pin(ctx context.Context, id model.ID, pin bool) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := validateID(id); err != nil {
+		return err
+	}
+	if id.Kind != model.Formula && id.Kind != model.Cask {
+		return fmt.Errorf("pin requires formula or cask")
+	}
+	name := id.Name
+	if a.Config.Backend == model.Malt {
+		short, e := a.maltShortName(ctx, id)
+		if e != nil {
+			return e
+		}
+		name = short
+	}
+	verb := "unpin"
+	if pin {
+		verb = "pin"
+	}
+	_, err := a.run(ctx, verb, flag(id.Kind), name)
+	return err
+}
+
+// Zap is an explicit cask-only Homebrew action. It is never used by GC.
+func (a Adapter) Zap(ctx context.Context, id model.ID) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := validateID(id); err != nil {
+		return err
+	}
+	if id.Kind != model.Cask || a.Config.Backend != model.Homebrew {
+		return fmt.Errorf("zap requires a Homebrew cask; Malt has no equivalent explicit option")
+	}
+	_, err := a.run(ctx, "uninstall", "--cask", "--zap", id.Name)
+	return err
 }

@@ -207,3 +207,59 @@ func TestSymlinkRetargetDuringConfirmation(t *testing.T) {
 		t.Fatalf("%v %v", err, f.calls)
 	}
 }
+func TestAlternateFileCannotRemoveGlobalRoot(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'alpha'\n")
+	a := formula("alpha")
+	f.snapshot.Packages = []model.Package{packageOf(a)}
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil {
+		t.Fatal(err)
+	}
+	alt := filepath.Join(t.TempDir(), "Brewfile")
+	os.WriteFile(alt, nil, 0600)
+	if _, err := e.Run(ctx, Request{Kind: "apply", File: alt}); err == nil {
+		t.Fatal("unregistered alternate accepted")
+	}
+	if err := e.RegisterProject(ctx, alt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "apply", File: alt}); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f.snapshot, a) || len(f.calls) > 0 {
+		t.Fatalf("global root removed: %v", f.calls)
+	}
+}
+func TestCaskRemovalChecksOtherBackend(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "cask 'alpha'\n")
+	a := model.ID{Kind: model.Cask, Name: "alpha"}
+	f.snapshot.Packages = []model.Package{packageOf(a)}
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	e.CheckCask = func(context.Context, model.ID) error { calls++; return errors.New("other backend owns shared app") }
+	_, err := e.Run(ctx, Request{Kind: "uninstall", Remove: []model.ID{a}})
+	if err == nil || calls == 0 || !has(f.snapshot, a) || len(f.calls) > 0 {
+		t.Fatalf("err=%v guard=%d native=%v", err, calls, f.calls)
+	}
+}
+func TestEphemeralGCScope(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a, b := formula("temp"), formula("old")
+	if _, err := e.Run(ctx, Request{Kind: "exec", Temporary: true, Add: []model.ID{a}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "exec", Temporary: true, Add: []model.ID{b}}); err != nil {
+		t.Fatal(err)
+	}
+	f.calls = nil
+	if _, err := e.Run(ctx, Request{Kind: "exec-gc", Remove: []model.ID{a}}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.calls, []string{"remove temp"}) || !has(f.snapshot, b) {
+		t.Fatal(f.calls)
+	}
+}

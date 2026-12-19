@@ -65,7 +65,6 @@ func TestLoad(t *testing.T) {
 		{"brew:\n  executable: /opt/malt/bin/../brew", "absolute"},
 		{"cache:\n  warn_gib: -1", "threshold"},
 		{"cache:\n  prompt_gib: 2", "threshold"},
-		{"MANAGE_GO: true", "not yet supported"},
 		{"paths:\n  state: /same\n  data: /same", "distinct"},
 		{"backend: [", "decode"},
 		{"backend: malt\n---\nbackend: brew", "exactly one"},

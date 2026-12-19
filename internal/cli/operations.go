@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"frmnt/internal/backend/mutate"
 	"frmnt/internal/config"
 	"frmnt/internal/execenv"
+	"frmnt/internal/extensions"
 	"frmnt/internal/manifest"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
@@ -43,6 +45,12 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	}
 	req := reconcile.Request{Kind: o.Command, File: o.File, Prune: o.Prune, AdoptAll: o.AdoptAll, AllowSource: o.AllowSource}
 	switch o.Command {
+	case "bundle":
+		return a.bundle(ctx, cfg, e, o)
+	case "edit":
+		return a.edit(ctx, e, o)
+	case "pin", "unpin", "services":
+		return a.nativeControl(ctx, cfg, e, o)
 	case "init":
 		if len(o.Args) > 0 {
 			return a.fail(errors.New("init accepts no arguments"), 2)
@@ -94,7 +102,7 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			req.Prune = false
 			req.Confirm = nil
 		}
-	case "install", "uninstall", "remove", "rm", "tap", "untap":
+	case "install", "uninstall", "remove", "rm", "tap", "untap", "zap":
 		add := o.Command == "install" || o.Command == "tap"
 		if add {
 			req.Kind = "install"
@@ -103,6 +111,10 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 		}
 		if o.Command == "tap" || o.Command == "untap" {
 			o.Kind = model.Tap
+		}
+		if o.Command == "zap" {
+			o.Kind = model.Cask
+			req.Zap = true
 		}
 		ids, err := a.packageIDs(ctx, e, o, !add)
 		if err != nil {
@@ -132,17 +144,23 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 		return a.upgrade(ctx, cfg, e, o)
 	case "history":
 		return a.history(ctx, e, o)
+	case "restore":
+		return a.restore(ctx, cfg, e, o)
 	case "leases":
 		return a.leases(ctx, e, o)
 	default:
 		return a.fail(fmt.Errorf("unsupported command %q", o.Command), 2)
 	}
-	if req.Prune {
+	if req.Prune || req.Zap {
 		req.Confirm = func(p plan.Plan) error {
 			for _, v := range p.Remove {
 				fmt.Fprintf(a.Err, "Remove %s %s (%s)\n", v.ID.Kind, v.ID.Name, v.Reason)
 			}
-			if o.Yes || a.confirm("Proceed with these removals?") {
+			prompt := "Proceed with these removals?"
+			if req.Zap {
+				prompt = "Zap permanently deletes application data. Proceed?"
+			}
+			if o.Yes || a.confirm(prompt) {
 				return nil
 			}
 			return errors.New("drift removal declined")
@@ -244,6 +262,12 @@ func (a App) packageIDs(ctx context.Context, e reconcile.Engine, o options, inst
 			}
 			if len(matches) == 1 {
 				id = matches[0]
+			}
+		}
+		if !installed {
+			id, err = a.resolveNativeID(ctx, e.Config, id)
+			if err != nil {
+				return nil, err
 			}
 		}
 		if !containsID(out, id) {
@@ -392,6 +416,9 @@ func (a App) shim(cfg config.Config, o options) int {
 	}
 	switch o.Args[0] {
 	case "install":
+		if err := shim.PrepareDirectory(dir); err != nil {
+			return a.fail(err, 1)
+		}
 		p, err := shim.Install(dir, name, exe, cfg.Backend)
 		if err != nil {
 			return a.fail(err, 1)
@@ -432,6 +459,17 @@ func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
 			fmt.Fprintln(a.Out, p.Path)
 		}
 		return 0
+	case "move":
+		if len(o.Args) != 3 {
+			return a.fail(errors.New("project move OLD NEW"), 2)
+		}
+		if o.DryRun {
+			return 0
+		}
+		if err := e.MoveProject(ctx, o.Args[1], o.Args[2]); err != nil {
+			return a.fail(err, 1)
+		}
+		return 0
 	case "add", "remove":
 		if len(o.Args) != 2 {
 			return a.fail(errors.New("project path required"), 2)
@@ -459,23 +497,17 @@ func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
 	return a.fail(errors.New("unknown project command"), 2)
 }
 func (a App) history(ctx context.Context, e reconcile.Engine, o options) int {
-	if _, err := os.Stat(e.StatePath()); errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(a.Out, "No recorded operations")
-		return 0
-	}
-	var history []state.Operation
-	err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
-		var err error
-		history, err = db.History(ctx, s)
-		return err
-	})
+	h, err := state.HistoryReadOnly(ctx, e.StatePath(), e.Scope())
 	if err != nil {
 		return a.fail(err, 1)
 	}
 	if o.JSON {
-		return a.writeJSON(history)
+		return a.writeJSON(h)
 	}
-	for _, op := range history {
+	if len(h) == 0 {
+		fmt.Fprintln(a.Out, "No recorded operations")
+	}
+	for _, op := range h {
 		fmt.Fprintf(a.Out, "%s %s %s %s\n", op.ID, op.Started.Format(time.RFC3339), op.Kind, op.Status)
 	}
 	return 0
@@ -499,6 +531,14 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 	}
 	if o.DryRun {
 		return 0
+	}
+	for _, l := range d.Leases {
+		if l.Token == o.Args[1] {
+			r, err := a.Runner.Run(ctx, model.Command{Executable: "/bin/ps", Args: []string{"-p", fmt.Sprint(l.PID), "-o", "lstart="}})
+			if err == nil && strings.TrimSpace(string(r.Stdout)) == l.ProcessStart {
+				return a.fail(errors.New("lease owner is still running"), 1)
+			}
+		}
 	}
 	if err := e.Release(ctx, o.Args[1], nil); err != nil {
 		return a.fail(err, 1)
@@ -611,7 +651,7 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		release(nil)
 		return a.fail(err, 1)
 	}
-	code, err := execenv.Run(ctx, executable, path, args, a.In, a.Out, a.Err)
+	code, uncertain, err := execenv.RunTracked(ctx, executable, path, args, a.In, a.Out, a.Err)
 	if err != nil {
 		fmt.Fprintln(a.Err, "execution lease retained:", lease)
 		return a.fail(err, 1)
@@ -619,6 +659,13 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	if code >= 128 {
 		fmt.Fprintln(a.Err, "execution lease retained after signal:", lease)
 		return code
+	}
+	if uncertain && (o.Ephemeral || !isTTY(a.In)) {
+		fmt.Fprintln(a.Err, "Background execution could not be ruled out; lease retained:", lease)
+		return code
+	}
+	if uncertain && !o.Keep {
+		fmt.Fprintln(a.Err, "Interactive child lifetime is uncertain; retaining the temporary package cache")
 	}
 	var cache []model.ID
 	if !o.Ephemeral && !o.Keep && req.Temporary {
@@ -720,6 +767,13 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			if id.Kind == model.Tap {
 				continue
 			}
+			current, err := e.DesiredRootsWithData(d)
+			if err != nil {
+				return err
+			}
+			if !containsID(current, id) {
+				return fmt.Errorf("desired roots changed before upgrade: %s", id.Name)
+			}
 			snapshot, err := e.Observe(ctx)
 			if err != nil {
 				return err
@@ -732,12 +786,36 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 					return err
 				}
 			}
-			if err = adapter.Upgrade(ctx, id, o.AllowSource); err != nil {
+			extra, err := extensions.Discover(cfg, a.Runner)
+			if err != nil {
+				return err
+			}
+			combined := extensions.Combined{Native: adapter, Extra: extra}
+			if err = combined.Upgrade(ctx, id, o.AllowSource); err != nil {
 				return err
 			}
 			snapshot, err = e.Observe(ctx)
 			if err != nil || !snapshot.Verified {
 				return errors.New("upgrade verification failed")
+			}
+			present := false
+			for _, p := range snapshot.Packages {
+				if p.ID == id {
+					present = true
+					break
+				}
+			}
+			if !present {
+				return fmt.Errorf("upgraded package absent: %s", id.Name)
+			}
+			action, err := e.DesiredServiceWithData(d, id)
+			if err != nil {
+				return err
+			}
+			if action != "" {
+				if err = adapter.Service(ctx, id, action); err != nil {
+					return err
+				}
 			}
 			fmt.Fprintln(a.Out, "Upgraded", id.Name)
 		}
@@ -816,4 +894,249 @@ func (a App) cacheNotice(ctx context.Context, cfg config.Config, e reconcile.Eng
 		o.Yes = true
 		a.cache(ctx, cfg, e, o)
 	}
+}
+
+func (a App) restore(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	if len(o.Args) != 1 {
+		return a.fail(errors.New("restore requires an operation ID"), 2)
+	}
+	var op state.Operation
+	h, err := state.HistoryReadOnly(ctx, e.StatePath(), e.Scope())
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	for _, x := range h {
+		if x.ID == o.Args[0] {
+			op = x
+			break
+		}
+	}
+	if op.ID == "" {
+		return a.fail(errors.New("operation not found"), 1)
+	}
+	if op.ManifestPath == "" {
+		return a.fail(errors.New("operation has no restorable manifest path"), 1)
+	}
+	req := reconcile.Request{Kind: "restore", File: op.ManifestPath, Replace: op.Before, ReplaceSet: true, AllowSource: o.AllowSource}
+	r, err := e.Preview(ctx, req)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	a.renderResult(o, cfg, r)
+	if o.DryRun {
+		return 0
+	}
+	if !o.Yes && !a.confirm("Restore the previous Brewfile and reconcile its package membership?") {
+		return a.fail(errors.New("restore declined"), 1)
+	}
+	r, err = e.Run(ctx, req)
+	a.renderResult(o, cfg, r)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+
+// Resolve official unqualified aliases through the native formula metadata
+// interface before recording the canonical permanent identity. Qualified
+// third-party entries are intentionally not resolved by a trust-granting command.
+func (a App) resolveNativeID(ctx context.Context, cfg config.Config, id model.ID) (model.ID, error) {
+	if id.Kind != model.Formula && id.Kind != model.Cask || strings.Contains(id.Name, "/") {
+		return id, nil
+	}
+	if _, err := os.Stat(cfg.Brew.Executable); err != nil && cfg.Backend == model.Malt {
+		return id, nil
+	}
+	r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"info", "--json=v2", "--" + string(id.Kind), id.Name}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_REQUIRE_TAP_TRUST": ""}})
+	if err != nil {
+		if cfg.Backend == model.Malt {
+			return id, nil
+		}
+		return id, fmt.Errorf("cannot resolve %s: %w", id.Name, err)
+	}
+	var data struct {
+		Formulae []struct {
+			FullName string `json:"full_name"`
+		} `json:"formulae"`
+		Casks []struct {
+			FullToken string `json:"full_token"`
+		} `json:"casks"`
+	}
+	if err = json.Unmarshal(r.Stdout, &data); err != nil {
+		return id, err
+	}
+	name := ""
+	if id.Kind == model.Formula && len(data.Formulae) == 1 {
+		name = data.Formulae[0].FullName
+	}
+	if id.Kind == model.Cask && len(data.Casks) == 1 {
+		name = data.Casks[0].FullToken
+	}
+	if name == "" {
+		return id, fmt.Errorf("ambiguous native identity for %s", id.Name)
+	}
+	return model.Canonical(model.ID{Kind: id.Kind, Name: name})
+}
+
+func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	verb := "install"
+	if len(o.Args) > 0 {
+		verb = o.Args[0]
+		o.Args = o.Args[1:]
+	}
+	switch verb {
+	case "install", "upgrade":
+		o.Command = "apply"
+		return a.dispatch(ctx, cfg, e, o)
+	case "add":
+		o.Command = "install"
+		return a.dispatch(ctx, cfg, e, o)
+	case "remove":
+		o.Command = "uninstall"
+		return a.dispatch(ctx, cfg, e, o)
+	case "cleanup":
+		o.Command = "gc"
+		o.Prune = true
+		return a.dispatch(ctx, cfg, e, o)
+	case "check":
+		r, err := e.Preview(ctx, reconcile.Request{Kind: "apply", File: o.File})
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if len(r.Plan.Install) > 0 {
+			for _, entry := range r.Plan.Install {
+				fmt.Fprintln(a.Out, "Missing", entry.ID.Name)
+			}
+			return 1
+		}
+		fmt.Fprintln(a.Out, "Brewfile dependencies are present")
+		return 0
+	case "list":
+		p := o.File
+		if p == "" {
+			p = cfg.Paths.Brewfile
+		}
+		d, err := manifest.Load(p)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		for _, entry := range d.Entries {
+			if o.Kind == "" || o.Kind == entry.ID.Kind {
+				fmt.Fprintln(a.Out, entry.ID.Name)
+			}
+		}
+		return 0
+	case "edit":
+		o.Command = "edit"
+		return a.edit(ctx, e, o)
+	case "exec", "sh":
+		if verb == "sh" {
+			o.Command = "shell"
+		} else {
+			o.Command = "run"
+		}
+		return a.execute(ctx, cfg, e, o)
+	default:
+		return a.fail(fmt.Errorf("unsupported managed bundle operation %q", verb), 2)
+	}
+}
+func (a App) edit(ctx context.Context, e reconcile.Engine, o options) int {
+	path := o.File
+	if path == "" {
+		path = e.Config.Paths.Brewfile
+	}
+	if o.DryRun {
+		fmt.Fprintln(a.Out, "Would edit", path)
+		return 0
+	}
+	if path == e.Config.Paths.Brewfile {
+		if err := e.Init(ctx); err != nil {
+			return a.fail(err, 1)
+		}
+	}
+	editor := os.Getenv("VISUAL")
+	if editor == "" {
+		editor = os.Getenv("EDITOR")
+	}
+	if editor == "" {
+		editor = "zed --wait"
+	}
+	parts := strings.Fields(editor)
+	if len(parts) == 0 {
+		return a.fail(errors.New("no editor configured"), 1)
+	}
+	exe, err := exec.LookPath(parts[0])
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if !filepath.IsAbs(exe) {
+		exe, err = filepath.Abs(exe)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+	}
+	cmd := exec.CommandContext(ctx, exe, append(parts[1:], path)...)
+	cmd.Stdin = a.In
+	cmd.Stdout = a.Out
+	cmd.Stderr = a.Err
+	if err = cmd.Run(); err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+func (a App) nativeControl(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	action := o.Command
+	if action == "services" {
+		if len(o.Args) < 2 {
+			return a.fail(errors.New("services start|stop|restart FORMULA"), 2)
+		}
+		action = o.Args[0]
+		o.Args = o.Args[1:]
+		o.Kind = model.Formula
+	}
+	ids, err := a.packageIDs(ctx, e, o, true)
+	if err != nil {
+		return a.fail(err, 2)
+	}
+	if o.DryRun {
+		for _, id := range ids {
+			fmt.Fprintln(a.Out, "Would", action, id.Name)
+		}
+		return 0
+	}
+	adapter := mutate.Adapter{Config: cfg, Runner: a.Runner}
+	err = e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		d, err := db.Load(ctx, s)
+		if err != nil {
+			return err
+		}
+		if len(d.Leases) > 0 {
+			return errors.New("active execution leases prevent package controls")
+		}
+		snapshot, err := e.Observe(ctx)
+		if err != nil {
+			return err
+		}
+		if !snapshot.Verified {
+			return errors.New("inventory unverified")
+		}
+		for _, id := range ids {
+			switch action {
+			case "pin", "unpin":
+				err = adapter.Pin(ctx, id, action == "pin")
+			case "start", "stop", "restart":
+				err = adapter.Service(ctx, id, action)
+			default:
+				return errors.New("unsupported service action")
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
 }

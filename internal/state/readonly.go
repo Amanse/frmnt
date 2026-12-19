@@ -16,21 +16,32 @@ func LoadReadOnly(ctx context.Context, path string, scope Scope) (Data, error) {
 	if err := scope.validate(); err != nil {
 		return Data{}, err
 	}
+	return readOnly(ctx, path, func(db *sql.DB) (Data, error) { return load(ctx, db, scope) })
+}
+func HistoryReadOnly(ctx context.Context, path string, scope Scope) ([]Operation, error) {
+	if err := scope.validate(); err != nil {
+		return nil, err
+	}
+	return readOnly(ctx, path, func(db *sql.DB) ([]Operation, error) { return (&Store{db: db}).History(ctx, scope) })
+}
+
+func readOnly[T any](ctx context.Context, path string, read func(*sql.DB) (T, error)) (T, error) {
+	var zero T
 	if err := ctx.Err(); err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	if !filepath.IsAbs(path) {
-		return Data{}, errors.New("state path must be absolute")
+		return zero, errors.New("state path must be absolute")
 	}
 	before, err := os.Lstat(path)
 	if os.IsNotExist(err) {
-		return Data{}, nil
+		return zero, nil
 	}
 	if err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	if !before.Mode().IsRegular() {
-		return Data{}, errors.New("state path is not a regular file")
+		return zero, errors.New("state path is not a regular file")
 	}
 	checkJournals := func() error {
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
@@ -45,7 +56,7 @@ func LoadReadOnly(ctx context.Context, path string, scope Scope) (Data, error) {
 		return nil
 	}
 	if err = checkJournals(); err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	u := url.URL{Scheme: "file", Path: path}
 	q := u.Query()
@@ -55,33 +66,33 @@ func LoadReadOnly(ctx context.Context, path string, scope Scope) (Data, error) {
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite3", u.String())
 	if err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	defer db.Close()
 	var version int
 	if err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	if version != 1 {
-		return Data{}, fmt.Errorf("unsupported schema version %d", version)
+		return zero, fmt.Errorf("unsupported schema version %d", version)
 	}
 	if err = verifySchema(ctx, db); err != nil {
-		return Data{}, err
+		return zero, err
 	}
 
-	data, err := load(ctx, db, scope)
+	data, err := read(db)
 	if err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	if err = checkJournals(); err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	after, err := os.Lstat(path)
 	if err != nil {
-		return Data{}, err
+		return zero, err
 	}
 	if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return Data{}, errors.New("state changed during read-only access")
+		return zero, errors.New("state changed during read-only access")
 	}
 	return data, nil
 }

@@ -207,6 +207,9 @@ func (e Engine) DesiredRoots(ctx context.Context) ([]model.ID, error) {
 	if err != nil {
 		return nil, err
 	}
+	return e.DesiredRootsWithData(d)
+}
+func (e Engine) DesiredRootsWithData(d state.Data) ([]model.ID, error) {
 	doc, err := manifest.Load(e.Config.Paths.Brewfile)
 	if err != nil {
 		return nil, err
@@ -223,4 +226,46 @@ func (e Engine) DesiredRoots(ctx context.Context) ([]model.ID, error) {
 		return ids[i].Name < ids[j].Name
 	})
 	return ids, nil
+}
+func (e Engine) DesiredServiceWithData(d state.Data, id model.ID) (string, error) {
+	doc, err := manifest.Load(e.Config.Paths.Brewfile)
+	if err != nil {
+		return "", err
+	}
+	v, err := e.desired(e.Config.Paths.Brewfile, doc, d)
+	if err != nil {
+		return "", err
+	}
+	return serviceAction(v.entries[id])
+}
+func (e Engine) MoveProject(ctx context.Context, oldPath, newPath string) error {
+	old, err := projectPath(oldPath)
+	if err != nil {
+		return err
+	}
+	next, err := projectPath(newPath)
+	if err != nil {
+		return err
+	}
+	doc, err := manifest.Load(next)
+	if err != nil {
+		return err
+	}
+	roots := entryIDs(doc)
+	return e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		return db.Update(ctx, s, func(d *state.Data) error {
+			for _, p := range d.Projects {
+				if p.Path == next && next != old {
+					return errors.New("destination already registered")
+				}
+			}
+			for i, p := range d.Projects {
+				if p.Path == old {
+					d.Projects[i] = state.Project{Path: next, Roots: roots}
+					return nil
+				}
+			}
+			return fmt.Errorf("project not registered: %s", old)
+		})
+	})
 }

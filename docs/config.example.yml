@@ -1,0 +1,23 @@
+# Copy to ~/.config/frmnt/config.yml and adjust literal values.
+backend: malt
+brew:
+  prefix: /opt/homebrew
+  executable: /opt/homebrew/bin/brew
+malt:
+  executable: /opt/homebrew/bin/malt
+  # prefix: /opt/malt  # omitted: existing absolute MALT_PREFIX, then /opt/malt
+# paths:
+#   brewfile: /Users/your-account/Brewfile
+MANAGE_FORMULAE: true
+MANAGE_CASKS: true
+MANAGE_TAPS: true
+MANAGE_APP_STORE: false
+MANAGE_VSCODE: false
+MANAGE_GO: false
+MANAGE_CARGO: false
+MANAGE_NPM: false
+MANAGE_UV: false
+MANAGE_KREW: false
+cache:
+  warn_gib: 5
+  prompt_gib: 10

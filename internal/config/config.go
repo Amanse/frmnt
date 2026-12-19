@@ -176,9 +176,7 @@ func (c Config) Validate() error {
 			}
 		}
 	}
-	if c.Manage.AppStore || c.Manage.VSCode || c.Manage.Go || c.Manage.Cargo || c.Manage.NPM || c.Manage.UV || c.Manage.Krew {
-		return fmt.Errorf("optional ecosystems are not yet supported")
-	}
+
 	if c.Cache.WarnGiB < 0 || c.Cache.PromptGiB < 0 || c.Cache.PromptGiB < c.Cache.WarnGiB {
 		return fmt.Errorf("cache thresholds must be nonnegative and prompt_gib must be at least warn_gib")
 	}
