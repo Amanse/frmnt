@@ -18,6 +18,8 @@ This file tracks every implementation change made on this branch so the work can
 
 - `2cf7c4e` — Prevent and repair accidental Homebrew clones in the frmnt store and use source Homebrew metadata for provider discovery.
 
+- `f7e4611` — Expand test coverage for frmnt store, gc clearing, clone repair, styling/progress, lease reaping, and streaming; fix symlink check order and serialize stream callbacks.
+
 ## Implemented details
 
 ### 1. In-place adoption (`frmnt adopt`)
@@ -223,3 +225,31 @@ Tests added:
 - `project_store: ephemeral` still physically uses the shared selected native store while the command runs; `--skip-link` reduces linking but cannot guarantee transitive dependencies stay off global PATH. It prevents persistence and cleans newly added packages after proven completion.
 - Interactive shells and detached/background children remain conservatively leased and are not auto-cleaned; release with `frmnt leases release TOKEN --yes` after confirming inactivity.
 - Dedicated project store mode currently supports the existing `malt`/`brew` backend configurations; there is no third package store implementation or custom second-Homebrew-prefix installer.
+
+### 11. Test coverage update for all recent implementations
+
+Added/expanded tests across the recent work:
+
+- `internal/cli/store_test.go` — fake Homebrew runner/store fixture covering:
+  - `store status --json` before and after init, `store init --dry-run`, idempotent `store init`, invalid store subcommand;
+  - store bootstrap errors (missing source brew, same prefix, foreign non-symlink library dir, wrong library symlink target, symlinked store brew entrypoint, missing source Homebrew library);
+  - `projectStoreConfig` frmnt store source metadata and native-only management kinds;
+  - provider discovery using source Homebrew executable instead of store `which-formula`;
+  - `--project apply --dry-run`, `run --dry-run`, and `shell --dry-run` routing to the frmnt store;
+  - `frmnt gc` dry-run, declined confirmation, `--yes` clearing the frmnt store, source store untouched, and `gc --projects`.
+  - `ensureFrmntStore` now rejects a symlinked `bin/brew` before equal-content shortcut (found by test).
+- `internal/cli/style_test.go` — color env rules (`NO_COLOR`, `TERM=dumb`, `FORCE_COLOR`, `CLICOLOR_FORCE`, non-TTY), style helpers/status colors, help/version formatting plain and colored.
+- `internal/cli/progress_test.go` — cursor hide/restore and clear sequences, line-before-action header, done frame, narrow widths and truncation, line cleaning/length cap, pulse bounds, disabled progress for JSON/dry-run/non-TTY.
+- `internal/cli/lease_test.go` — conservative incomplete/nil-runner leases, `ps` failure fallback to `kill(0)` for live/dead PIDs, cancelled context conservatism, retained marker handling.
+- `internal/config/config_test.go`, `backend_test.go` — frmnt store default, explicit frmnt, invalid store paths/types, store/state distinctness, SaveBackend preserving `project_store` and `paths.store`.
+- `internal/plan/plan_test.go` — clear ordering across dependencies/cycles/unsupported kinds, active protection closure, duplicate/invalid clear inputs.
+- `internal/reconcile/engine_test.go` — clear with missing manifest, dangling claims/leases pruning after clear, erroring lease checks conservatively active, active lease defers overlapping removal; updated retained-lease clear tests.
+- `internal/state/state_test.go` — `Retained` lease persistence and backward-compatible legacy payload without the field.
+- `internal/command/runner_test.go` — concurrent stdout/stderr line streaming and trailing-line flush; `ExecRunner` now serializes callbacks with a mutex (found missing-line race in test).
+- `internal/backend/mutate/adapter_test.go` — streamable command verb allowlist and mutation-only streaming behavior.
+
+Verification:
+
+- `go test -count=1 -mod=readonly ./...` — all packages pass.
+- `go vet -mod=readonly ./...` — passes.
+- `go test -race -count=1 -mod=readonly ./internal/command ./internal/cli ./internal/plan ./internal/reconcile ./internal/state ./internal/config ./internal/backend/mutate` — passes.
