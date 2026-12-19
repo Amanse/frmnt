@@ -14,6 +14,7 @@ import (
 	"frmnt/internal/config"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
+	"frmnt/internal/state"
 )
 
 func formula(n string) model.ID { return model.ID{Kind: model.Formula, Name: n} }
@@ -344,5 +345,101 @@ func TestClearStoreRemovesAllInstalled(t *testing.T) {
 	r, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { confirmed = true; return nil }})
 	if err != nil || !confirmed || len(r.Removed) != 2 || len(f.snapshot.Packages) != 0 {
 		t.Fatalf("%+v calls=%v err=%v", r, f.calls, err)
+	}
+}
+
+func TestStaleLeaseIsPrunedAutomatically(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	old := formula("go@1.26")
+	f.snapshot.Packages = []model.Package{packageOf(old)}
+	if _, err := e.Reserve(ctx, []model.ID{old}, 4242, "old-start"); err != nil {
+		t.Fatal(err)
+	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return false, nil }
+	fresh := formula("cowsay")
+	r, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{fresh}})
+	if err != nil || !has(f.snapshot, fresh) || len(r.Installed) != 1 {
+		t.Fatalf("%+v %v calls=%v", r, err, f.calls)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Leases) != 0 {
+		t.Fatalf("stale lease retained: %+v %v", d.Leases, err)
+	}
+}
+
+func TestActiveLeaseAllowsUnrelatedInstall(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'go'\n")
+	goID, fresh := formula("go"), formula("cowsay")
+	f.snapshot.Packages = []model.Package{packageOf(goID)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	if _, err := e.Reserve(ctx, []model.ID{goID}, 100, "active-start"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{fresh}})
+	if err != nil || !has(f.snapshot, fresh) || len(r.Installed) != 1 || !reflect.DeepEqual(f.calls, []string{"install cowsay"}) {
+		t.Fatalf("%+v %v calls=%v", r, err, f.calls)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Leases) != 1 {
+		t.Fatalf("active lease lost: %+v %v", d.Leases, err)
+	}
+}
+
+func TestActiveLeaseBlocksOverlappingPromotion(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	goID := formula("go")
+	f.snapshot.Packages = []model.Package{packageOf(goID)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	if _, err := e.Reserve(ctx, []model.ID{goID}, 100, "active-start"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{goID}})
+	if err == nil || !strings.Contains(err.Error(), "active execution lease") || !strings.Contains(err.Error(), "go") {
+		t.Fatalf("expected lease conflict, got %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("native calls: %v", f.calls)
+	}
+}
+
+func TestPreviewIgnoresStaleLease(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	goID := formula("go")
+	f.snapshot.Packages = []model.Package{packageOf(goID)}
+	if _, err := e.Reserve(ctx, []model.ID{goID}, 4242, "old-start"); err != nil {
+		t.Fatal(err)
+	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return false, nil }
+	r, err := e.Preview(ctx, Request{Kind: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range r.Plan.Retained {
+		if id.ID == goID && id.Reason == "protected" {
+			t.Fatalf("stale lease protected package: %+v", r.Plan)
+		}
+	}
+}
+
+func TestActiveLeaseRetainsClearedStorePackages(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	leased, drift := formula("leased"), formula("drift")
+	f.snapshot.Packages = []model.Package{packageOf(leased), packageOf(drift)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	if _, err := e.Reserve(ctx, []model.ID{leased}, 100, "active-start"); err != nil {
+		t.Fatal(err)
+	}
+	confirmed := false
+	r, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { confirmed = true; return nil }})
+	if err != nil || !confirmed {
+		t.Fatalf("%+v %v", r, err)
+	}
+	if !has(f.snapshot, leased) || has(f.snapshot, drift) {
+		t.Fatalf("leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
 	}
 }

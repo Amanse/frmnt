@@ -14,19 +14,10 @@ import (
 	"frmnt/internal/state"
 )
 
-// WithState serializes explicit local state changes with reconciliation.
+// WithState serializes explicit local state changes with reconciliation and
+// first clears leases whose recorded process has exited.
 func (e Engine) WithState(ctx context.Context, fn func(*state.Store, state.Scope) error) error {
-	lock, err := e.lock(ctx)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	db, err := state.Open(e.StatePath())
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	return fn(db, e.Scope())
+	return e.withStateDb(ctx, true, fn)
 }
 func (e Engine) ReadState(ctx context.Context) (state.Data, error) {
 	return state.LoadReadOnly(ctx, e.StatePath(), e.Scope())
@@ -169,7 +160,9 @@ func (e Engine) ExtendLease(ctx context.Context, token string, snapshot model.Sn
 	})
 }
 func (e Engine) Release(ctx context.Context, token string, cache []model.ID) error {
-	return e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+	// Release must still find a stale lease so explicit cleanup can report
+	// success rather than pruning it out from under the targeted token.
+	return e.withStateDb(ctx, false, func(db *state.Store, s state.Scope) error {
 		return db.Update(ctx, s, func(d *state.Data) error {
 			found := false
 			for i, l := range d.Leases {

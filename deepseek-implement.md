@@ -11,7 +11,7 @@ This file tracks every implementation change made on this branch so the work can
 - `1423825` — Add frmnt project Brewfile and report project manifest in results.
 - `a9b76a3` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
 - `0c3349f` — Add terminal colors, clearer status formatting, and live install progress bar with last native output line.
-
+- `17d8231` — Reap stale execution leases and scope lease conflicts to protected package changes.
 ## Implemented details
 
 ### 1. In-place adoption (`frmnt adopt`)
@@ -130,6 +130,24 @@ Tests added:
 - `internal/backend/mutate/adapter_test.go` — `TestAdapterStreamsMutationOutputIntoCtxObserver`.
 - `internal/cli/cli_test.go` — `TestRenderSyncedHeadlineAndColor`, `TestRenderPlainOutputHasNoANSI`, `TestProgressFrameShowsBarAndLastLine`.
 - `internal/cli/progress_test.go` — `TestProgressDisplayDrawsAndClears` verifies header, bar, last line, clear escape sequence and cursor restore.
+
+
+### 7. Stale lease reaping and scoped lease conflicts
+
+Files: `internal/cli/lease.go`, `internal/cli/operations.go`, `internal/cli/cli.go`, `internal/cli/lease_test.go`, `internal/reconcile/engine.go`, `internal/reconcile/operations.go`, `internal/reconcile/adopt.go`, `internal/reconcile/engine_test.go`, `README.md`, `docs/EXECUTION-PLAN.md`.
+
+Problem addressed: `frmnt x cowsay -- hello` failed with `active execution lease ... prevents package changes` because leases retained from earlier interactive/uncertain sessions had dead owner PIDs and were never reaped automatically; additionally every lease blocked all package changes, including unrelated installs.
+
+- Added `Engine.LeaseActive func(context.Context, state.Lease) (bool, error)`; nil conservatively treats leases as active. CLI wires it to `App.leaseActive`, which runs `/bin/ps -p PID -o lstart=` and compares the recorded `ProcessStart`. If `ps` cannot match and `syscall.Kill(pid, 0)` confirms `ESRCH`, the lease is stale; any unknown observation stays active.
+- `Engine.withStateDb` / `WithState` and `Engine.Run` / `Adopt` prune stale leases before loading state; `Preview` filters them without writing. `Engine.Release` deliberately skips pruning so explicit `frmnt leases release TOKEN --yes` still succeeds on a stale token.
+- Active leases no longer block all package changes. `leasePlanConflicts` computes the leased package closure and blocks only when the plan installs, removes, or promotes a package in that closure; unrelated installs and cleanup proceed. `gc --projects`/clear plans retain leased closures and remove other packages. Conflict errors now name the protected package and lease token plus release guidance.
+- `frmnt leases` labels each lease `active`, `stale`, or `unknown` using the process check (read-only; no pruning).
+- Live local state cleanup: the four stale leases present on this Mac (PIDs 72786, 73448, 76578, 78068, all confirmed dead) were released with `frmnt leases release TOKEN --yes`; `frmnt leases` now reports `No active execution leases` and `frmnt --dry-run x cowsay -- hello` previews an install without a lease error.
+
+Tests added:
+
+- `internal/cli/lease_test.go` — `TestLeaseActiveUsesProcessStartIdentity` matches start timestamp, treats reused PID as stale, and missing output as stale.
+- `internal/reconcile/engine_test.go` — `TestStaleLeaseIsPrunedAutomatically`, `TestActiveLeaseAllowsUnrelatedInstall`, `TestActiveLeaseBlocksOverlappingPromotion`, `TestPreviewIgnoresStaleLease`, `TestActiveLeaseRetainsClearedStorePackages`.
 
 ### Verification performed
 

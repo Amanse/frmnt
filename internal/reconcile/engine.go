@@ -43,6 +43,10 @@ type Engine struct {
 	CheckCask func(context.Context, model.ID) error
 	ResolveID func(context.Context, model.ID) (model.ID, error)
 	Now       func() time.Time
+	// LeaseActive reports whether a persisted execution lease still belongs
+	// to a live process with the recorded start identity. Nil conservatively
+	// treats every lease as active.
+	LeaseActive func(context.Context, state.Lease) (bool, error)
 	// IsolatedProjectStore marks an engine whose store is dedicated to
 	// registered project manifests. Alternate manifests are trusted by the CLI
 	// after registry lookup, and system manifests are not desired there.
@@ -341,6 +345,63 @@ func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, 
 	p, err = e.viewPlan(s, v, data, req)
 	return
 }
+func (e Engine) leaseIsActive(ctx context.Context, lease state.Lease) bool {
+	if e.LeaseActive == nil {
+		return true
+	}
+	active, err := e.LeaseActive(ctx, lease)
+	if err != nil {
+		// Unknown process state is conservatively treated as active.
+		return true
+	}
+	return active
+}
+
+func (e Engine) activeLeases(ctx context.Context, leases []state.Lease) []state.Lease {
+	if e.LeaseActive == nil || len(leases) == 0 {
+		return leases
+	}
+	kept := make([]state.Lease, 0, len(leases))
+	for _, lease := range leases {
+		if e.leaseIsActive(ctx, lease) {
+			kept = append(kept, lease)
+		}
+	}
+	return kept
+}
+
+// pruneStaleLeases removes leases whose recorded process identity is known to
+// have exited. Unknown or active identities are retained conservatively.
+func (e Engine) pruneStaleLeases(ctx context.Context, db *state.Store, scope state.Scope) error {
+	if e.LeaseActive == nil {
+		return nil
+	}
+	return db.Update(ctx, scope, func(d *state.Data) error {
+		d.Leases = e.activeLeases(ctx, d.Leases)
+		return nil
+	})
+}
+
+func (e Engine) withStateDb(ctx context.Context, prune bool, fn func(*state.Store, state.Scope) error) error {
+	lock, err := e.lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	db, err := state.Open(e.StatePath())
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	scope := e.Scope()
+	if prune {
+		if err = e.pruneStaleLeases(ctx, db, scope); err != nil {
+			return err
+		}
+	}
+	return fn(db, scope)
+}
+
 func (e Engine) Preview(ctx context.Context, req Request) (Result, error) {
 	s, err := e.Observe(ctx)
 	if err != nil {
@@ -354,6 +415,8 @@ func (e Engine) Preview(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	d.Leases = e.activeLeases(ctx, d.Leases)
+	other.Leases = e.activeLeases(ctx, other.Leases)
 	d = sharedProtection(d, other)
 	_, _, _, _, p, err := e.prepare(ctx, s, d, req)
 	return Result{Plan: p, Snapshot: s}, err
@@ -377,6 +440,9 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	}
 	defer db.Close()
 	scope := e.Scope()
+	if err = e.pruneStaleLeases(ctx, db, scope); err != nil {
+		return result, err
+	}
 	data, err := e.loadProtection(ctx, db, scope)
 	if err != nil {
 		return result, err
@@ -454,8 +520,15 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 	}
 	for _, l := range data.Leases {
-		if l.Token != req.OwnLease && (len(p.Install) > 0 || len(p.Remove) > 0 || len(promotions) > 0) {
-			return result, fmt.Errorf("active execution lease %s prevents package changes", l.Token)
+		if l.Token == req.OwnLease {
+			continue
+		}
+		if conflicts := leasePlanConflicts(s, l, p, promotions); len(conflicts) > 0 {
+			names := make([]string, len(conflicts))
+			for i, id := range conflicts {
+				names[i] = string(id.Kind) + " " + id.Name
+			}
+			return result, fmt.Errorf("active execution lease %s prevents package changes affecting %s; wait for the process to exit or run frmnt leases release %s --yes after confirming it is inactive", l.Token, strings.Join(names, ", "), l.Token)
 		}
 	}
 	if req.Zap {
@@ -841,6 +914,34 @@ func without(a []model.ID, id model.ID) []model.ID {
 	}
 	return out
 }
+func leasePlanConflicts(s model.Snapshot, lease state.Lease, p plan.Plan, promotions []model.ID) []model.ID {
+	protected := map[model.ID]bool{}
+	for _, id := range lease.IDs {
+		protected[id] = true
+	}
+	for _, id := range closure(s, lease.IDs) {
+		protected[id] = true
+	}
+	var conflicts []model.ID
+	seen := map[model.ID]bool{}
+	add := func(id model.ID) {
+		if protected[id] && !seen[id] {
+			seen[id] = true
+			conflicts = append(conflicts, id)
+		}
+	}
+	for _, a := range p.Install {
+		add(a.ID)
+	}
+	for _, a := range p.Remove {
+		add(a.ID)
+	}
+	for _, id := range promotions {
+		add(id)
+	}
+	return conflicts
+}
+
 func closure(s model.Snapshot, roots []model.ID) []model.ID {
 	pkgs := map[model.ID]model.Package{}
 	for _, p := range s.Packages {

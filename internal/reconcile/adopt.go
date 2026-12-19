@@ -69,6 +69,9 @@ func (e Engine) Adopt(ctx context.Context, dryRun bool, trusted map[model.ID]boo
 		return result, err
 	}
 	defer db.Close()
+	if err = e.pruneStaleLeases(ctx, db, scope); err != nil {
+		return result, err
+	}
 	data, err := e.loadProtection(ctx, db, scope)
 	if err != nil {
 		return result, err

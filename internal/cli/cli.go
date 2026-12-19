@@ -257,7 +257,7 @@ func (a App) makeEngine(cfg config.Config) (reconcile.Engine, error) {
 			return s, err
 		}
 		return extra.Append(c, s)
-	}, Mutator: combined, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }, ResolveID: func(c context.Context, id model.ID) (model.ID, error) { return a.resolveNativeID(c, cfg, id) }}
+	}, Mutator: combined, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }, ResolveID: func(c context.Context, id model.ID) (model.ID, error) { return a.resolveNativeID(c, cfg, id) }, LeaseActive: a.leaseActive}
 	return engine, nil
 }
 

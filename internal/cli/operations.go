@@ -598,7 +598,14 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 			for i, id := range l.IDs {
 				ids[i] = string(id.Kind) + " " + id.Name
 			}
-			fmt.Fprintf(a.Out, "%s  %s  %s\n", st.title(l.Token), st.dim(fmt.Sprintf("pid=%d", l.PID)), st.bold(strings.Join(ids, ", ")))
+			status := st.success("active")
+			active, checkErr := a.leaseActive(ctx, l)
+			if checkErr != nil {
+				status = st.warning("unknown")
+			} else if !active {
+				status = st.warning("stale")
+			}
+			fmt.Fprintf(a.Out, "%s  %s  %s  %s\n", st.title(l.Token), status, st.dim(fmt.Sprintf("pid=%d", l.PID)), st.bold(strings.Join(ids, ", ")))
 		}
 		return 0
 	}
