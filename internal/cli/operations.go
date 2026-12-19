@@ -193,7 +193,11 @@ func (a App) renderResult(o options, cfg config.Config, r reconcile.Result) int 
 			fmt.Fprintln(a.Out, "Removed", id.Kind, id.Name)
 		}
 	}
-	return a.render(o, statusReport{Backend: cfg.Backend, Manifest: cfg.Paths.Brewfile, Inventory: r.Snapshot, Plan: &r.Plan})
+	manifest := cfg.Paths.Brewfile
+	if o.File != "" {
+		manifest = o.File
+	}
+	return a.render(o, statusReport{Backend: cfg.Backend, Manifest: manifest, Inventory: r.Snapshot, Plan: &r.Plan})
 }
 func (a App) writeJSON(v any) int {
 	enc := json.NewEncoder(a.Out)
