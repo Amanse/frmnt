@@ -2,6 +2,7 @@ package homebrew
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -11,18 +12,54 @@ import (
 )
 
 type fakeRunner struct {
-	info, taps string
-	fail       string
-	calls      []model.Command
+	info, taps            string
+	prefix                *string
+	formulaList, caskList *string
+	fail                  string
+	calls                 []model.Command
 }
 
 func (f *fakeRunner) Run(_ context.Context, c model.Command) (model.Result, error) {
 	f.calls = append(f.calls, c)
-	if len(c.Args) > 0 && c.Args[0] == f.fail {
+	if len(c.Args) > 0 && (c.Args[0] == f.fail || strings.Join(c.Args, " ") == f.fail) {
 		return model.Result{Stdout: []byte("[]")}, errors.New("failed")
 	}
 	if reflect.DeepEqual(c.Args, []string{"info", "--json=v2", "--installed"}) {
 		return model.Result{Stdout: []byte(f.info)}, nil
+	}
+	if reflect.DeepEqual(c.Args, []string{"--prefix"}) {
+		prefix := "/opt/homebrew"
+		if f.prefix != nil {
+			prefix = *f.prefix
+		}
+		return model.Result{Stdout: []byte(prefix + "\n")}, nil
+	}
+	if reflect.DeepEqual(c.Args, []string{"list", "--formula"}) || reflect.DeepEqual(c.Args, []string{"list", "--cask"}) {
+		var inv struct {
+			Formulae []formula `json:"formulae"`
+			Casks    []cask    `json:"casks"`
+		}
+		if err := json.Unmarshal([]byte(f.info), &inv); err != nil {
+			return model.Result{}, err
+		}
+		var names []string
+		var override *string
+		if c.Args[1] == "--formula" {
+			for _, x := range inv.Formulae {
+				names = append(names, x.Name)
+			}
+			override = f.formulaList
+		} else {
+			for _, x := range inv.Casks {
+				names = append(names, x.Token)
+			}
+			override = f.caskList
+		}
+		out := strings.Join(names, "\n")
+		if override != nil {
+			out = *override
+		}
+		return model.Result{Stdout: []byte(out)}, nil
 	}
 	if reflect.DeepEqual(c.Args, []string{"tap"}) {
 		return model.Result{Stdout: []byte(f.taps)}, nil
@@ -76,10 +113,10 @@ func TestInventory(t *testing.T) {
 		t.Fatal(baz)
 	}
 	cask := pk[model.ID{Kind: model.Cask, Name: "foo"}]
-	if cask.DependenciesComplete || cask.Requested != nil || cask.Pinned == nil || *cask.Pinned || len(s.Warnings) != 1 {
+	if cask.DependenciesComplete || cask.Requested != nil || cask.Pinned == nil || *cask.Pinned || len(s.Warnings) != 2 {
 		t.Fatalf("%+v %+v", cask, s.Warnings)
 	}
-	if len(f.calls) != 2 {
+	if len(f.calls) != 5 {
 		t.Fatal(f.calls)
 	}
 	for _, c := range f.calls {
@@ -130,5 +167,69 @@ func TestExplicitPaths(t *testing.T) {
 	}
 	if _, err := New(nil, "/opt/homebrew/bin/brew", "/opt/homebrew"); err == nil {
 		t.Fatal("nil runner")
+	}
+}
+
+func TestCorroboration(t *testing.T) {
+	wrongPrefix := "/other/homebrew"
+	empty := ""
+	partial := "foo\nbar"
+	extra := "foo\nbar\nthird/tap/baz\nmissing"
+	duplicate := "foo\nfoo\nbar\nbaz"
+	for _, tt := range []struct {
+		name   string
+		runner fakeRunner
+	}{
+		{"wrong prefix", fakeRunner{info: fixture, prefix: &wrongPrefix}},
+		{"empty formula listing", fakeRunner{info: fixture, formulaList: &empty}},
+		{"partial formula listing", fakeRunner{info: fixture, formulaList: &partial}},
+		{"extra formula listing", fakeRunner{info: fixture, formulaList: &extra}},
+		{"duplicate listing", fakeRunner{info: fixture, formulaList: &duplicate}},
+		{"empty cask listing", fakeRunner{info: fixture, caskList: &empty}},
+		{"empty JSON", fakeRunner{info: `{"formulae":[],"casks":[]}`, formulaList: &partial}},
+		{"failed prefix", fakeRunner{info: fixture, fail: "--prefix"}},
+		{"failed formula list", fakeRunner{info: fixture, fail: "list --formula"}},
+		{"failed cask list", fakeRunner{info: fixture, fail: "list --cask"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, _ := New(&tt.runner, "/opt/homebrew/bin/brew", "/opt/homebrew")
+			if _, err := r.Inventory(context.Background()); err == nil {
+				t.Fatal("expected failure")
+			}
+		})
+	}
+}
+
+func TestThirdPartyCannotResolveBareCoreReceipt(t *testing.T) {
+	f := &fakeRunner{info: `{"formulae":[
+ {"name":"root","full_name":"root","tap":"homebrew/core","installed":[{"version":"1","runtime_dependencies":[{"full_name":"foo"},{"full_name":"third/tap/foo"}]}]},
+ {"name":"foo","full_name":"third/tap/foo","tap":"third/tap","installed":[{"version":"1","runtime_dependencies":[]}]}
+ ],"casks":[]}`}
+	r, _ := New(f, "/opt/homebrew/bin/brew", "/opt/homebrew")
+	s, err := r.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range s.Packages {
+		if p.ID.Name != "root" {
+			continue
+		}
+		if p.DependenciesComplete || !reflect.DeepEqual(p.Dependencies, []model.ID{{Kind: model.Formula, Name: "foo"}, {Kind: model.Formula, Name: "third/tap/foo"}}) {
+			t.Fatalf("%+v", p)
+		}
+		return
+	}
+	t.Fatal("root missing")
+}
+
+func TestMissingReceiptDoesNotProveFalseIntent(t *testing.T) {
+	f := &fakeRunner{info: `{"formulae":[{"name":"foo","full_name":"foo","tap":"homebrew/core","installed":[{"version":"1","installed_on_request":false}]}],"casks":[]}`}
+	r, _ := New(f, "/opt/homebrew/bin/brew", "/opt/homebrew")
+	s, err := r.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Packages[0].Requested != nil || s.Packages[0].DependenciesComplete {
+		t.Fatal(s.Packages[0])
 	}
 }

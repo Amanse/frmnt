@@ -92,6 +92,43 @@ func canonical(short, full, tap, core string) (string, error) {
 	return qualified, nil
 }
 
+// checkListing compares native listing names with JSON names. Qualified names
+// are reduced to their last component; collisions are rejected as ambiguous.
+func checkListing(kind string, listing []byte, jsonNames []string) error {
+	expected := make(map[string]bool, len(jsonNames))
+	for _, name := range jsonNames {
+		if !component.MatchString(name) || expected[name] {
+			return fmt.Errorf("invalid or duplicate homebrew %s short name %q", kind, name)
+		}
+		expected[name] = true
+	}
+	observed := make(map[string]bool)
+	for _, line := range strings.Split(string(listing), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		if !validName(name) {
+			return fmt.Errorf("invalid homebrew %s listing name %q", kind, name)
+		}
+		parts := strings.Split(name, "/")
+		short := parts[len(parts)-1]
+		if observed[short] {
+			return fmt.Errorf("duplicate homebrew %s listing name %q", kind, short)
+		}
+		observed[short] = true
+	}
+	if len(expected) != len(observed) {
+		return fmt.Errorf("homebrew %s listing disagrees with JSON inventory", kind)
+	}
+	for name := range expected {
+		if !observed[name] {
+			return fmt.Errorf("homebrew %s listing disagrees with JSON inventory: missing %q", kind, name)
+		}
+	}
+	return nil
+}
+
 func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 	run := func(args ...string) ([]byte, error) {
 		result, err := r.runner.Run(ctx, model.Command{Executable: r.executable, Args: args, Env: map[string]string{
@@ -101,6 +138,14 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 			return nil, fmt.Errorf("homebrew %s: %w", strings.Join(args, " "), err)
 		}
 		return result.Stdout, nil
+	}
+	prefix, err := run("--prefix")
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+	// Homebrew resolves its own prefix. Refuse aliases and other stores.
+	if actual := strings.TrimSpace(string(prefix)); actual != r.prefix {
+		return model.Snapshot{}, fmt.Errorf("homebrew prefix mismatch: configured %q, native %q", r.prefix, actual)
 	}
 	data, err := run("info", "--json=v2", "--installed")
 	if err != nil {
@@ -116,11 +161,39 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 	if inventory.Formulae == nil || inventory.Casks == nil {
 		return model.Snapshot{}, fmt.Errorf("homebrew inventory missing formulae or casks")
 	}
+	// The JSON inventory can silently omit unloadable racks or casks.
+	// Independently corroborate both kinds using native typed listings.
+	formulaNames, err := run("list", "--formula")
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+	caskNames, err := run("list", "--cask")
+	if err != nil {
+		return model.Snapshot{}, err
+	}
+	if err = checkListing("formula", formulaNames, func() []string {
+		names := make([]string, 0, len(inventory.Formulae))
+		for _, f := range inventory.Formulae {
+			names = append(names, f.Name)
+		}
+		return names
+	}()); err != nil {
+		return model.Snapshot{}, err
+	}
+	if err = checkListing("cask", caskNames, func() []string {
+		names := make([]string, 0, len(inventory.Casks))
+		for _, c := range inventory.Casks {
+			names = append(names, c.Token)
+		}
+		return names
+	}()); err != nil {
+		return model.Snapshot{}, err
+	}
 	taps, err := run("tap")
 	if err != nil {
 		return model.Snapshot{}, err
 	}
-	s := model.Snapshot{Backend: model.Homebrew, Prefix: r.prefix, Packages: []model.Package{}}
+	s := model.Snapshot{Backend: model.Homebrew, Prefix: r.prefix, Packages: []model.Package{}, Warnings: []string{"Homebrew JSON and typed listings can both omit unloadable installations; native false intent may be unverified. Independent receipt validation is required before destructive actions"}}
 	seen := map[model.ID]bool{}
 	add := func(p model.Package) error {
 		if seen[p.ID] {
@@ -148,17 +221,23 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 			return model.Snapshot{}, e
 		}
 		register(name, name)
-		register(f.FullName, name)
 		register(f.Tap+"/"+f.Name, name)
-		// Unqualified names can collide across taps.
-		register(f.Name, name)
+		// Native runtime receipt names are bare only for core formulae.
+		// A third-party short name must never satisfy a missing core edge.
+		if f.Tap == "homebrew/core" {
+			register(f.Name, name)
+		}
 		for _, a := range append(append([]string{}, f.Aliases...), f.OldNames...) {
 			if !validName(a) {
 				continue
 			}
-			register(a, name)
 			if !strings.Contains(a, "/") {
+				if f.Tap == "homebrew/core" {
+					register(a, name)
+				}
 				register(f.Tap+"/"+a, name)
+			} else if strings.HasPrefix(a, f.Tap+"/") {
+				register(a, name)
 			}
 		}
 	}
@@ -188,6 +267,10 @@ func (r *Reader) Inventory(ctx context.Context) (model.Snapshot, error) {
 			}
 			if k.Runtime == nil {
 				p.DependenciesComplete = false
+				// Native false can be a default when receipt data is absent.
+				if k.Requested != nil && !*k.Requested {
+					requestedKnown = false
+				}
 			}
 			for _, d := range k.Runtime {
 				if !validName(d.FullName) {
