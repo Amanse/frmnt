@@ -224,6 +224,37 @@ func TestBottlePreflightAndUpgrade(t *testing.T) {
 	args(t, f, 3, "info", "--json=v2", "--formula", "dep")
 	args(t, f, 4, "upgrade", "--formula", "--force-bottle", "thing")
 }
+func TestBottlePreflightGoldenGateAndUnknownVersion(t *testing.T) {
+	a, f := fixture(t, model.Homebrew)
+	f.reply = func(c model.Command) (string, error) {
+		if c.Executable == "/usr/bin/sw_vers" {
+			return "27.3\n", nil
+		}
+		switch c.Args[0] {
+		case "deps":
+			return "", nil
+		case "info":
+			return bottleJSON("thing", []string{}, "arm64_golden_gate"), nil
+		}
+		return "", nil
+	}
+	if err := a.Install(context.Background(), id(model.Formula, "thing"), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	args(t, f, 3, "install", "--formula", "--force-bottle", "thing")
+	f.calls = nil
+	f.reply = func(c model.Command) (string, error) {
+		if c.Executable == "/usr/bin/sw_vers" {
+			return "28.1", nil
+		}
+		return "", nil
+	}
+	err := a.Install(context.Background(), id(model.Formula, "thing"), Options{})
+	if err == nil || !strings.Contains(err.Error(), "28.1") || !strings.Contains(err.Error(), "update frmnt") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestBottleFailureAndNativeFailureNoFallback(t *testing.T) {
 	a, f := fixture(t, model.Homebrew)
 	f.reply = func(c model.Command) (string, error) {

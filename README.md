@@ -14,7 +14,9 @@ go build -trimpath -o bin/frmnt ./cmd/frmnt
 
 Malt is the default backend. Its independent store uses `MALT_PREFIX` when set, otherwise `/opt/malt`. The Homebrew backend uses `/opt/homebrew` by default. Each backend has its own inventory and managed ownership; the default permanent file is `~/.local/share/frmnt/Brewfile`. The optional shim has its own directory. The project does not automatically activate aliases, replace the user’s existing Malt shim, or migrate packages between stores.
 
-For adopting an existing Brewfile such as `~/Brewfile`, set `paths.brewfile` in YAML configuration. `--file` selects an alternate manifest for a preview or registered project; it does not silently switch the global ownership root. The underlying symlink target is preserved when an explicitly managed manifest is edited.
+For importing packages already installed, run `frmnt adopt --dry-run` and then `frmnt adopt`. It records the installed direct roots and otherwise unclaimed installed packages in the global Brewfile and records verified ownership of their dependencies, without invoking native package mutations. If the selected store is empty and the other store is populated, adoption selects the populated backend. A successful adoption saves that default backend. Use `frmnt --backend brew adopt` to explicitly adopt Homebrew or `frmnt --backend malt adopt` for Malt. `frmnt status` shows both stores and the selected store's managed count.
+
+For using an existing Brewfile such as `~/Brewfile`, set `paths.brewfile` in YAML configuration. `--file` selects an alternate manifest for a preview or registered project; it does not silently switch the global ownership root. The underlying symlink target is preserved when an explicitly managed manifest is edited.
 
 ## Configuration
 
@@ -46,6 +48,7 @@ These commands may change package state when actually invoked. Begin with `--dry
 | Command | Behavior |
 |---|---|
 | `frmnt init` | Create the default managed Brewfile if absent |
+| `frmnt adopt --dry-run` / `frmnt adopt` | Import installed packages in place and record the default backend |
 | `frmnt install jq` | Declare and install a formula |
 | `frmnt install --cask firefox` | Declare and install a GUI cask if cross-backend artifact checks permit |
 | `frmnt uninstall jq` | Drop its declaration and remove eligible owned orphan dependencies |
@@ -70,7 +73,7 @@ These commands may change package state when actually invoked. Begin with `--dry
 | `frmnt pin NAME`, `frmnt unpin NAME` | Native explicit pin operations |
 | `frmnt services start FORMULA` | Explicit native service controls |
 
-Read-only native-compatible prefix queries and selected `bundle` aliases are supported. Unknown commands are rejected rather than forwarded to another package manager. Use native Homebrew or Malt independently when needed.
+When a bare `exec`/`x` command has multiple provider formulae (for example `go`), an interactive terminal shows a comma-style fuzzy picker; use `--formulae=NAME` for noninteractive selection. Plan output keeps `Retained` summarized to a count; pass `--verbose`/`-v` or `--json` for the full retained list and all inventory warnings. Read-only native-compatible prefix queries and selected `bundle` aliases are supported. Unknown commands are rejected rather than forwarded to another package manager. Use native Homebrew or Malt independently when needed.
 
 ## Optional shim
 

@@ -7,9 +7,11 @@ import (
 	"frmnt/internal/config"
 	"frmnt/internal/manifest"
 	"frmnt/internal/model"
+	"frmnt/internal/plan"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -69,5 +71,60 @@ func TestProjectFormulaAliasRoots(t *testing.T) {
 	roots, err := a.projectFormulaRoots(context.Background(), cfg, model.Snapshot{}, doc)
 	if err != nil || !reflect.DeepEqual(roots, []model.ID{{Kind: model.Formula, Name: "python@3"}}) {
 		t.Fatalf("%v %v", roots, err)
+	}
+}
+
+func TestChooseProviderNoninteractiveListsCandidates(t *testing.T) {
+	var out, errOut bytes.Buffer
+	a := App{In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+	candidates := []providerCandidate{
+		{ID: model.ID{Kind: model.Formula, Name: "go"}},
+		{ID: model.ID{Kind: model.Formula, Name: "go@1.26"}, Installed: true},
+	}
+	if _, err := a.chooseProvider(context.Background(), options{}, "go", candidates); err == nil || !strings.Contains(err.Error(), "go@1.26") || !strings.Contains(err.Error(), "--formulae") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if id, err := a.chooseProvider(context.Background(), options{}, "go", candidates[:1]); err != nil || id.Name != "go" {
+		t.Fatalf("%v %v", id, err)
+	}
+}
+
+func TestVerboseFlag(t *testing.T) {
+	o, err := parse([]string{"install", "node", "--verbose"})
+	if err != nil || !o.Verbose || o.Command != "install" {
+		t.Fatalf("%+v %v", o, err)
+	}
+}
+
+func TestRenderHidesRetainedAndGroupsWarnings(t *testing.T) {
+	var out, errOut bytes.Buffer
+	a := App{Out: &out, Err: &errOut}
+	id := model.ID{Kind: model.Formula, Name: "huge-dependency"}
+	report := statusReport{
+		Backend: model.Homebrew,
+		Inventory: model.Snapshot{Prefix: "/opt/homebrew", Verified: true, Warnings: []string{
+			"installed dependency metadata unavailable for cask alpha",
+			"installed dependency metadata unavailable for cask beta",
+			"installed dependency metadata unavailable for cask gamma",
+		}},
+		Plan: &plan.Plan{Retained: []plan.Action{{ID: id, Reason: "desired"}}},
+	}
+	if code := a.render(options{}, report); code != 0 {
+		t.Fatal(code)
+	}
+	text := out.String()
+	if strings.Contains(text, "huge-dependency") || !strings.Contains(text, "Retained: 1 packages") {
+		t.Fatal(text)
+	}
+	if strings.Contains(errOut.String(), "gamma") || !strings.Contains(errOut.String(), "3 packages") {
+		t.Fatal(errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := a.render(options{Verbose: true}, report); code != 0 {
+		t.Fatal(code)
+	}
+	if !strings.Contains(out.String(), "huge-dependency") || !strings.Contains(errOut.String(), "gamma") {
+		t.Fatal(out.String(), errOut.String())
 	}
 }

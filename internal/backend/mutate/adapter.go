@@ -419,7 +419,7 @@ type bottleInfo struct {
 // observation. The requested formula is additionally passed --force-bottle.
 func (a Adapter) bottles(ctx context.Context, name string) error {
 	fail := func(err error) error {
-		return fmt.Errorf("compatible bottles could not be verified for %q; explicitly allow source builds to proceed: %w", name, err)
+		return fmt.Errorf("compatible bottles could not be verified for %q; pass --allow-source to explicitly allow source builds, or update frmnt if this macOS version is newer than its bottle map: %w", name, err)
 	}
 	result, err := a.Runner.Run(ctx, model.Command{Executable: "/usr/bin/sw_vers", Args: []string{"-productVersion"}})
 	if err != nil {
@@ -434,7 +434,7 @@ func (a Adapter) bottles(ctx context.Context, name string) error {
 	releases := []struct {
 		major int
 		tag   string
-	}{{26, "tahoe"}, {15, "sequoia"}, {14, "sonoma"}, {13, "ventura"}, {12, "monterey"}, {11, "big_sur"}}
+	}{{27, "golden_gate"}, {26, "tahoe"}, {15, "sequoia"}, {14, "sonoma"}, {13, "ventura"}, {12, "monterey"}, {11, "big_sur"}}
 	known := false
 	for _, r := range releases {
 		if r.major == major {
@@ -442,7 +442,7 @@ func (a Adapter) bottles(ctx context.Context, name string) error {
 		}
 	}
 	if !known {
-		return fail(fmt.Errorf("unknown macOS version %q", version))
+		return fail(fmt.Errorf("frmnt does not recognize macOS %q yet (update frmnt; supported bottle tags end at arm64_golden_gate)", version))
 	}
 	deps, err := a.run(ctx, "deps", "--formula", "--full-name", name)
 	if err != nil {

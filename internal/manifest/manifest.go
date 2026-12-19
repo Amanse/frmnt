@@ -485,11 +485,19 @@ func directive(k model.Kind) (string, bool) {
 	}
 	return "", false
 }
-func (d Document) Add(id model.ID) ([]byte, error) {
+func (d Document) Add(id model.ID) ([]byte, error) { return d.add(id, false) }
+
+// AddTrusted records an existing, positively observed native trust grant.
+func (d Document) AddTrusted(id model.ID) ([]byte, error) { return d.add(id, true) }
+
+func (d Document) add(id model.ID, trusted bool) ([]byte, error) {
 	id = normalize(id)
 	name, ok := directive(id.Kind)
 	if !ok || !validName(id.Name) || !model.IsCanonical(id) {
 		return nil, fmt.Errorf("invalid manifest ID %v", id)
+	}
+	if trusted && id.Kind != model.Tap && ((id.Kind != model.Formula && id.Kind != model.Cask) || !strings.Contains(id.Name, "/")) {
+		return nil, fmt.Errorf("trust requires a third-party package or tap")
 	}
 	for _, e := range d.Entries {
 		if e.ID == id {
@@ -511,7 +519,11 @@ func (d Document) Add(id model.ID) ([]byte, error) {
 		}
 		out = append(out, []byte(name+" '"+id.Name+"', id: "+id.Name+nl)...)
 	} else {
-		out = append(out, []byte(name+" '"+id.Name+"'"+nl)...)
+		line := name + " '" + id.Name + "'"
+		if trusted {
+			line += ", trusted: true"
+		}
+		out = append(out, []byte(line+nl)...)
 	}
 	return out, nil
 }

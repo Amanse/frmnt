@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -76,12 +77,12 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 					if se != nil {
 						return a.fail(se, 1)
 					}
-					return a.render(o, statusReport{Backend: cfg.Backend, Manifest: cfg.Paths.Brewfile, ManifestMissing: true, Inventory: s})
+					return a.status(ctx, cfg, e, o, s, nil, true)
 				}
 				return a.fail(err, 1)
 			}
 			if o.Command == "status" {
-				return a.render(o, statusReport{Backend: cfg.Backend, Manifest: e.Config.Paths.Brewfile, Inventory: r.Snapshot, Plan: &r.Plan})
+				return a.status(ctx, cfg, e, o, r.Snapshot, &r.Plan, false)
 			}
 			return a.renderResult(o, cfg, r)
 		}
@@ -364,7 +365,16 @@ func (a App) query(ctx context.Context, cfg config.Config, e reconcile.Engine, o
 		return a.fail(errors.New("package not installed in selected backend"), 1)
 	}
 	if o.JSON {
+		if packages == nil {
+			packages = []model.Package{}
+		}
 		return a.writeJSON(packages)
+	}
+	if o.Command == "list" && len(packages) == 0 {
+		other := a.otherSummary(ctx, cfg)
+		if other.Verified && other.Installed > 0 {
+			fmt.Fprintf(a.Err, "Selected %s store is empty; %s has %d installed entries. Run frmnt --backend %s adopt --dry-run to preview adoption.\n", cfg.Backend, other.Backend, other.Installed, other.Backend)
+		}
 	}
 	for _, p := range packages {
 		fmt.Fprintln(a.Out, p.ID.Name, strings.Join(p.Versions, " "))
@@ -618,11 +628,18 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		if filepath.Base(command) != command || strings.HasPrefix(command, "-") {
 			return a.fail(errors.New("script paths require --formulae"), 2)
 		}
-		ids, err := a.providers(ctx, cfg, e, command)
+		candidates, err := a.providerCandidates(ctx, cfg, e, command)
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		roots = ids
+		if len(candidates) == 0 {
+			return a.fail(fmt.Errorf("no providers for %s; use --formulae", command), 1)
+		}
+		id, err := a.chooseProvider(ctx, o, command, candidates)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		roots = []model.ID{id}
 		req.Add = roots
 	}
 	if o.Keep {
@@ -694,43 +711,84 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	}
 	return code
 }
-func (a App) providers(ctx context.Context, cfg config.Config, e reconcile.Engine, cmd string) ([]model.ID, error) {
+
+type providerCandidate struct {
+	ID        model.ID
+	Installed bool
+}
+
+func (a App) providerCandidates(ctx context.Context, cfg config.Config, e reconcile.Engine, cmd string) ([]providerCandidate, error) {
 	s, err := e.Observe(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var installed []model.ID
+	installedSet := map[model.ID]bool{}
+	var installed []providerCandidate
 	for _, p := range s.Packages {
-		if p.ID.Kind == model.Formula {
-			if _, _, e := execenv.Resolve(s, []model.ID{p.ID}, cmd, "", false); e == nil {
-				installed = append(installed, p.ID)
-			}
+		if p.ID.Kind != model.Formula {
+			continue
+		}
+		installedSet[p.ID] = true
+		if _, _, e := execenv.Resolve(s, []model.ID{p.ID}, cmd, "", false); e == nil {
+			installed = append(installed, providerCandidate{ID: p.ID, Installed: true})
 		}
 	}
 	if len(installed) == 1 {
 		return installed, nil
 	}
 	if len(installed) > 1 {
-		return nil, fmt.Errorf("multiple installed providers for %s; use --formulae", cmd)
+		sort.Slice(installed, func(i, j int) bool { return installed[i].ID.Name < installed[j].ID.Name })
+		return installed, nil
 	}
 	r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"which-formula", cmd}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
 	if err != nil {
 		return nil, fmt.Errorf("provider discovery unavailable; use --formulae: %w", err)
 	}
-	var found []model.ID
+	var found []providerCandidate
 	for _, name := range strings.Fields(string(r.Stdout)) {
 		id, e := model.Canonical(model.ID{Kind: model.Formula, Name: name})
 		if e != nil {
 			return nil, fmt.Errorf("invalid provider response: %w", e)
 		}
-		if !containsID(found, id) {
-			found = append(found, id)
+		duplicate := false
+		for _, candidate := range found {
+			if candidate.ID == id {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			found = append(found, providerCandidate{ID: id, Installed: installedSet[id]})
 		}
 	}
-	if len(found) != 1 {
-		return nil, fmt.Errorf("%d providers for %s; use --formulae", len(found), cmd)
-	}
+	sort.Slice(found, func(i, j int) bool { return found[i].ID.Name < found[j].ID.Name })
 	return found, nil
+}
+
+// chooseProvider resolves provider ambiguity like the Nix comma program: on a
+// terminal it presents a fuzzy single-select picker; noninteractive callers
+// receive the full candidate list and must pass --formulae explicitly.
+func (a App) chooseProvider(ctx context.Context, o options, command string, candidates []providerCandidate) (model.ID, error) {
+	if len(candidates) == 1 {
+		return candidates[0].ID, nil
+	}
+	names := make([]string, len(candidates))
+	choices := make([]tui.ProviderChoice, len(candidates))
+	for i, c := range candidates {
+		names[i] = c.ID.Name
+		choices[i] = tui.ProviderChoice{ID: c.ID, Installed: c.Installed}
+	}
+	if !o.JSON && isTTY(a.In) && isTTY(a.Out) {
+		sel, err := tui.SelectProvider(ctx, command, choices, a.In, a.Out)
+		if err != nil {
+			return model.ID{}, err
+		}
+		if sel.Cancelled {
+			return model.ID{}, errors.New("provider selection cancelled")
+		}
+		return sel.ID, nil
+	}
+	return model.ID{}, fmt.Errorf("%d providers for %s (%s); use --formulae=<name> on a noninteractive terminal or run on a TTY to choose", len(candidates), command, strings.Join(names, ", "))
 }
 func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
 	adapter := mutate.Adapter{Config: cfg, Runner: a.Runner}
