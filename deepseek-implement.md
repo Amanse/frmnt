@@ -10,7 +10,7 @@ This file tracks every implementation change made on this branch so the work can
 - `678847f` — Hide unavailable other backend unless verbose.
 - `1423825` — Add frmnt project Brewfile and report project manifest in results.
 - `a9b76a3` — Separate project tools from the system store with ephemeral or dedicated project store, plus `gc --projects`.
-- `0b20423` — Add terminal colors, clearer status formatting, and live install progress bar with last native output line.
+- `0c3349f` — Add terminal colors, clearer status formatting, and live install progress bar with last native output line.
 
 ## Implemented details
 
