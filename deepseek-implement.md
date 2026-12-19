@@ -14,7 +14,7 @@ This file tracks every implementation change made on this branch so the work can
 - `cfe8359` — Mark retained leases so they are not auto-reaped after uncertain executions, and name the interactive TTY retention reason.
 - `e87b296` — Reap stale execution leases and scope lease conflicts to protected package changes.
 
-- `760acd3` — Add dedicated frmnt store for projects, exec, and disposable non-system packages, with `frmnt gc` always clearing it.
+- `461706f` — Add dedicated frmnt store for projects, exec, and disposable non-system packages, with `frmnt gc` always clearing it.
 
 ## Implemented details
 
