@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"syscall"
 	"time"
 
@@ -63,7 +64,7 @@ func (s Scope) Key() string {
 	return hex.EncodeToString(h[:])
 }
 func (s Scope) validate() error {
-	if s.Backend == "" || !filepath.IsAbs(s.Prefix) || filepath.Clean(s.Prefix) != s.Prefix {
+	if (s.Backend != model.Homebrew && s.Backend != model.Malt) || !filepath.IsAbs(s.Prefix) || s.Prefix == string(filepath.Separator) || filepath.Clean(s.Prefix) != s.Prefix || strings.ContainsRune(s.Prefix, 0) {
 		return errors.New("invalid state scope")
 	}
 	return nil
@@ -144,18 +145,13 @@ PRAGMA user_version=1;`)
 			return err
 		}
 	case 1:
-		// Verify the required schema is readable before accepting the database.
-		for _, query := range []string{"SELECT scope,payload FROM state LIMIT 0", "SELECT scope,id,payload,started FROM operations LIMIT 0"} {
-			rows, e := tx.Query(query)
-			if e != nil {
-				return e
-			}
-			if e = rows.Close(); e != nil {
-				return e
-			}
-		}
+		// The schema is verified below for both new and existing databases.
+
 	default:
 		return fmt.Errorf("unsupported schema version %d", version)
+	}
+	if err = verifySchema(context.Background(), tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

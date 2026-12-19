@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	"frmnt/internal/model"
 )
@@ -118,8 +118,29 @@ func shape(b []byte, typ reflect.Type) error {
 	}
 	return nil
 }
+
+var componentPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+_.@-]*$`)
+
 func validID(id model.ID) bool {
-	return (id.Kind == model.Formula || id.Kind == model.Cask || id.Kind == model.Tap) && id.Name != "" && strings.IndexFunc(id.Name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+	parts := strings.Split(id.Name, "/")
+	switch id.Kind {
+	case model.Formula, model.Cask:
+		if len(parts) != 1 && len(parts) != 3 {
+			return false
+		}
+	case model.Tap:
+		if len(parts) != 2 {
+			return false
+		}
+	default:
+		return false
+	}
+	for _, part := range parts {
+		if !componentPattern.MatchString(part) {
+			return false
+		}
+	}
+	return true
 }
 func checkIDs(ids []model.ID) error {
 	seen := map[model.ID]bool{}

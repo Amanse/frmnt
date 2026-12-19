@@ -65,15 +65,10 @@ func LoadReadOnly(ctx context.Context, path string, scope Scope) (Data, error) {
 	if version != 1 {
 		return Data{}, fmt.Errorf("unsupported schema version %d", version)
 	}
-	for _, query := range []string{"SELECT scope,payload FROM state LIMIT 0", "SELECT scope,id,payload,started FROM operations LIMIT 0"} {
-		rows, e := db.QueryContext(ctx, query)
-		if e != nil {
-			return Data{}, e
-		}
-		if e = rows.Close(); e != nil {
-			return Data{}, e
-		}
+	if err = verifySchema(ctx, db); err != nil {
+		return Data{}, err
 	}
+
 	data, err := load(ctx, db, scope)
 	if err != nil {
 		return Data{}, err

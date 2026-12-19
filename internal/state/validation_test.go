@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -110,5 +111,70 @@ func TestReadOnlyRejectsUnversioned(t *testing.T) {
 	}
 	if _, err := LoadReadOnly(context.Background(), path, testScope); err == nil {
 		t.Fatal("accepted unversioned database")
+	}
+}
+
+func TestCanonicalIDsAndScopes(t *testing.T) {
+	for _, id := range []model.ID{
+		{Kind: model.Formula, Name: "jq/"}, {Kind: model.Formula, Name: "owner/tap"},
+		{Kind: model.Cask, Name: "owner//name"}, {Kind: model.Tap, Name: "owner"},
+		{Kind: model.Tap, Name: "owner/tap/name"}, {Kind: model.Formula, Name: "--bad"},
+		{Kind: model.Formula, Name: "../jq"}, {Kind: model.Cask, Name: "x y"},
+	} {
+		if validID(id) {
+			t.Errorf("accepted %+v", id)
+		}
+	}
+	for _, id := range []model.ID{
+		{Kind: model.Formula, Name: "python@3.13"}, {Kind: model.Cask, Name: "owner/tap/app"},
+		{Kind: model.Tap, Name: "owner/tap"},
+	} {
+		if !validID(id) {
+			t.Errorf("rejected %+v", id)
+		}
+	}
+	for _, scope := range []Scope{
+		{Backend: "bogus", Prefix: "/opt/homebrew"}, {Backend: model.Homebrew, Prefix: "/"},
+		{Backend: model.Malt, Prefix: "/opt/malt/../malt"}, {Backend: model.Malt, Prefix: "relative"},
+	} {
+		if err := scope.validate(); err == nil {
+			t.Errorf("accepted %+v", scope)
+		}
+	}
+}
+
+func TestRejectMalformedVersionOneSchema(t *testing.T) {
+	ctx := context.Background()
+	for _, setup := range []string{
+		`CREATE TABLE state(scope TEXT,payload BLOB);
+   CREATE TABLE operations(scope TEXT NOT NULL,id TEXT NOT NULL,payload BLOB NOT NULL,started INTEGER NOT NULL,PRIMARY KEY(scope,id));
+   CREATE INDEX operations_recent ON operations(scope,started DESC);
+   INSERT INTO state VALUES('same','{}'),('same','{}');`,
+		`CREATE TABLE state (scope TEXT PRIMARY KEY, payload BLOB NOT NULL);
+   CREATE TABLE operations(scope TEXT NOT NULL,id TEXT NOT NULL,payload BLOB NOT NULL,started INTEGER NOT NULL);
+   CREATE INDEX operations_recent ON operations(scope,started DESC);`,
+		`CREATE TABLE state (scope TEXT PRIMARY KEY, payload BLOB NOT NULL);
+   CREATE TABLE operations(scope TEXT NOT NULL,id TEXT NOT NULL,payload BLOB NOT NULL,started INTEGER NOT NULL,PRIMARY KEY(scope,id));
+   CREATE INDEX operations_recent ON operations(scope,started DESC);
+   CREATE TRIGGER unexpected AFTER INSERT ON state BEGIN DELETE FROM state; END;`,
+	} {
+		path := filepath.Join(t.TempDir(), "state.db")
+		db, err := sql.Open("sqlite3", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = db.Exec(setup + " PRAGMA user_version=1;"); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = LoadReadOnly(ctx, path, testScope); err == nil {
+			t.Fatal("read-only accepted malformed schema")
+		}
+		if store, err := Open(path); err == nil {
+			store.Close()
+			t.Fatal("open accepted malformed schema")
+		}
 	}
 }
