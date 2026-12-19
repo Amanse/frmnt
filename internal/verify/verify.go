@@ -373,15 +373,18 @@ type depName struct {
 	FullName string `json:"full_name"`
 }
 type receipt struct {
-	LoadedFromAPI bool            `json:"loaded_from_api"`
-	StoreSHA      string          `json:"store_sha256"`
-	Requested     *bool           `json:"installed_on_request"`
-	Runtime       json.RawMessage `json:"runtime_dependencies"`
-	Source        struct {
-		Tap      string `json:"tap"`
-		Vendor   string `json:"vendor"`
-		Version  string `json:"version"`
-		Versions struct {
+	LoadedFromAPI         bool            `json:"loaded_from_api"`
+	LoadedFromInternalAPI bool            `json:"loaded_from_internal_api"`
+	StoreSHA              string          `json:"store_sha256"`
+	Requested             *bool           `json:"installed_on_request"`
+	Runtime               json.RawMessage `json:"runtime_dependencies"`
+	Source                struct {
+		Tap        string `json:"tap"`
+		Path       string `json:"path"`
+		TapGitHead string `json:"tap_git_head"`
+		Vendor     string `json:"vendor"`
+		Version    string `json:"version"`
+		Versions   struct {
 			Stable string `json:"stable"`
 			Head   string `json:"head"`
 		} `json:"versions"`
@@ -505,12 +508,17 @@ func brewEvidence(prefix string) (map[model.ID]item, error) {
 				if err = readJSON(path, &definition); err != nil || definition == nil {
 					return nil, fmt.Errorf("missing or invalid cask definition %s", path)
 				}
-				if len(definition) == 0 {
-					if !r.LoadedFromAPI {
-						return nil, fmt.Errorf("empty cask definition without API receipt %s", path)
+				if tokenValue, exists := definition["token"]; exists {
+					if token, ok := tokenValue.(string); !ok || token != c.Name() {
+						return nil, fmt.Errorf("cask definition identity mismatch %s", path)
 					}
-				} else if token, ok := definition["token"].(string); !ok || token != c.Name() {
-					return nil, fmt.Errorf("cask definition identity mismatch %s", path)
+				} else if !r.LoadedFromAPI && !r.LoadedFromInternalAPI && !caskSourceEvidence(prefix, c.Name(), r) {
+					return nil, fmt.Errorf("partial cask definition without verifiable source receipt %s", path)
+				}
+				if version, exists := definition["version"]; exists {
+					if v, ok := version.(string); !ok || v != r.Source.Version {
+						return nil, fmt.Errorf("cask definition version mismatch %s", path)
+					}
 				}
 				count++
 			}
@@ -1054,4 +1062,22 @@ func checkMaltPhysical(prefix string, expected map[string]bool, casks map[string
 		}
 	}
 	return nil
+}
+
+// Third-party native Casks can legitimately persist an empty definition JSON.
+// Their installed receipt must independently identify the tap, exact version,
+// Git revision and source path below that tap's Casks directory.
+func caskSourceEvidence(prefix, token string, r receipt) bool {
+	parts := strings.Split(r.Source.Tap, "/")
+	if len(parts) != 2 || len(r.Source.TapGitHead) != 40 || filepath.Clean(r.Source.Path) != r.Source.Path || !filepath.IsAbs(r.Source.Path) {
+		return false
+	}
+	for _, ch := range r.Source.TapGitHead {
+		if !strings.ContainsRune("0123456789abcdef", ch) {
+			return false
+		}
+	}
+	root := filepath.Join(prefix, "Library", "Taps", parts[0], "homebrew-"+parts[1], "Casks")
+	rel, err := filepath.Rel(root, r.Source.Path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../") && filepath.Base(rel) == token+".rb"
 }

@@ -1,0 +1,819 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"frmnt/internal/backend/mutate"
+	"frmnt/internal/config"
+	"frmnt/internal/execenv"
+	"frmnt/internal/manifest"
+	"frmnt/internal/model"
+	"frmnt/internal/plan"
+	"frmnt/internal/reconcile"
+	"frmnt/internal/shim"
+	"frmnt/internal/state"
+	"frmnt/internal/tui"
+)
+
+func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	if o.Ephemeral && o.Keep {
+		return a.fail(errors.New("--ephemeral and --keep conflict"), 2)
+	}
+	if o.Project && o.Command != "project" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if o.File != "" {
+			cwd = o.File
+		}
+		p, err := e.Project(ctx, cwd)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		o.File = p.Path
+	}
+	req := reconcile.Request{Kind: o.Command, File: o.File, Prune: o.Prune, AdoptAll: o.AdoptAll, AllowSource: o.AllowSource}
+	switch o.Command {
+	case "init":
+		if len(o.Args) > 0 {
+			return a.fail(errors.New("init accepts no arguments"), 2)
+		}
+		if o.DryRun {
+			fmt.Fprintln(a.Out, "Would initialize", cfg.Paths.Brewfile)
+			return 0
+		}
+		if err := e.Init(ctx); err != nil {
+			return a.fail(err, 1)
+		}
+		fmt.Fprintln(a.Out, cfg.Paths.Brewfile)
+		return 0
+	case "status", "plan", "diff", "apply", "gc", "autoremove", "cleanup":
+		if len(o.Args) > 0 {
+			return a.fail(errors.New("unexpected package arguments"), 2)
+		}
+		if o.Command == "status" || o.Command == "plan" || o.Command == "diff" || o.DryRun {
+			r, err := e.Preview(ctx, req)
+			if err != nil {
+				if o.Command == "status" && errors.Is(err, os.ErrNotExist) {
+					s, se := e.Observe(ctx)
+					if se != nil {
+						return a.fail(se, 1)
+					}
+					return a.render(o, statusReport{Backend: cfg.Backend, Manifest: cfg.Paths.Brewfile, ManifestMissing: true, Inventory: s})
+				}
+				return a.fail(err, 1)
+			}
+			if o.Command == "status" {
+				return a.render(o, statusReport{Backend: cfg.Backend, Manifest: e.Config.Paths.Brewfile, Inventory: r.Snapshot, Plan: &r.Plan})
+			}
+			return a.renderResult(o, cfg, r)
+		}
+		if o.Command == "cleanup" {
+			o.Cache = true
+			req.Kind = "gc"
+		}
+		if o.Select {
+			selection, err := a.selectDrift(ctx, cfg, e, req)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			if selection.Cancelled {
+				return 0
+			}
+			req.Add = selection.Adopt
+			req.Remove = selection.Remove
+			req.Prune = false
+			req.Confirm = nil
+		}
+	case "install", "uninstall", "remove", "rm", "tap", "untap":
+		add := o.Command == "install" || o.Command == "tap"
+		if add {
+			req.Kind = "install"
+		} else {
+			req.Kind = "uninstall"
+		}
+		if o.Command == "tap" || o.Command == "untap" {
+			o.Kind = model.Tap
+		}
+		ids, err := a.packageIDs(ctx, e, o, !add)
+		if err != nil {
+			return a.fail(err, 2)
+		}
+		if add {
+			req.Add = ids
+		} else {
+			req.Remove = ids
+		}
+		if o.DryRun {
+			r, err := e.Preview(ctx, req)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			return a.renderResult(o, cfg, r)
+		}
+	case "list", "info", "search":
+		return a.query(ctx, cfg, e, o)
+	case "shim":
+		return a.shim(cfg, o)
+	case "project":
+		return a.project(ctx, e, o)
+	case "exec", "x", "run", "shell":
+		return a.execute(ctx, cfg, e, o)
+	case "upgrade", "update":
+		return a.upgrade(ctx, cfg, e, o)
+	case "history":
+		return a.history(ctx, e, o)
+	case "leases":
+		return a.leases(ctx, e, o)
+	default:
+		return a.fail(fmt.Errorf("unsupported command %q", o.Command), 2)
+	}
+	if req.Prune {
+		req.Confirm = func(p plan.Plan) error {
+			for _, v := range p.Remove {
+				fmt.Fprintf(a.Err, "Remove %s %s (%s)\n", v.ID.Kind, v.ID.Name, v.Reason)
+			}
+			if o.Yes || a.confirm("Proceed with these removals?") {
+				return nil
+			}
+			return errors.New("drift removal declined")
+		}
+	}
+	r, err := e.Run(ctx, req)
+	a.renderResult(o, cfg, r)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if o.Cache {
+		return a.cache(ctx, cfg, e, o)
+	}
+	if o.Command == "install" {
+		a.cacheNotice(ctx, cfg, e, o)
+	}
+	return 0
+}
+func (a App) renderResult(o options, cfg config.Config, r reconcile.Result) int {
+	if o.JSON {
+		return a.writeJSON(r)
+	}
+	if r.Operation != "" {
+		fmt.Fprintln(a.Out, "Operation", r.Operation)
+		for _, id := range r.Installed {
+			fmt.Fprintln(a.Out, "Installed", id.Kind, id.Name)
+		}
+		for _, id := range r.Removed {
+			fmt.Fprintln(a.Out, "Removed", id.Kind, id.Name)
+		}
+	}
+	return a.render(o, statusReport{Backend: cfg.Backend, Manifest: cfg.Paths.Brewfile, Inventory: r.Snapshot, Plan: &r.Plan})
+}
+func (a App) writeJSON(v any) int {
+	enc := json.NewEncoder(a.Out)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+func (a App) confirm(message string) bool {
+	if !isTTY(a.In) {
+		return false
+	}
+	fmt.Fprint(a.Err, message, " [y/N] ")
+	line, _ := bufio.NewReader(a.In).ReadString('\n')
+	return strings.EqualFold(strings.TrimSpace(line), "y") || strings.EqualFold(strings.TrimSpace(line), "yes")
+}
+func isTTY(r any) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	st, e := f.Stat()
+	return e == nil && st.Mode()&os.ModeCharDevice != 0
+}
+func (a App) packageIDs(ctx context.Context, e reconcile.Engine, o options, installed bool) ([]model.ID, error) {
+	if len(o.Args) == 0 {
+		return nil, errors.New("specify at least one package name")
+	}
+	var out []model.ID
+	var snapshot model.Snapshot
+	var err error
+	if installed {
+		snapshot, err = e.Observe(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, n := range o.Args {
+		k := o.Kind
+		if k == "" {
+			k = model.Formula
+		}
+		id, err := model.Canonical(model.ID{Kind: k, Name: n})
+		if err != nil {
+			return nil, err
+		}
+		if installed {
+			var matches []model.ID
+			for _, p := range snapshot.Packages {
+				if o.Kind != "" && p.ID.Kind != o.Kind {
+					continue
+				}
+				if o.Kind == "" && p.ID.Kind != model.Formula && p.ID.Kind != model.Cask {
+					continue
+				}
+				candidate, ce := model.Canonical(model.ID{Kind: p.ID.Kind, Name: n})
+				if ce != nil {
+					continue
+				}
+				if p.ID == candidate || (!strings.Contains(candidate.Name, "/") && p.ID.Name[strings.LastIndex(p.ID.Name, "/")+1:] == candidate.Name) {
+					matches = append(matches, p.ID)
+				}
+			}
+			if len(matches) > 1 {
+				return nil, fmt.Errorf("ambiguous package %q; use a qualified name and kind", n)
+			}
+			if len(matches) == 1 {
+				id = matches[0]
+			}
+		}
+		if !containsID(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+func containsID(ids []model.ID, id model.ID) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+func (a App) selectDrift(ctx context.Context, cfg config.Config, e reconcile.Engine, req reconcile.Request) (tui.Selection, error) {
+	if !isTTY(a.In) || !isTTY(a.Out) {
+		return tui.Selection{}, errors.New("interactive drift selection requires a terminal; use --adopt-all or --prune --yes")
+	}
+	req.Prune = true
+	r, err := e.Preview(ctx, req)
+	if err != nil {
+		return tui.Selection{}, err
+	}
+	canRemove := map[model.ID]bool{}
+	for _, x := range r.Plan.Remove {
+		canRemove[x.ID] = true
+	}
+	var choices []tui.Choice
+	enabled := enabledKinds(cfg)
+	for _, x := range r.Plan.Drift {
+		choices = append(choices, tui.Choice{ID: x.ID, Reason: x.Reason, CanAdopt: enabled[x.ID.Kind], CanRemove: canRemove[x.ID]})
+	}
+	return tui.Select(ctx, choices, a.In, a.Out)
+}
+func (a App) nativeVersion(ctx context.Context, cfg config.Config) int {
+	path, env := native(cfg)
+	r, err := a.Runner.Run(ctx, model.Command{Executable: path, Args: []string{"--version"}, Env: env})
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	_, _ = a.Out.Write(r.Stdout)
+	return 0
+}
+func native(c config.Config) (string, map[string]string) {
+	if c.Backend == model.Malt {
+		return c.Malt.Executable, map[string]string{"MALT_PREFIX": c.Malt.Prefix, "MALT_BREW_PATH": c.Brew.Executable}
+	}
+	return c.Brew.Executable, map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}
+}
+func (a App) query(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	if o.Command == "search" {
+		if len(o.Args) != 1 || strings.HasPrefix(o.Args[0], "-") {
+			return a.fail(errors.New("search requires one query"), 2)
+		}
+		path, env := native(cfg)
+		args := []string{"search", o.Args[0]}
+		if o.Kind == model.Formula || o.Kind == model.Cask {
+			args = append(args, "--"+string(o.Kind))
+		}
+		r, err := a.Runner.Run(ctx, model.Command{Executable: path, Args: args, Env: env})
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		a.Out.Write(r.Stdout)
+		return 0
+	}
+	s, err := e.Observe(ctx)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	var packages []model.Package
+	for _, p := range s.Packages {
+		if o.Kind != "" && p.ID.Kind != o.Kind {
+			continue
+		}
+		if o.Command == "info" {
+			if len(o.Args) != 1 {
+				return a.fail(errors.New("info requires one installed package"), 2)
+			}
+			if p.ID.Name != o.Args[0] && p.ID.Name[strings.LastIndex(p.ID.Name, "/")+1:] != o.Args[0] {
+				continue
+			}
+		}
+		packages = append(packages, p)
+	}
+	if o.Command == "info" && len(packages) == 0 {
+		return a.fail(errors.New("package not installed in selected backend"), 1)
+	}
+	if o.JSON {
+		return a.writeJSON(packages)
+	}
+	for _, p := range packages {
+		fmt.Fprintln(a.Out, p.ID.Name, strings.Join(p.Versions, " "))
+	}
+	return 0
+}
+func (a App) checkCask(ctx context.Context, cfg config.Config, id model.ID) error {
+	other := cfg
+	other.Backend = model.Homebrew
+	if cfg.Backend == model.Homebrew {
+		other.Backend = model.Malt
+	}
+	path, _ := native(other)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		prefix := other.Malt.Prefix
+		if other.Backend == model.Homebrew {
+			prefix = other.Brew.Prefix
+		}
+		if entries, e := os.ReadDir(filepath.Join(prefix, "Caskroom")); errors.Is(e, os.ErrNotExist) || (e == nil && len(entries) == 0) {
+			return nil
+		}
+		return errors.New("other backend cask inventory unavailable")
+	}
+	s, err := a.inventory(ctx, other)
+	if err != nil {
+		return fmt.Errorf("other backend cask collision check: %w", err)
+	}
+	if !s.Verified {
+		return errors.New("other backend cask inventory not independently verified")
+	}
+	for _, p := range s.Packages {
+		if p.ID.Kind == model.Cask {
+			return fmt.Errorf("cannot establish disjoint app artifacts for %s while %s manages casks; manage casks in one backend", id.Name, other.Backend)
+		}
+	}
+	return nil
+}
+func (a App) shim(cfg config.Config, o options) int {
+	if len(o.Args) != 1 {
+		return a.fail(errors.New("shim requires install, uninstall, or env"), 2)
+	}
+	dir := filepath.Join(cfg.Paths.Data, "shims")
+	name := o.Name
+	if name == "" {
+		name = "brew"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if o.DryRun {
+		fmt.Fprintln(a.Out, "Would run shim", o.Args[0], filepath.Join(dir, name))
+		return 0
+	}
+	switch o.Args[0] {
+	case "install":
+		p, err := shim.Install(dir, name, exe, cfg.Backend)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		fmt.Fprintln(a.Out, "Installed owned shim", p)
+		line, _ := shim.Env(dir)
+		fmt.Fprintln(a.Out, line)
+		fmt.Fprintln(a.Err, "Existing aliases and functions may take priority. Your shell configuration was not edited.")
+	case "uninstall", "remove":
+		if err := shim.Remove(dir, name, exe, cfg.Backend); err != nil {
+			return a.fail(err, 1)
+		}
+	case "env":
+		line, err := shim.Env(dir)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		fmt.Fprintln(a.Out, line)
+	default:
+		return a.fail(errors.New("unknown shim operation"), 2)
+	}
+	return 0
+}
+func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
+	if len(o.Args) == 0 {
+		return a.fail(errors.New("project add PATH, list, or remove PATH"), 2)
+	}
+	switch o.Args[0] {
+	case "list":
+		d, err := e.ReadState(ctx)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if o.JSON {
+			return a.writeJSON(d.Projects)
+		}
+		for _, p := range d.Projects {
+			fmt.Fprintln(a.Out, p.Path)
+		}
+		return 0
+	case "add", "remove":
+		if len(o.Args) != 2 {
+			return a.fail(errors.New("project path required"), 2)
+		}
+		if o.DryRun {
+			fmt.Fprintln(a.Out, "Would", o.Args[0], o.Args[1])
+			return 0
+		}
+		if o.Args[0] == "add" {
+			if err := e.RegisterProject(ctx, o.Args[1]); err != nil {
+				return a.fail(err, 1)
+			}
+			return 0
+		}
+		if err := e.RemoveProject(ctx, o.Args[1]); err != nil {
+			return a.fail(err, 1)
+		}
+		r, err := e.Run(ctx, reconcile.Request{Kind: "gc"})
+		a.renderResult(o, e.Config, r)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		return 0
+	}
+	return a.fail(errors.New("unknown project command"), 2)
+}
+func (a App) history(ctx context.Context, e reconcile.Engine, o options) int {
+	if _, err := os.Stat(e.StatePath()); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(a.Out, "No recorded operations")
+		return 0
+	}
+	var history []state.Operation
+	err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		var err error
+		history, err = db.History(ctx, s)
+		return err
+	})
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if o.JSON {
+		return a.writeJSON(history)
+	}
+	for _, op := range history {
+		fmt.Fprintf(a.Out, "%s %s %s %s\n", op.ID, op.Started.Format(time.RFC3339), op.Kind, op.Status)
+	}
+	return 0
+}
+func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
+	d, err := e.ReadState(ctx)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if len(o.Args) == 0 {
+		if o.JSON {
+			return a.writeJSON(d.Leases)
+		}
+		for _, l := range d.Leases {
+			fmt.Fprintf(a.Out, "%s pid=%d %v\n", l.Token, l.PID, l.IDs)
+		}
+		return 0
+	}
+	if len(o.Args) != 2 || o.Args[0] != "release" || !o.Yes {
+		return a.fail(errors.New("leases release TOKEN --yes requires you to verify the process is inactive"), 2)
+	}
+	if o.DryRun {
+		return 0
+	}
+	if err := e.Release(ctx, o.Args[1], nil); err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	if o.Command == "shell" && len(o.Args) == 0 {
+		shell := os.Getenv("SHELL")
+		if !filepath.IsAbs(shell) {
+			shell = "/bin/zsh"
+		}
+		o.Args = []string{shell}
+	}
+	if len(o.Args) == 0 {
+		return a.fail(errors.New("executable required"), 2)
+	}
+	command, args := o.Args[0], o.Args[1:]
+	explicit := o.Formulae != ""
+	var roots []model.ID
+	req := reconcile.Request{Kind: "exec", Temporary: !o.Keep, AllowSource: o.AllowSource}
+	if o.Command == "run" || o.Command == "shell" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if o.File != "" {
+			cwd = o.File
+		}
+		p, err := e.Project(ctx, cwd)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		doc, err := manifest.Load(p.Path)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		for _, r := range doc.Entries {
+			if r.ID.Kind == model.Formula {
+				roots = append(roots, r.ID)
+			}
+		}
+		req.Kind = "project"
+		req.File = p.Path
+		req.Temporary = false
+		explicit = true
+	} else if explicit {
+		for _, name := range strings.Split(o.Formulae, ",") {
+			id, err := model.Canonical(model.ID{Kind: model.Formula, Name: strings.TrimSpace(name)})
+			if err != nil {
+				return a.fail(err, 2)
+			}
+			if !containsID(roots, id) {
+				roots = append(roots, id)
+			}
+		}
+		req.Add = roots
+	} else {
+		if filepath.Base(command) != command || strings.HasPrefix(command, "-") {
+			return a.fail(errors.New("script paths require --formulae"), 2)
+		}
+		ids, err := a.providers(ctx, cfg, e, command)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		roots = ids
+		req.Add = roots
+	}
+	if o.Keep {
+		req.Kind = "install"
+		req.Temporary = false
+	}
+	if o.DryRun {
+		r, err := e.Preview(ctx, req)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		return a.renderResult(o, cfg, r)
+	}
+	if err := e.Init(ctx); err != nil {
+		return a.fail(err, 1)
+	}
+	start, err := a.Runner.Run(ctx, model.Command{Executable: "/bin/ps", Args: []string{"-p", fmt.Sprint(os.Getpid()), "-o", "lstart="}})
+	if err != nil || strings.TrimSpace(string(start.Stdout)) == "" {
+		return a.fail(errors.New("cannot establish execution process identity"), 1)
+	}
+	lease, err := e.Reserve(ctx, roots, os.Getpid(), strings.TrimSpace(string(start.Stdout)))
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	req.OwnLease = lease
+	release := func(cache []model.ID) {
+		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := e.Release(c, lease, cache); err != nil {
+			fmt.Fprintln(a.Err, "lease retained:", err)
+		}
+	}
+	r, err := e.Run(ctx, req)
+	if err != nil {
+		release(nil)
+		return a.fail(err, 1)
+	}
+	if err = e.ExtendLease(ctx, lease, r.Snapshot); err != nil {
+		release(nil)
+		return a.fail(err, 1)
+	}
+	executable, path, err := execenv.Resolve(r.Snapshot, roots, command, os.Getenv("PATH"), explicit)
+	if err != nil {
+		release(nil)
+		return a.fail(err, 1)
+	}
+	code, err := execenv.Run(ctx, executable, path, args, a.In, a.Out, a.Err)
+	if err != nil {
+		fmt.Fprintln(a.Err, "execution lease retained:", lease)
+		return a.fail(err, 1)
+	}
+	if code >= 128 {
+		fmt.Fprintln(a.Err, "execution lease retained after signal:", lease)
+		return code
+	}
+	var cache []model.ID
+	if !o.Ephemeral && !o.Keep && req.Temporary {
+		cache = roots
+	}
+	release(cache)
+	if o.Ephemeral {
+		if _, err := e.Run(ctx, reconcile.Request{Kind: "exec-gc", Remove: roots}); err != nil {
+			fmt.Fprintln(a.Err, "temporary cleanup pending:", err)
+		}
+	}
+	return code
+}
+func (a App) providers(ctx context.Context, cfg config.Config, e reconcile.Engine, cmd string) ([]model.ID, error) {
+	s, err := e.Observe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var installed []model.ID
+	for _, p := range s.Packages {
+		if p.ID.Kind == model.Formula {
+			if _, _, e := execenv.Resolve(s, []model.ID{p.ID}, cmd, "", false); e == nil {
+				installed = append(installed, p.ID)
+			}
+		}
+	}
+	if len(installed) == 1 {
+		return installed, nil
+	}
+	if len(installed) > 1 {
+		return nil, fmt.Errorf("multiple installed providers for %s; use --formulae", cmd)
+	}
+	r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"which-formula", cmd}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
+	if err != nil {
+		return nil, fmt.Errorf("provider discovery unavailable; use --formulae: %w", err)
+	}
+	var found []model.ID
+	for _, name := range strings.Fields(string(r.Stdout)) {
+		id, e := model.Canonical(model.ID{Kind: model.Formula, Name: name})
+		if e != nil {
+			return nil, fmt.Errorf("invalid provider response: %w", e)
+		}
+		if !containsID(found, id) {
+			found = append(found, id)
+		}
+	}
+	if len(found) != 1 {
+		return nil, fmt.Errorf("%d providers for %s; use --formulae", len(found), cmd)
+	}
+	return found, nil
+}
+func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	adapter := mutate.Adapter{Config: cfg, Runner: a.Runner}
+	if o.Command == "update" {
+		if o.DryRun {
+			fmt.Fprintln(a.Out, "Would update metadata")
+			return 0
+		}
+		err := e.WithState(ctx, func(_ *state.Store, _ state.Scope) error { return adapter.Update(ctx) })
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		a.cacheNotice(ctx, cfg, e, o)
+		return 0
+	}
+	ids, err := e.DesiredRoots(ctx)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if len(o.Args) > 0 {
+		requested, err := a.packageIDs(ctx, e, o, true)
+		if err != nil {
+			return a.fail(err, 2)
+		}
+		for _, r := range requested {
+			if !containsID(ids, r) {
+				return a.fail(fmt.Errorf("upgrade target not declared: %s", r.Name), 2)
+			}
+		}
+		ids = requested
+	}
+	if o.DryRun {
+		for _, id := range ids {
+			if id.Kind != model.Tap {
+				fmt.Fprintln(a.Out, "Would upgrade", id.Name)
+			}
+		}
+		return 0
+	}
+	err = e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		d, err := db.Load(ctx, s)
+		if err != nil {
+			return err
+		}
+		if len(d.Leases) > 0 {
+			return errors.New("active execution leases prevent upgrades")
+		}
+		for _, id := range ids {
+			if id.Kind == model.Tap {
+				continue
+			}
+			snapshot, err := e.Observe(ctx)
+			if err != nil {
+				return err
+			}
+			if !snapshot.Verified {
+				return errors.New("inventory not independently verified")
+			}
+			if id.Kind == model.Cask {
+				if err = a.checkCask(ctx, cfg, id); err != nil {
+					return err
+				}
+			}
+			if err = adapter.Upgrade(ctx, id, o.AllowSource); err != nil {
+				return err
+			}
+			snapshot, err = e.Observe(ctx)
+			if err != nil || !snapshot.Verified {
+				return errors.New("upgrade verification failed")
+			}
+			fmt.Fprintln(a.Out, "Upgraded", id.Name)
+		}
+		return nil
+	})
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	a.cacheNotice(ctx, cfg, e, o)
+	return 0
+}
+func (a App) cache(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	if o.DryRun {
+		fmt.Fprintln(a.Out, "Would clean stale native cache and old versions")
+		return 0
+	}
+	if !o.Yes && !a.confirm("Clean native cache and stale package versions?") {
+		return a.fail(errors.New("cache cleanup not confirmed"), 1)
+	}
+	err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		d, err := db.Load(ctx, s)
+		if err != nil {
+			return err
+		}
+		if len(d.Leases) > 0 {
+			return errors.New("active execution leases prevent cache cleanup")
+		}
+		snapshot, err := e.Observe(ctx)
+		if err != nil {
+			return err
+		}
+		if !snapshot.Verified {
+			return errors.New("inventory not independently verified")
+		}
+		return (mutate.Adapter{Config: cfg, Runner: a.Runner}).CleanCache(ctx)
+	})
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+func (a App) cacheNotice(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) {
+	path := filepath.Join(cfg.Malt.Prefix, "cache")
+	if cfg.Backend == model.Homebrew {
+		r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"--cache"}})
+		if err != nil {
+			return
+		}
+		path = strings.TrimSpace(string(r.Stdout))
+	}
+	if !filepath.IsAbs(path) {
+		return
+	}
+	var total int64
+	err := filepath.WalkDir(path, func(_ string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type().IsRegular() {
+			st, e := d.Info()
+			if e != nil {
+				return e
+			}
+			total += st.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return
+	}
+	gib := float64(total) / (1 << 30)
+	if gib >= float64(cfg.Cache.WarnGiB) {
+		fmt.Fprintf(a.Err, "Package cache: %.1f GiB; consider frmnt gc --cache\n", gib)
+	}
+	if gib >= float64(cfg.Cache.PromptGiB) && isTTY(a.In) && a.confirm("Clean cache now?") {
+		o.Yes = true
+		a.cache(ctx, cfg, e, o)
+	}
+}

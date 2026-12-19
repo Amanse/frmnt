@@ -1,0 +1,752 @@
+// Package reconcile applies declarative package changes under a durable scope lock.
+package reconcile
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"time"
+
+	"frmnt/internal/backend/mutate"
+	"frmnt/internal/config"
+	"frmnt/internal/manifest"
+	"frmnt/internal/model"
+	"frmnt/internal/plan"
+	"frmnt/internal/state"
+)
+
+type Mutator interface {
+	Install(context.Context, model.ID, mutate.Options) error
+	Remove(context.Context, model.ID) error
+}
+type Engine struct {
+	Config    config.Config
+	Inventory func(context.Context) (model.Snapshot, error)
+	Mutator   Mutator
+	CheckCask func(context.Context, model.ID) error
+	Now       func() time.Time
+}
+type Request struct {
+	Kind                                    string
+	File                                    string
+	Add, Remove                             []model.ID
+	Prune, AdoptAll, AllowSource, Temporary bool
+	OwnLease                                string
+	uninstallScope                          []model.ID
+	Confirm                                 func(plan.Plan) error
+}
+type Result struct {
+	Plan            plan.Plan      `json:"plan"`
+	Snapshot        model.Snapshot `json:"snapshot"`
+	Operation       string         `json:"operation,omitempty"`
+	ManifestChanged bool           `json:"manifest_changed,omitempty"`
+	Installed       []model.ID     `json:"installed,omitempty"`
+	Removed         []model.ID     `json:"removed,omitempty"`
+}
+
+func (e Engine) Scope() state.Scope {
+	prefix := e.Config.Malt.Prefix
+	if e.Config.Backend == model.Homebrew {
+		prefix = e.Config.Brew.Prefix
+	}
+	return state.Scope{Backend: e.Config.Backend, Prefix: prefix}
+}
+func (e Engine) StatePath() string { return filepath.Join(e.Config.Paths.State, "state.db") }
+func (e Engine) LockPath() string {
+	return filepath.Join(e.Config.Paths.State, "manifest.lock")
+}
+func (e Engine) now() time.Time {
+	if e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
+}
+func (e Engine) enabled() map[model.Kind]bool {
+	c := e.Config.Manage
+	return map[model.Kind]bool{model.Formula: c.Formulae, model.Cask: c.Casks, model.Tap: c.Taps, "mas": c.AppStore, "vscode": c.VSCode, "go": c.Go, "cargo": c.Cargo, "npm": c.NPM, "uv": c.UV, "krew": c.Krew}
+}
+func (e Engine) lock(ctx context.Context) (*state.Lock, error) {
+	if err := os.MkdirAll(e.Config.Paths.State, 0700); err != nil {
+		return nil, err
+	}
+	return state.Acquire(ctx, e.LockPath())
+}
+func (e Engine) Observe(ctx context.Context) (model.Snapshot, error) {
+	if e.Inventory == nil {
+		return model.Snapshot{}, errors.New("inventory backend required")
+	}
+	s, err := e.Inventory(ctx)
+	if err != nil {
+		return s, err
+	}
+	scope := e.Scope()
+	if s.Backend != scope.Backend || s.Prefix != scope.Prefix {
+		return s, errors.New("inventory store identity differs from configured scope")
+	}
+	return s, nil
+}
+func (e Engine) target(req Request) string {
+	if req.File != "" {
+		return req.File
+	}
+	return e.Config.Paths.Brewfile
+}
+
+type desiredView struct {
+	ids          []model.ID
+	entries      map[model.ID]manifest.Entry
+	files        map[string][]byte
+	identities   map[string]os.FileInfo
+	projectRoots map[string][]model.ID
+}
+
+func (e Engine) desired(target string, doc manifest.Document, data state.Data) (desiredView, error) {
+	v := desiredView{entries: map[model.ID]manifest.Entry{}, files: map[string][]byte{}, identities: map[string]os.FileInfo{}, projectRoots: map[string][]model.ID{}}
+	origins := map[model.ID]string{}
+	add := func(path string, d manifest.Document) error {
+		v.files[path] = d.Source
+		fi, err := os.Stat(path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		v.identities[path] = fi
+		for _, entry := range d.Entries {
+			if old, ok := v.entries[entry.ID]; ok && !reflect.DeepEqual(old.Options, entry.Options) {
+				return fmt.Errorf("conflicting options for %s in %s and %s", entry.ID.Name, origins[entry.ID], path)
+			}
+			v.ids = append(v.ids, entry.ID)
+			v.entries[entry.ID] = entry
+			origins[entry.ID] = path
+		}
+		return nil
+	}
+	if err := add(target, doc); err != nil {
+		return v, err
+	}
+	if target != e.Config.Paths.Brewfile {
+		d, err := manifest.Load(e.Config.Paths.Brewfile)
+		if err != nil {
+			return v, fmt.Errorf("global Brewfile: %w", err)
+		}
+		if err = add(e.Config.Paths.Brewfile, d); err != nil {
+			return v, err
+		}
+	}
+	for _, p := range data.Projects {
+		if p.Path == target {
+			v.projectRoots[p.Path] = entryIDs(doc)
+			continue
+		}
+		if p.Path == e.Config.Paths.Brewfile {
+			continue
+		}
+		d, err := manifest.Load(p.Path)
+		if errors.Is(err, os.ErrNotExist) {
+			v.ids = append(v.ids, p.Roots...)
+			v.files[p.Path] = nil
+			v.identities[p.Path] = nil
+			continue
+		}
+		if err != nil {
+			return v, fmt.Errorf("project manifest %s: %w", p.Path, err)
+		}
+		v.projectRoots[p.Path] = entryIDs(d)
+		if err = add(p.Path, d); err != nil {
+			return v, err
+		}
+	}
+	return v, nil
+}
+func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Request) (plan.Plan, error) {
+	protected := append([]model.ID(nil), d.Exempt...)
+	now := e.now()
+	for _, c := range d.Claims {
+		if c.Expires.After(now) {
+			protected = append(protected, c.ID)
+		}
+	}
+	for _, l := range d.Leases {
+		protected = append(protected, l.IDs...)
+	}
+	if req.Temporary {
+		protected = append(protected, req.Add...)
+		v.ids = append(v.ids, req.Add...)
+	}
+	managed := d.Managed
+	if req.Kind == "uninstall" || req.Kind == "exec-gc" {
+		eligible := req.uninstallScope
+		if eligible == nil {
+			eligible = closure(s, req.Remove)
+		}
+		managed = intersection(managed, eligible)
+	}
+	explicit := req.Remove
+	if req.Kind == "exec-gc" {
+		explicit = nil
+	}
+	p, err := plan.Build(plan.Input{Snapshot: s, Desired: v.ids, Protected: protected, Managed: managed, Enabled: e.enabled(), AllowDrift: req.Prune, Remove: explicit})
+	if err != nil {
+		return p, err
+	}
+	if req.Temporary || req.Kind == "install" || req.Kind == "project" {
+		var selected []plan.Action
+		for _, a := range p.Install {
+			roots := req.Add
+			if req.Kind == "project" {
+				roots = v.projectRoots[e.target(req)]
+			}
+			if contains(roots, a.ID) {
+				selected = append(selected, a)
+			}
+		}
+		p.Install = selected
+		p.Remove = nil
+		p.Blocked = nil
+	}
+	if req.Kind == "init" {
+		p.Install = nil
+		p.Remove = nil
+		p.Blocked = nil
+	}
+	if (req.Kind == "uninstall" || req.Kind == "exec-gc") && len(p.Install) > 0 {
+		for _, a := range p.Remove {
+			a.Reason = "desired packages missing; apply before removal"
+			p.Blocked = append(p.Blocked, a)
+		}
+		p.Remove = nil
+		p.Install = nil
+	}
+	return p, nil
+}
+func edit(doc manifest.Document, req Request) (manifest.Document, error) {
+	if req.Temporary || req.Kind == "exec-gc" {
+		return doc, nil
+	}
+	for _, id := range req.Add {
+		b, err := doc.Add(id)
+		if err != nil {
+			return doc, err
+		}
+		doc, err = manifest.Parse(b)
+		if err != nil {
+			return doc, err
+		}
+	}
+	for _, id := range req.Remove {
+		b, err := doc.Remove(id)
+		if err != nil {
+			return doc, err
+		}
+		doc, err = manifest.Parse(b)
+		if err != nil {
+			return doc, err
+		}
+	}
+	return doc, nil
+}
+func loadTarget(path string, allowMissing bool) (manifest.Document, bool, error) {
+	d, err := manifest.Load(path)
+	if err == nil {
+		return d, true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) || !allowMissing {
+		return d, false, err
+	}
+	// A broken symlink is never a missing manifest to initialize.
+	if _, err := os.Lstat(path); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return d, false, fmt.Errorf("cannot initialize existing or inaccessible manifest: %s", path)
+	}
+	d, err = manifest.Parse(nil)
+	return d, false, err
+}
+func (e Engine) prepare(s model.Snapshot, data state.Data, req Request) (before, after manifest.Document, exists bool, v desiredView, p plan.Plan, err error) {
+	path := e.target(req)
+	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init")
+	if err != nil {
+		return
+	}
+	initial, err := e.desired(path, before, data)
+	if err != nil {
+		return before, after, exists, v, p, err
+	}
+	if s.Verified {
+		data.Managed = union(data.Managed, closure(s, enabledRoots(initial.ids, e.enabled())))
+	}
+	if req.AdoptAll {
+		var orig plan.Plan
+		orig, err = e.viewPlan(s, initial, data, Request{})
+		if err != nil {
+			return
+		}
+		for _, d := range orig.Drift {
+			if e.enabled()[d.ID.Kind] {
+				req.Add = append(req.Add, d.ID)
+			}
+		}
+	}
+	after, err = edit(before, req)
+	if err != nil {
+		return
+	}
+	v, err = e.desired(path, after, data)
+	if err != nil {
+		return
+	}
+	p, err = e.viewPlan(s, v, data, req)
+	return
+}
+func (e Engine) Preview(ctx context.Context, req Request) (Result, error) {
+	s, err := e.Observe(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	d, err := state.LoadReadOnly(ctx, e.StatePath(), e.Scope())
+	if err != nil {
+		return Result{}, err
+	}
+	_, _, _, _, p, err := e.prepare(s, d, req)
+	return Result{Plan: p, Snapshot: s}, err
+}
+
+func (e Engine) Run(ctx context.Context, req Request) (result Result, err error) {
+	if e.Mutator == nil {
+		return result, errors.New("mutation backend required")
+	}
+	if req.Kind == "" {
+		req.Kind = "apply"
+	}
+	lock, err := e.lock(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer lock.Close()
+	db, err := state.Open(e.StatePath())
+	if err != nil {
+		return result, err
+	}
+	defer db.Close()
+	scope := e.Scope()
+	data, err := db.Load(ctx, scope)
+	if err != nil {
+		return result, err
+	}
+	s, err := e.Observe(ctx)
+	if err != nil {
+		return result, err
+	}
+	if req.Kind == "uninstall" || req.Kind == "exec-gc" {
+		req.uninstallScope = closure(s, req.Remove)
+	}
+	before, after, exists, v, p, err := e.prepare(s, data, req)
+	if err != nil {
+		return result, err
+	}
+	result.Plan = p
+	result.Snapshot = s
+	if (len(p.Install) > 0 || len(p.Remove) > 0) && !s.Verified {
+		return result, errors.New("native inventory must be independently verified before package changes")
+	}
+	oldView, err := e.desired(e.target(req), before, data)
+	if err != nil {
+		return result, err
+	}
+	if s.Verified {
+		data.Managed = union(data.Managed, closure(s, enabledRoots(oldView.ids, e.enabled())))
+	}
+	for _, a := range p.Install {
+		if _, err = installOptions(v.entries[a.ID], req, a.ID); err != nil {
+			return result, err
+		}
+		if a.ID.Kind == model.Cask {
+			if e.CheckCask == nil {
+				return result, errors.New("cross-backend cask collision check required")
+			}
+			if err = e.CheckCask(ctx, a.ID); err != nil {
+				return result, err
+			}
+		}
+	}
+	for _, l := range data.Leases {
+		if l.Token != req.OwnLease && (len(p.Install) > 0 || len(p.Remove) > 0) {
+			return result, fmt.Errorf("active execution lease %s prevents package changes", l.Token)
+		}
+	}
+	if req.Prune && len(p.Remove) > 0 {
+		if req.Confirm == nil {
+			return result, errors.New("drift removal requires a confirmed plan")
+		}
+		if err = req.Confirm(p); err != nil {
+			return result, err
+		}
+	}
+	allowed := map[model.ID]bool{}
+	for _, a := range p.Remove {
+		allowed[a.ID] = true
+	}
+	op := state.Operation{ID: newID(), Kind: req.Kind, Status: "planned", Before: before.Source, After: after.Source, Started: e.now()}
+	result.Operation = op.ID
+	if err = db.Record(ctx, scope, op); err != nil {
+		return result, err
+	}
+	defer func() {
+		if err != nil {
+			op.Status = "failed"
+			op.Message = err.Error()
+		} else {
+			op.Status = "complete"
+			op.Message = ""
+		}
+		journalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if recordErr := db.Record(journalCtx, scope, op); recordErr != nil {
+			err = errors.Join(err, fmt.Errorf("record operation result: %w", recordErr))
+		}
+	}()
+	path := e.target(req)
+	if err = checkFiles(oldView); err != nil {
+		return result, err
+	}
+	if !req.Temporary && (!exists || !bytes.Equal(before.Source, after.Source)) {
+		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return result, err
+		}
+		old := before.Source
+		if exists && old == nil {
+			old = []byte{}
+		}
+		if err = manifest.Write(path, old, after.Source); err != nil {
+			return result, err
+		}
+		result.ManifestChanged = true
+		fi, statErr := os.Stat(path)
+		if statErr != nil {
+			return result, statErr
+		}
+		v.identities[path] = fi
+	}
+	if s.Verified {
+		if err = db.Update(ctx, scope, func(d *state.Data) error { d.Managed = union(d.Managed, data.Managed); return nil }); err != nil {
+			return result, err
+		}
+	}
+	if err = checkFiles(v); err != nil {
+		return result, err
+	}
+	if err = db.Update(ctx, scope, func(d *state.Data) error { refreshProjects(d, v.projectRoots); return nil }); err != nil {
+		return result, err
+	}
+	op.Status = "manifest_committed"
+	if err = db.Record(ctx, scope, op); err != nil {
+		return result, err
+	}
+	for _, a := range p.Install {
+		if has(s, a.ID) {
+			continue
+		}
+		if err = checkFiles(v); err != nil {
+			return result, err
+		}
+		opt, optionErr := installOptions(v.entries[a.ID], req, a.ID)
+		if optionErr != nil {
+			return result, optionErr
+		}
+		op.Status = "installing"
+		op.Message = a.ID.Name
+		if err = db.Record(ctx, scope, op); err != nil {
+			return result, err
+		}
+		s, err = e.Observe(ctx)
+		if err != nil {
+			return result, err
+		}
+		if !s.Verified {
+			return result, errors.New("inventory became unverified before installation")
+		}
+		if has(s, a.ID) {
+			continue
+		}
+		if err = checkFiles(v); err != nil {
+			return result, err
+		}
+		if a.ID.Kind == model.Cask {
+			if err = e.CheckCask(ctx, a.ID); err != nil {
+				return result, err
+			}
+		}
+		prev := s
+		if err = e.Mutator.Install(ctx, a.ID, opt); err != nil {
+			return result, fmt.Errorf("install %s: %w", a.ID.Name, err)
+		}
+		s, err = e.Observe(ctx)
+		if err != nil {
+			return result, err
+		}
+		if !s.Verified || !has(s, a.ID) {
+			return result, fmt.Errorf("installation could not be verified: %s", a.ID.Name)
+		}
+		if err = db.Update(ctx, scope, func(d *state.Data) error {
+			d.Managed = union(d.Managed, intersection(added(prev, s), closure(s, []model.ID{a.ID})))
+			return nil
+		}); err != nil {
+			return result, err
+		}
+		result.Snapshot = s
+		result.Installed = append(result.Installed, a.ID)
+	}
+	// Every desired root currently observed, plus its known installed closure, is managed.
+	if s.Verified {
+		if err = db.Update(ctx, scope, func(d *state.Data) error {
+			d.Managed = union(d.Managed, closure(s, enabledRoots(v.ids, e.enabled())))
+			return nil
+		}); err != nil {
+			return result, err
+		}
+	}
+	data, err = db.Load(ctx, scope)
+	if err != nil {
+		return result, err
+	}
+	p, err = e.viewPlan(s, v, data, req)
+	if err != nil {
+		return result, err
+	}
+	if len(p.Install) > 0 {
+		return result, errors.New("desired installations still missing; removal postponed")
+	}
+	// Don't authorize new removals that weren't part of the original reviewed plan.
+	for _, a := range p.Remove {
+		if !allowed[a.ID] {
+			return result, fmt.Errorf("removal plan expanded after installation: %s; rerun apply", a.ID.Name)
+		}
+	}
+	for len(p.Remove) > 0 {
+		a := p.Remove[0]
+		if !allowed[a.ID] {
+			return result, fmt.Errorf("removal plan changed: %s", a.ID.Name)
+		}
+		if err = checkFiles(v); err != nil {
+			return result, err
+		}
+		s, err = e.Observe(ctx)
+		if err != nil {
+			return result, err
+		}
+		data, err = db.Load(ctx, scope)
+		if err != nil {
+			return result, err
+		}
+		p, err = e.viewPlan(s, v, data, req)
+		if err != nil {
+			return result, err
+		}
+		if len(p.Install) > 0 {
+			return result, errors.New("desired installation disappeared; removal postponed")
+		}
+		if len(p.Remove) == 0 {
+			break
+		}
+		a = p.Remove[0]
+		if !allowed[a.ID] {
+			return result, fmt.Errorf("removal plan changed: %s", a.ID.Name)
+		}
+		op.Status = "removing"
+		op.Message = a.ID.Name
+		if err = db.Record(ctx, scope, op); err != nil {
+			return result, err
+		}
+		if !s.Verified {
+			return result, errors.New("inventory became unverified before removal")
+		}
+		if err = checkFiles(v); err != nil {
+			return result, err
+		}
+		if err = e.Mutator.Remove(ctx, a.ID); err != nil {
+			return result, fmt.Errorf("remove %s: %w", a.ID.Name, err)
+		}
+		s, err = e.Observe(ctx)
+		if err != nil {
+			return result, err
+		}
+		if !s.Verified || has(s, a.ID) {
+			return result, fmt.Errorf("removal not verified: %s", a.ID.Name)
+		}
+		if err = db.Update(ctx, scope, func(d *state.Data) error { d.Managed = without(d.Managed, a.ID); return nil }); err != nil {
+			return result, err
+		}
+		data, err = db.Load(ctx, scope)
+		if err != nil {
+			return result, err
+		}
+		p, err = e.viewPlan(s, v, data, req)
+		if err != nil {
+			return result, err
+		}
+		result.Snapshot = s
+		result.Removed = append(result.Removed, a.ID)
+	}
+	result.Plan = p
+	result.Snapshot = s
+	if len(p.Blocked) > 0 {
+		return result, fmt.Errorf("%d removals blocked by verification or dependency protection", len(p.Blocked))
+	}
+	return result, nil
+}
+func newID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("op-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+func checkFiles(v desiredView) error {
+	for path, expected := range v.files {
+		fi, err := os.Stat(path)
+		if v.identities[path] == nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if _, lerr := os.Lstat(path); errors.Is(lerr, os.ErrNotExist) {
+					continue
+				}
+			}
+			return fmt.Errorf("manifest appeared during operation: %s", path)
+		}
+		if err != nil || !os.SameFile(fi, v.identities[path]) {
+			return fmt.Errorf("manifest identity changed during operation: %s", path)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(expected, b) {
+			return fmt.Errorf("manifest changed during operation: %s", path)
+		}
+	}
+	return nil
+}
+func has(s model.Snapshot, id model.ID) bool {
+	for _, p := range s.Packages {
+		if p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+func added(before, after model.Snapshot) []model.ID {
+	var out []model.ID
+	for _, p := range after.Packages {
+		if !has(before, p.ID) {
+			out = append(out, p.ID)
+		}
+	}
+	return out
+}
+func union(a, b []model.ID) []model.ID {
+	out := append([]model.ID(nil), a...)
+	seen := map[model.ID]bool{}
+	for _, id := range a {
+		seen[id] = true
+	}
+	for _, id := range b {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+func without(a []model.ID, id model.ID) []model.ID {
+	out := make([]model.ID, 0, len(a))
+	for _, x := range a {
+		if x != id {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+func closure(s model.Snapshot, roots []model.ID) []model.ID {
+	pkgs := map[model.ID]model.Package{}
+	for _, p := range s.Packages {
+		pkgs[p.ID] = p
+	}
+	q := append([]model.ID(nil), roots...)
+	seen := map[model.ID]bool{}
+	var out []model.ID
+	for len(q) > 0 {
+		id := q[0]
+		q = q[1:]
+		p, ok := pkgs[id]
+		if !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+		q = append(q, p.Dependencies...)
+	}
+	return out
+}
+func installOptions(entry manifest.Entry, req Request, id model.ID) (mutate.Options, error) {
+	o := mutate.Options{AllowSource: req.AllowSource && id.Kind == model.Formula, Temporary: req.Temporary && id.Kind == model.Formula && contains(req.Add, id)}
+	for k, v := range entry.Options {
+		switch k {
+		case "trusted":
+			b, ok := v.(bool)
+			if !ok {
+				return o, fmt.Errorf("trusted option requires bool")
+			}
+			o.Trusted = b
+		case "url":
+			url, ok := v.(string)
+			if !ok {
+				return o, fmt.Errorf("tap URL requires a string")
+			}
+			o.TapURL = url
+		default:
+			return o, fmt.Errorf("unsupported managed install option %q on %s", k, entry.ID.Name)
+		}
+	}
+	return o, nil
+}
+
+func contains(ids []model.ID, id model.ID) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+func intersection(a, b []model.ID) []model.ID {
+	var out []model.ID
+	for _, id := range a {
+		if contains(b, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+func enabledRoots(ids []model.ID, enabled map[model.Kind]bool) []model.ID {
+	var out []model.ID
+	for _, id := range ids {
+		if enabled[id.Kind] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func entryIDs(d manifest.Document) []model.ID {
+	var out []model.ID
+	for _, e := range d.Entries {
+		out = union(out, []model.ID{e.ID})
+	}
+	return out
+}
+func refreshProjects(d *state.Data, roots map[string][]model.ID) {
+	for i, p := range d.Projects {
+		if ids, ok := roots[p.Path]; ok {
+			d.Projects[i].Roots = ids
+		}
+	}
+}

@@ -340,3 +340,19 @@ func TestBrewPartialPositiveDependency(t *testing.T) {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
+
+func TestPartialCaskDefinitionWithSourceReceipt(t *testing.T) {
+	root, v, s := brewFixture(t)
+	path := filepath.Join(root, "Caskroom", "bar", ".metadata", "INSTALL_RECEIPT.json")
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(canonicalRoot, "Library", "Taps", "other", "homebrew-apps", "Casks", "bar.rb")
+	put(t, path, fmt.Sprintf(`{"loaded_from_api":false,"runtime_dependencies":{},"source":{"tap":"other/apps","version":"2.0,3","path":%q,"tap_git_head":"0123456789abcdef0123456789abcdef01234567"}}`, source), 0644)
+	put(t, filepath.Join(root, "Caskroom", "bar", ".metadata", "2.0,3", "stamp", "Casks", "bar.json"), `{"url_specs":{}}`, 0644)
+	out, err := v.Verify(context.Background(), s)
+	if err != nil || !out.Verified {
+		t.Fatalf("%+v %v", out, err)
+	}
+}

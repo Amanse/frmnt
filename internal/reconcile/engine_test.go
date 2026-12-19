@@ -1,0 +1,209 @@
+package reconcile
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"frmnt/internal/backend/mutate"
+	"frmnt/internal/config"
+	"frmnt/internal/model"
+	"frmnt/internal/plan"
+)
+
+func formula(n string) model.ID { return model.ID{Kind: model.Formula, Name: n} }
+func packageOf(id model.ID, deps ...model.ID) model.Package {
+	return model.Package{ID: id, Versions: []string{"1"}, Dependencies: deps, DependenciesComplete: true, Pinned: new(bool)}
+}
+
+type fakeBackend struct {
+	snapshot        model.Snapshot
+	calls           []string
+	fail            model.ID
+	withDep         map[model.ID]model.ID
+	unverifiedAfter bool
+}
+
+func (f *fakeBackend) observe(context.Context) (model.Snapshot, error) {
+	s := f.snapshot
+	s.Packages = append([]model.Package(nil), s.Packages...)
+	return s, nil
+}
+func (f *fakeBackend) Install(_ context.Context, id model.ID, _ mutate.Options) error {
+	f.calls = append(f.calls, "install "+id.Name)
+	if id == f.fail {
+		return errors.New("fixture install failure")
+	}
+	if dep, ok := f.withDep[id]; ok {
+		if !has(f.snapshot, dep) {
+			f.snapshot.Packages = append(f.snapshot.Packages, packageOf(dep))
+		}
+		f.snapshot.Packages = append(f.snapshot.Packages, packageOf(id, dep))
+	} else {
+		f.snapshot.Packages = append(f.snapshot.Packages, packageOf(id))
+	}
+	if f.unverifiedAfter {
+		f.snapshot.Verified = false
+	}
+	return nil
+}
+func (f *fakeBackend) Remove(_ context.Context, id model.ID) error {
+	f.calls = append(f.calls, "remove "+id.Name)
+	for i, p := range f.snapshot.Packages {
+		if p.ID == id {
+			f.snapshot.Packages = append(f.snapshot.Packages[:i], f.snapshot.Packages[i+1:]...)
+			break
+		}
+	}
+	if f.unverifiedAfter {
+		f.snapshot.Verified = false
+	}
+	return nil
+}
+func fixture(t *testing.T, contents string) (Engine, *fakeBackend) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Malt
+	cfg.Malt.Prefix = filepath.Join(dir, "malt")
+	cfg.Paths.Brewfile = filepath.Join(dir, "Brewfile")
+	cfg.Paths.State = filepath.Join(dir, "state")
+	if err = os.WriteFile(cfg.Paths.Brewfile, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeBackend{snapshot: model.Snapshot{Backend: model.Malt, Prefix: cfg.Malt.Prefix, Verified: true}, withDep: map[model.ID]model.ID{}}
+	return Engine{Config: cfg, Inventory: f.observe, Mutator: f, CheckCask: func(context.Context, model.ID) error { return nil }, Now: func() time.Time { return time.Unix(1700000000, 0) }}, f
+}
+func TestInstallThenOrphanRemoval(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a, b := formula("alpha"), formula("dep")
+	f.withDep[a] = b
+	r, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Installed) != 1 || !has(f.snapshot, b) {
+		t.Fatalf("%+v", r)
+	}
+	bfile, _ := os.ReadFile(e.Config.Paths.Brewfile)
+	if !strings.Contains(string(bfile), `brew 'alpha'`) {
+		t.Fatal(string(bfile))
+	}
+	f.calls = nil
+	if _, err = e.Run(ctx, Request{Kind: "apply"}); err != nil || len(f.calls) != 0 {
+		t.Fatalf("idempotency %v %v", f.calls, err)
+	}
+	r, err = e.Run(ctx, Request{Kind: "uninstall", Remove: []model.ID{a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.calls, []string{"remove alpha", "remove dep"}) || len(r.Removed) != 2 {
+		t.Fatalf("%v %+v", f.calls, r)
+	}
+}
+func TestSharedDependencyRetained(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew \"alpha\"\nbrew \"beta\"\n")
+	a, b, c := formula("alpha"), formula("dep"), formula("beta")
+	f.snapshot.Packages = []model.Package{packageOf(a, b), packageOf(b), packageOf(c, b)}
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "uninstall", Remove: []model.ID{a}}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(f.calls, []string{"remove alpha"}) || !has(f.snapshot, b) {
+		t.Fatal(f.calls)
+	}
+}
+func TestInstallFailurePreservesIntentAndSkipsRemoval(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew \"old\"\n")
+	old, b := formula("old"), formula("new")
+	f.snapshot.Packages = []model.Package{packageOf(old)}
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil {
+		t.Fatal(err)
+	}
+	f.fail = b
+	_, err := e.Run(ctx, Request{Kind: "apply", Add: []model.ID{b}, Remove: []model.ID{old}})
+	if err == nil || !has(f.snapshot, old) || !reflect.DeepEqual(f.calls, []string{"install new"}) {
+		t.Fatalf("%v %v", err, f.calls)
+	}
+	content, _ := os.ReadFile(e.Config.Paths.Brewfile)
+	if !strings.Contains(string(content), `brew 'new'`) || strings.Contains(string(content), `brew 'old'`) {
+		t.Fatal(string(content))
+	}
+}
+func TestUnverifiedBeforeAndAfter(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a := formula("alpha")
+	f.snapshot.Verified = false
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{a}}); err == nil || len(f.calls) > 0 {
+		t.Fatalf("%v %v", err, f.calls)
+	}
+	f.snapshot.Verified = true
+	f.unverifiedAfter = true
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{a}}); err == nil || len(f.calls) != 1 {
+		t.Fatalf("%v %v", err, f.calls)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Managed) != 0 {
+		t.Fatalf("%+v %v", d, err)
+	}
+}
+func TestTemporaryDoesNotReconcileOtherMissingRoot(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew \"permanent\"\n")
+	a := formula("temp")
+	r, err := e.Run(ctx, Request{Kind: "exec", Temporary: true, Add: []model.ID{a}})
+	if err != nil || !reflect.DeepEqual(f.calls, []string{"install temp"}) || r.ManifestChanged {
+		t.Fatalf("%+v %v %v", r, err, f.calls)
+	}
+}
+func TestProjectFallbackRefresh(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	p := filepath.Join(t.TempDir(), "Brewfile")
+	a, b := formula("alpha"), formula("beta")
+	os.WriteFile(p, []byte("brew \"alpha\"\n"), 0600)
+	if err := e.RegisterProject(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(p, []byte("brew \"beta\"\n"), 0600)
+	f.snapshot.Packages = []model.Package{packageOf(a), packageOf(b)}
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(p)
+	f.calls = nil
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil || len(f.calls) > 0 || !has(f.snapshot, b) {
+		t.Fatalf("%v %v", err, f.calls)
+	}
+}
+func TestSymlinkRetargetDuringConfirmation(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a := formula("drift")
+	f.snapshot.Packages = []model.Package{packageOf(a)}
+	p := e.Config.Paths.Brewfile
+	os.Remove(p)
+	target1 := p + ".one"
+	target2 := p + ".two"
+	os.WriteFile(target1, nil, 0600)
+	os.WriteFile(target2, nil, 0600)
+	os.Symlink(target1, p)
+	_, err := e.Run(ctx, Request{Kind: "apply", Prune: true, Confirm: func(plan.Plan) error { os.Remove(p); return os.Symlink(target2, p) }})
+	if err == nil || len(f.calls) > 0 {
+		t.Fatalf("%v %v", err, f.calls)
+	}
+}
