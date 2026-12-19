@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"syscall"
 	"time"
 
@@ -193,8 +194,14 @@ func load(ctx context.Context, q queryer, scope Scope) (Data, error) {
 	if err != nil {
 		return d, err
 	}
+	if err = checkShape(b, reflect.TypeOf(d)); err != nil {
+		return Data{}, fmt.Errorf("invalid state shape: %w", err)
+	}
 	if err = decode(b, &d); err != nil {
 		return Data{}, fmt.Errorf("invalid state payload: %w", err)
+	}
+	if err = validateData(d); err != nil {
+		return Data{}, fmt.Errorf("invalid state: %w", err)
 	}
 	return d, nil
 }
@@ -215,6 +222,9 @@ func (s *Store) Update(ctx context.Context, scope Scope, fn func(*Data) error) e
 	if err = fn(&d); err != nil {
 		return err
 	}
+	if err = validateData(d); err != nil {
+		return err
+	}
 	b, err := json.Marshal(d)
 	if err != nil {
 		return err
@@ -229,8 +239,8 @@ func (s *Store) Record(ctx context.Context, scope Scope, op Operation) error {
 	if err := scope.validate(); err != nil {
 		return err
 	}
-	if op.ID == "" || op.Kind == "" || op.Status == "" || op.Started.IsZero() {
-		return errors.New("incomplete operation")
+	if err := validateOperation(op); err != nil {
+		return err
 	}
 	b, err := json.Marshal(op)
 	if err != nil {
@@ -245,8 +255,14 @@ func (s *Store) Record(ctx context.Context, scope Scope, op Operation) error {
 	err = tx.QueryRowContext(ctx, "SELECT payload FROM operations WHERE scope=? AND id=?", scope.Key(), op.ID).Scan(&old)
 	if err == nil {
 		var previous Operation
+		if err = checkShape(old, reflect.TypeOf(previous)); err != nil {
+			return fmt.Errorf("invalid existing operation shape: %w", err)
+		}
 		if err = decode(old, &previous); err != nil {
 			return fmt.Errorf("invalid existing operation: %w", err)
+		}
+		if err = validateOperation(previous); err != nil {
+			return err
 		}
 		if previous.ID != op.ID || previous.Kind != op.Kind || !previous.Started.Equal(op.Started) || previous.Status == "" {
 			return errors.New("operation identity mismatch")
@@ -277,10 +293,13 @@ func (s *Store) History(ctx context.Context, scope Scope) ([]Operation, error) {
 		if err = rows.Scan(&id, &b); err != nil {
 			return nil, err
 		}
+		if err = checkShape(b, reflect.TypeOf(op)); err != nil {
+			return nil, fmt.Errorf("invalid operation %q shape: %w", id, err)
+		}
 		if err = decode(b, &op); err != nil {
 			return nil, fmt.Errorf("invalid operation %q: %w", id, err)
 		}
-		if op.ID != id || op.Kind == "" || op.Status == "" || op.Started.IsZero() {
+		if op.ID != id || validateOperation(op) != nil {
 			return nil, fmt.Errorf("invalid operation %q", id)
 		}
 		ops = append(ops, op)
