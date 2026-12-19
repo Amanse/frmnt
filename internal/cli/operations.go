@@ -660,12 +660,9 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		fmt.Fprintln(a.Err, "execution lease retained after signal:", lease)
 		return code
 	}
-	if uncertain && (o.Ephemeral || !isTTY(a.In)) {
+	if uncertain {
 		fmt.Fprintln(a.Err, "Background execution could not be ruled out; lease retained:", lease)
 		return code
-	}
-	if uncertain && !o.Keep {
-		fmt.Fprintln(a.Err, "Interactive child lifetime is uncertain; retaining the temporary package cache")
 	}
 	var cache []model.ID
 	if !o.Ephemeral && !o.Keep && req.Temporary {
