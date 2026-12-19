@@ -79,3 +79,16 @@ func TestInvalidCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestCancellationTerminatesDescendants(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := (ExecRunner{}).Run(ctx, model.Command{Executable: "/bin/sh", Args: []string{"-c", "sleep 2 & wait"}})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("cancellation took %s", elapsed)
+	}
+}

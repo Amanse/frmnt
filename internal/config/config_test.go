@@ -59,7 +59,7 @@ func TestLoad(t *testing.T) {
 	}
 	for _, tc := range []struct{ yaml, contains string }{
 		{"unknown: true", "field unknown"},
-		{"MANAGE_TYPO: true\n", "field MANAGE_TYPO"},
+		{"MANAGE_TYPO: true\n", "unknown field MANAGE_TYPO"},
 		{"backend: other", "backend"},
 		{"malt:\n  prefix: relative", "absolute"},
 		{"brew:\n  executable: /opt/malt/bin/../brew", "absolute"},
@@ -119,5 +119,26 @@ func TestDataPathDerivesBrewfile(t *testing.T) {
 	c, err = Load(path)
 	if err != nil || c.Paths.Brewfile != "/custom/other" {
 		t.Fatalf("%+v %v", c, err)
+	}
+}
+
+func TestRejectMalformedYAMLTypes(t *testing.T) {
+	cleanEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yml")
+	for _, input := range []string{
+		"backend: null", "malt:\n  prefix: null", "MANAGE_FORMULAE: null",
+		"cache:\n  warn_gib: 1.5", "cache:\n  prompt_gib: \"10\"",
+		"paths:\n  brewfile: \"\\0\"", "paths: null", "null",
+		"MANAGE_FORMULAE: \"false\"", "backend: &b malt\npaths:\n  data: *b",
+		"brew:\n  prefix: /custom/brew", "malt:\n  prefix: /", "brew:\n  prefix: /\n  executable: /bin/brew",
+	} {
+		t.Run(input, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(input), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(path); err == nil {
+				t.Fatalf("accepted %q", input)
+			}
+		})
 	}
 }

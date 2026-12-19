@@ -118,22 +118,32 @@ func Load(path string) (Config, error) {
 	}
 	defer f.Close()
 	c.Paths.Config = path
-	// Distinguish an omitted Brewfile path from an explicitly empty one.
-	c.Paths.Brewfile = "\x00"
 	d := yaml.NewDecoder(f)
-	d.KnownFields(true)
-	if err := d.Decode(&c); err != nil && !errors.Is(err, io.EOF) {
+	var doc yaml.Node
+	if err := d.Decode(&doc); errors.Is(err, io.EOF) {
+		return c, c.Validate()
+	} else if err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
 	}
-	var extra any
+	if len(doc.Content) != 1 {
+		return Config{}, fmt.Errorf("config must be a mapping")
+	}
+	root := doc.Content[0]
+	if err := validateMapping(root, "", configSchema); err != nil {
+		return Config{}, err
+	}
+	var extra yaml.Node
 	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("config must contain exactly one YAML document")
 	}
-	if c.Paths.Brewfile == "\x00" {
+	if err := root.Decode(&c); err != nil {
+		return Config{}, fmt.Errorf("decode config: %w", err)
+	}
+	if !hasMappingKey(root, "paths", "brewfile") {
 		c.Paths.Brewfile = filepath.Join(c.Paths.Data, "Brewfile")
 	}
-	if explicit && c.Paths.Config != path {
-		return Config{}, fmt.Errorf("paths.config must match explicitly loaded config path")
+	if c.Paths.Config != path {
+		return Config{}, fmt.Errorf("paths.config must match loaded config path")
 	}
 	return c, c.Validate()
 }
@@ -148,6 +158,12 @@ func (c Config) Validate() error {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsRune(p, '\x00') {
 			return fmt.Errorf("%s must be a clean absolute path", key)
 		}
+	}
+	if c.Brew.Prefix == string(filepath.Separator) || c.Malt.Prefix == string(filepath.Separator) {
+		return fmt.Errorf("backend prefixes cannot be root")
+	}
+	if c.Brew.Executable != filepath.Join(c.Brew.Prefix, "bin", "brew") {
+		return fmt.Errorf("brew.executable must be brew.prefix/bin/brew")
 	}
 	if c.Brew.Executable == c.Malt.Executable || c.Brew.Prefix == c.Malt.Prefix {
 		return fmt.Errorf("backend paths must be distinct")
@@ -167,4 +183,74 @@ func (c Config) Validate() error {
 		return fmt.Errorf("cache thresholds must be nonnegative and prompt_gib must be at least warn_gib")
 	}
 	return nil
+}
+
+// The accepted YAML subset contains mappings and explicitly typed scalars.
+// Reject aliases, merge keys, nulls and implicit numeric conversions before
+// decoding into defaults.
+type schema map[string]any
+
+const (
+	stringType = "!!str"
+	boolType   = "!!bool"
+	intType    = "!!int"
+)
+
+var configSchema = schema{
+	"backend":         stringType,
+	"brew":            schema{"prefix": stringType, "executable": stringType},
+	"malt":            schema{"prefix": stringType, "executable": stringType},
+	"paths":           schema{"data": stringType, "brewfile": stringType, "state": stringType, "config": stringType},
+	"cache":           schema{"warn_gib": intType, "prompt_gib": intType},
+	"MANAGE_FORMULAE": boolType, "MANAGE_CASKS": boolType, "MANAGE_TAPS": boolType,
+	"MANAGE_APP_STORE": boolType, "MANAGE_VSCODE": boolType, "MANAGE_GO": boolType,
+	"MANAGE_CARGO": boolType, "MANAGE_NPM": boolType, "MANAGE_UV": boolType, "MANAGE_KREW": boolType,
+}
+
+func validateMapping(n *yaml.Node, path string, fields schema) error {
+	if n.Kind != yaml.MappingNode || n.Tag != "!!map" {
+		return fmt.Errorf("decode config: %s must be a mapping", path)
+	}
+	seen := make(map[string]bool)
+	for i := 0; i < len(n.Content); i += 2 {
+		key, value := n.Content[i], n.Content[i+1]
+		if key.Kind != yaml.ScalarNode || key.Tag != stringType {
+			return fmt.Errorf("decode config: invalid key in %s", path)
+		}
+		name := path + key.Value
+		if seen[key.Value] {
+			return fmt.Errorf("decode config: duplicate field %s", name)
+		}
+		seen[key.Value] = true
+		field, ok := fields[key.Value]
+		if !ok {
+			return fmt.Errorf("decode config: unknown field %s", name)
+		}
+		switch t := field.(type) {
+		case schema:
+			if err := validateMapping(value, name+".", t); err != nil {
+				return err
+			}
+		case string:
+			if value.Kind != yaml.ScalarNode || value.Tag != t {
+				return fmt.Errorf("decode config: %s must have type %s", name, t)
+			}
+		}
+	}
+	return nil
+}
+
+func hasMappingKey(root *yaml.Node, parent, child string) bool {
+	for i := 0; i < len(root.Content); i += 2 {
+		if root.Content[i].Value != parent {
+			continue
+		}
+		n := root.Content[i+1]
+		for j := 0; j < len(n.Content); j += 2 {
+			if n.Content[j].Value == child {
+				return true
+			}
+		}
+	}
+	return false
 }

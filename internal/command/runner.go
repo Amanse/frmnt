@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+	"time"
 
 	"frmnt/internal/model"
 )
@@ -24,6 +26,18 @@ func (ExecRunner) Run(ctx context.Context, spec model.Command) (model.Result, er
 		return model.Result{}, fmt.Errorf("executable must be absolute")
 	}
 	cmd := exec.CommandContext(ctx, spec.Executable, spec.Args...)
+	// Commands are noninteractive. Give each one its own process group so
+	// cancellation also terminates children that inherit our output pipes.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if err == syscall.ESRCH {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	// Bound pipe draining if a descendant outlives the direct child.
+	cmd.WaitDelay = 500 * time.Millisecond
 	env := os.Environ()
 	for key, value := range spec.Env {
 		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, '\x00') {
