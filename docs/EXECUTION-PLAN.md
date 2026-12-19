@@ -1,6 +1,6 @@
 # frmnt — implementation execution plan
 
-December 19, 2026 · Review batch 1
+December 19, 2026 · Automated review batches
 
 ## Product decisions
 
@@ -54,7 +54,7 @@ flowchart TD
 
 The baseline contains `internal/model`: `Backend`, `ID`, `Package`, `Snapshot`, `Reader`, `Command`, `Result`, `Runner`. Use this across first-batch branches. Keep each phase to one focused package, tests and any explicitly assigned files. No cross-branch feature dependencies in batch 1. A snapshot must distinguish unknown pin/intent and incomplete edges from false or empty. Do not add mutation methods to Reader before review.
 
-Per phase: start from latest reviewed base, commit changes on its own branch in a linked worktree, run gofmt and `go test ./...` / `go vet ./...`, show file summary, tests, limitations, and attach worktree. No pushes. User approves or requests changes. Merge only approved branches after checking compatibility, then start the next gate. No hidden integration branch merged before approval.
+Per phase: start from latest reviewed base, commit changes on its own branch in a linked worktree, run gofmt and `go test ./...` / `go vet ./...`, show file summary, tests, limitations, and attach worktree. No pushes. An independent review agent reports severity-ranked findings. Fix blockers, rerun tests, merge reviewed branches into local main, and proceed automatically. Keep every branch available for audit. No human approval pause.
 
 ## Gate 1 — foundation and two read-only adapters (parallel review now)
 
@@ -100,7 +100,7 @@ Gate review shows TUI preview and typed fake operation plans. No real package ch
 | 4.4 | Malt mutation adapter | Only native Malt operations, explicit prefix, no fallback, native rollback observations and cask artifact conflicts; fake integration before disposable real tests |
 | 4.5 | Upgrade and cache thresholds | Deliberate updates, source warnings, 5/10 GiB behavior and TTY/noninteractive cases; no cleanup of active kegs |
 
-User separately authorizes any mutating tests on actual systems. Before activating managed cleanup on this Mac, update the package policy and relevant docs only with user approval.
+Use fake backends or disposable fixtures for all mutating tests. Actual activation and changes to the Mac package policy are a separate deployment operation.
 
 ## Gate 5 — exec, projects and optional ecosystem expansion
 
@@ -118,7 +118,7 @@ User separately authorizes any mutating tests on actual systems. Before activati
 |---|---|---|
 | 6.1 | Shim generator | dedicated directory, absolute frmnt/backend selection, refusal for foreign files/symlinks, uninstall verified own entry only, alias precedence report |
 | 6.2 | Upgrade/release integration | signed/reproducible artifact strategy, darwin/arm64 smoke test, `go vet` and integration tests, no changes to old shim |
-| 6.3 | Adoption on this Mac | review of Brewfile import and each prefix, conflict detection, wrapper standalone trial, policy update and optional shim after explicit review |
+| 6.3 | Adoption on this Mac | review of Brewfile import and each prefix, conflict detection, wrapper standalone trial, policy update and optional shim during a separately authorized deployment |
 
 ## Hand-off template for any coding agent
 

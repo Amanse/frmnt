@@ -47,6 +47,9 @@ type Snapshot struct {
 	Prefix   string    `json:"prefix"`
 	Packages []Package `json:"packages"`
 	Warnings []string  `json:"warnings,omitempty"`
+	// Verified indicates independent evidence of inventory and store identity.
+	// Typed listings alone never establish it. Individual edges can remain unknown.
+	Verified bool `json:"verified"`
 }
 
 // Reader is the read-only backend interface for the first review batch.
