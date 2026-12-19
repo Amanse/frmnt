@@ -1,0 +1,549 @@
+// Package manifest reads the literal subset of the Homebrew Bundle DSL.
+// It never invokes Ruby.
+package manifest
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"frmnt/internal/model"
+)
+
+type Entry struct {
+	ID         model.ID
+	Line       int
+	Start, End int
+	Options    map[string]any
+}
+type Document struct {
+	Source  []byte
+	Entries []Entry
+}
+
+var kinds = map[string]model.Kind{
+	"brew": model.Formula, "cask": model.Cask, "tap": model.Tap,
+	"mas": "mas", "vscode": "vscode", "go": "go", "cargo": "cargo", "npm": "npm", "uv": "uv", "krew": "krew",
+	"flatpak": "flatpak", "whalebrew": "whalebrew", "snap": "snap", "trust": "trust",
+}
+var options = map[string]map[string]bool{
+	"brew":   keys("args,link, restart_service, start_service, conflict, conflicts_with"),
+	"cask":   keys("args,appdir,greedy,require_sha,conflicts_with"),
+	"tap":    keys("clone_target,branch,force_auto_update,custom_remote"),
+	"mas":    keys("id,version"),
+	"vscode": keys("version"), "go": keys("args"), "cargo": keys("args"),
+	"npm": keys("args"), "uv": keys("args"), "krew": keys("args"),
+	"flatpak": keys("args"), "whalebrew": keys("args"), "snap": keys("args"), "trust": keys(""),
+}
+
+func keys(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, k := range strings.Split(s, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			m[k] = true
+		}
+	}
+	return m
+}
+
+type token struct {
+	kind, val        string
+	start, end, line int
+}
+type lexer struct {
+	s         []byte
+	pos, line int
+}
+
+func (l *lexer) next() (token, error) {
+	for l.pos < len(l.s) {
+		c := l.s[l.pos]
+		if c == ' ' || c == '\t' || c == '\r' {
+			l.pos++
+			continue
+		}
+		if c == '#' {
+			for l.pos < len(l.s) && l.s[l.pos] != '\n' {
+				l.pos++
+			}
+			continue
+		}
+		break
+	}
+	t := token{start: l.pos, line: l.line}
+	if l.pos == len(l.s) {
+		t.kind = "eof"
+		t.end = l.pos
+		return t, nil
+	}
+	c := l.s[l.pos]
+	l.pos++
+	switch {
+	case c == '\n':
+		t.kind = "\n"
+		l.line++
+	case c == '\'' || c == '"':
+		t.kind = "str"
+		var b strings.Builder
+		closed := false
+		for l.pos < len(l.s) {
+			x := l.s[l.pos]
+			l.pos++
+			if x == c {
+				closed = true
+				break
+			}
+			if x == '\n' || x == '\r' {
+				return t, fmt.Errorf("line %d: multiline string unsupported", t.line)
+			}
+			if c == '"' && x == '#' && l.pos < len(l.s) && strings.ContainsRune("{@$", rune(l.s[l.pos])) {
+				return t, fmt.Errorf("line %d: interpolation unsupported", t.line)
+			}
+			if x == '\\' {
+				if l.pos == len(l.s) {
+					break
+				}
+				y := l.s[l.pos]
+				l.pos++
+				if y == c || y == '\\' {
+					x = y
+				} else {
+					return t, fmt.Errorf("line %d: unsupported string escape", t.line)
+				}
+			}
+			b.WriteByte(x)
+		}
+		if !closed {
+			return t, fmt.Errorf("line %d: unterminated string", t.line)
+		}
+		t.val = b.String()
+	case isWord(c):
+		t.kind = "word"
+		for l.pos < len(l.s) && (isWord(l.s[l.pos]) || digit(l.s[l.pos])) {
+			l.pos++
+		}
+		t.val = string(l.s[t.start:l.pos])
+	case digit(c):
+		t.kind = "int"
+		for l.pos < len(l.s) && digit(l.s[l.pos]) {
+			l.pos++
+		}
+		t.val = string(l.s[t.start:l.pos])
+	case c == '-' && l.pos < len(l.s) && digit(l.s[l.pos]):
+		t.kind = "int"
+		for l.pos < len(l.s) && digit(l.s[l.pos]) {
+			l.pos++
+		}
+		t.val = string(l.s[t.start:l.pos])
+	case strings.ContainsRune("(),[]{}:", rune(c)):
+		t.kind = string(c)
+	case c == '=' && l.pos < len(l.s) && l.s[l.pos] == '>':
+		l.pos++
+		t.kind = "=>"
+	default:
+		return t, fmt.Errorf("line %d: unsupported character %q", t.line, c)
+	}
+	t.end = l.pos
+	return t, nil
+}
+func digit(c byte) bool  { return c >= '0' && c <= '9' }
+func isWord(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
+
+type parser struct {
+	l       lexer
+	t       token
+	err     error
+	lastEnd int
+}
+
+func (p *parser) advance() {
+	if p.err == nil {
+		p.lastEnd = p.t.end
+		p.t, p.err = p.l.next()
+	}
+}
+func (p *parser) fail(s string) error {
+	if p.err != nil {
+		return p.err
+	}
+	return fmt.Errorf("line %d: %s", p.t.line, s)
+}
+func (p *parser) skipNL() {
+	for p.t.kind == "\n" && p.err == nil {
+		p.advance()
+	}
+}
+func (p *parser) value(depth int) (any, error) {
+	if depth > 32 {
+		return nil, p.fail("literal nesting too deep")
+	}
+	t := p.t
+	switch t.kind {
+	case "str":
+		p.advance()
+		return t.val, p.err
+	case "word":
+		if t.val == "true" || t.val == "false" {
+			p.advance()
+			return t.val == "true", p.err
+		}
+		if digit(t.val[0]) {
+			n, e := strconv.ParseInt(t.val, 10, 64)
+			if e != nil {
+				return nil, p.fail("invalid integer")
+			}
+			p.advance()
+			return n, p.err
+		}
+	case "int":
+		n, e := strconv.ParseInt(t.val, 10, 64)
+		if e != nil {
+			return nil, p.fail("invalid integer")
+		}
+		p.advance()
+		return n, p.err
+	case ":":
+		p.advance()
+		if p.t.kind != "word" || digit(p.t.val[0]) {
+			return nil, p.fail("expected symbol name")
+		}
+		v := p.t.val
+		p.advance()
+		return symbol(v), p.err
+	case "[":
+		p.advance()
+		p.skipNL()
+		a := []any{}
+		for p.t.kind != "]" {
+			v, e := p.value(depth + 1)
+			if e != nil {
+				return nil, e
+			}
+			a = append(a, v)
+			p.skipNL()
+			if p.t.kind == "]" {
+				break
+			}
+			if p.t.kind != "," {
+				return nil, p.fail("expected comma or ]")
+			}
+			p.advance()
+			p.skipNL()
+		}
+		p.advance()
+		return a, p.err
+	case "{":
+		p.advance()
+		p.skipNL()
+		m := map[string]any{}
+		for p.t.kind != "}" {
+			k, e := p.key()
+			if e != nil {
+				return nil, e
+			}
+			p.skipNL()
+			v, e := p.value(depth + 1)
+			if e != nil {
+				return nil, e
+			}
+			if _, ok := m[k]; ok {
+				return nil, p.fail("duplicate hash key")
+			}
+			m[k] = v
+			p.skipNL()
+			if p.t.kind == "}" {
+				break
+			}
+			if p.t.kind != "," {
+				return nil, p.fail("expected comma or }")
+			}
+			p.advance()
+			p.skipNL()
+		}
+		p.advance()
+		return m, p.err
+	}
+	return nil, p.fail("expected literal")
+}
+
+// key consumes a hash key followed by : or =>.
+func (p *parser) key() (string, error) {
+	if p.t.kind == ":" {
+		p.advance()
+		if p.t.kind != "word" {
+			return "", p.fail("expected symbol key")
+		}
+		k := p.t.val
+		p.advance()
+		if p.t.kind != "=>" {
+			return "", p.fail("expected =>")
+		}
+		p.advance()
+		return k, p.err
+	}
+	if p.t.kind != "word" && p.t.kind != "str" {
+		return "", p.fail("expected literal key")
+	}
+	k := p.t.val
+	p.advance()
+	if p.t.kind != ":" && p.t.kind != "=>" {
+		return "", p.fail("expected : or =>")
+	}
+	p.advance()
+	return k, p.err
+}
+func Parse(source []byte) (Document, error) {
+	if len(source) > 16<<20 {
+		return Document{}, fmt.Errorf("manifest exceeds 16 MiB")
+	}
+	if !utf8.Valid(source) {
+		return Document{}, fmt.Errorf("manifest is not UTF-8")
+	}
+	d := Document{Source: bytes.Clone(source)}
+	p := parser{l: lexer{s: source, line: 1}}
+	p.advance()
+	seen := map[model.ID]map[string]any{}
+	for {
+		p.skipNL()
+		if p.err != nil {
+			return Document{}, p.err
+		}
+		if p.t.kind == "eof" {
+			break
+		}
+		start, line := p.t.start, p.t.line
+		if p.t.kind != "word" {
+			return Document{}, p.fail("expected Bundle directive")
+		}
+		name := p.t.val
+		kind, ok := kinds[name]
+		if !ok {
+			return Document{}, p.fail("unsupported directive " + name)
+		}
+		p.advance()
+		paren := p.t.kind == "("
+		if paren {
+			p.advance()
+			p.skipNL()
+		}
+		if p.t.kind != "str" {
+			return Document{}, p.fail("expected literal package name")
+		}
+		id := model.ID{Kind: kind, Name: p.t.val}
+		if !validName(id.Name) {
+			return Document{}, p.fail("invalid package name")
+		}
+		end := p.t.end
+		p.advance()
+		opts := map[string]any{}
+		for p.t.kind == "," {
+			p.advance()
+			p.skipNL()
+			if paren && p.t.kind == ")" {
+				break
+			}
+			k, e := p.key()
+			if e != nil {
+				return Document{}, e
+			}
+			if !options[name][k] {
+				return Document{}, p.fail("unsupported option " + k + " for " + name)
+			}
+			if _, ok := opts[k]; ok {
+				return Document{}, p.fail("duplicate option " + k)
+			}
+			p.skipNL()
+			v, e := p.value(0)
+			if e != nil {
+				return Document{}, e
+			}
+			opts[k] = v
+			end = p.t.start
+			// Exclude whitespace and comments following the final token.
+			end = p.lastEnd
+		}
+		if paren {
+			p.skipNL()
+			if p.t.kind != ")" {
+				return Document{}, p.fail("expected )")
+			}
+			end = p.t.end
+			p.advance()
+		}
+		if p.err != nil {
+			return Document{}, p.err
+		}
+		if p.t.kind != "\n" && p.t.kind != "eof" {
+			return Document{}, p.fail("unexpected syntax after declaration")
+		}
+		if old, ok := seen[id]; ok && !reflect.DeepEqual(old, opts) {
+			return Document{}, fmt.Errorf("line %d: conflicting declarations for %s %s", line, kind, id.Name)
+		}
+		seen[id] = opts
+		d.Entries = append(d.Entries, Entry{ID: id, Line: line, Start: start, End: end, Options: opts})
+	}
+	return d, nil
+}
+
+type symbol string
+
+func validName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("._+@/-", c)) {
+			return false
+		}
+	}
+	return true
+}
+func Load(path string) (Document, error) {
+	f, e := os.Open(path)
+	if e != nil {
+		return Document{}, e
+	}
+	defer f.Close()
+	st, e := f.Stat()
+	if e != nil {
+		return Document{}, e
+	}
+	if !st.Mode().IsRegular() {
+		return Document{}, fmt.Errorf("manifest is not a regular file")
+	}
+	if st.Size() > 16<<20 {
+		return Document{}, fmt.Errorf("manifest exceeds 16 MiB")
+	}
+	b, e := os.ReadFile(path)
+	if e != nil {
+		return Document{}, e
+	}
+	return Parse(b)
+}
+func directive(k model.Kind) (string, bool) {
+	for name, kind := range kinds {
+		if kind == k {
+			return name, true
+		}
+	}
+	return "", false
+}
+func (d Document) Add(id model.ID) ([]byte, error) {
+	name, ok := directive(id.Kind)
+	if !ok || !validName(id.Name) {
+		return nil, fmt.Errorf("invalid manifest ID %v", id)
+	}
+	for _, e := range d.Entries {
+		if e.ID == id {
+			return bytes.Clone(d.Source), nil
+		}
+	}
+	nl := "\n"
+	if bytes.Contains(d.Source, []byte("\r\n")) {
+		nl = "\r\n"
+	}
+	out := bytes.Clone(d.Source)
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, nl...)
+	}
+	out = append(out, []byte(name+" '"+id.Name+"'"+nl)...)
+	return out, nil
+}
+func (d Document) Remove(id model.ID) ([]byte, error) {
+	if _, ok := directive(id.Kind); !ok || !validName(id.Name) {
+		return nil, fmt.Errorf("invalid manifest ID %v", id)
+	}
+	out := bytes.Clone(d.Source)
+	// Work backwards so source offsets remain valid.
+	for i := len(d.Entries) - 1; i >= 0; i-- {
+		e := d.Entries[i]
+		if e.ID != id {
+			continue
+		}
+		start, end := e.Start, e.End
+		if start < 0 || end < start || end > len(out) {
+			return nil, fmt.Errorf("invalid source span")
+		}
+		lineStart := bytes.LastIndexByte(out[:start], '\n') + 1
+		lineEnd := len(out)
+		if n := bytes.IndexByte(out[end:], '\n'); n >= 0 {
+			lineEnd = end + n + 1
+		}
+		// Comments within a multiline declaration remain as standalone comments.
+		comments := declarationComments(out[start:end])
+		if len(comments) > 0 {
+			indent := bytes.Clone(out[lineStart:start])
+			if len(bytes.TrimSpace(indent)) != 0 {
+				return nil, fmt.Errorf("invalid declaration indentation")
+			}
+			nl := []byte("\n")
+			if bytes.Contains(out[start:end], []byte("\r\n")) {
+				nl = []byte("\r\n")
+			}
+			var replacement []byte
+			for _, comment := range comments {
+				replacement = append(replacement, indent...)
+				replacement = append(replacement, comment...)
+				replacement = append(replacement, nl...)
+			}
+			// Keep a trailing inline comment, if present.
+			tail := bytes.TrimSpace(out[end:lineEnd])
+			if len(tail) == 0 {
+				end = lineEnd
+			} else {
+				replacement = append(replacement, indent...)
+				for end < lineEnd && (out[end] == ' ' || out[end] == '\t') {
+					end++
+				}
+			}
+			start = lineStart
+			out = append(append(append([]byte{}, out[:start]...), replacement...), out[end:]...)
+			continue
+		}
+		if len(bytes.TrimSpace(out[lineStart:start])) == 0 && len(bytes.TrimSpace(out[end:lineEnd])) == 0 {
+			start, end = lineStart, lineEnd
+		} else if len(bytes.TrimSpace(out[lineStart:start])) == 0 {
+			// Retain the indentation and inline comment as a standalone comment.
+			for end < lineEnd && (out[end] == ' ' || out[end] == '\t') {
+				end++
+			}
+		}
+		out = append(out[:start], out[end:]...)
+	}
+	return out, nil
+}
+
+// declarationComments finds comments outside quoted literals.
+func declarationComments(src []byte) [][]byte {
+	var comments [][]byte
+	var quote byte
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			continue
+		}
+		if c == '#' {
+			start := i
+			for i < len(src) && src[i] != '\n' && src[i] != '\r' {
+				i++
+			}
+			comments = append(comments, bytes.Clone(src[start:i]))
+		}
+	}
+	return comments
+}
