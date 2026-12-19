@@ -1,5 +1,7 @@
 # Copy to ~/.config/frmnt/config.yml and adjust literal values.
 backend: malt
+# ephemeral removes project tools after run/shell; malt/brew uses that separate store.
+project_store: ephemeral
 brew:
   prefix: /opt/homebrew
   executable: /opt/homebrew/bin/brew

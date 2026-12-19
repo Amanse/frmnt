@@ -141,3 +141,32 @@ func TestRejectMalformedYAMLTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectStoreConfig(t *testing.T) {
+	cleanEnv(t)
+	c, err := Load("")
+	if err != nil || c.ProjectStore != "ephemeral" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	path := filepath.Join(t.TempDir(), "config.yml")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("backend: brew\nproject_store: malt\n")
+	if c, err = Load(path); err != nil || c.ProjectStore != "malt" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	for _, tc := range []struct{ yaml, contains string }{
+		{"backend: brew\nproject_store: brew\n", "must differ"},
+		{"backend: malt\nproject_store: malt\n", "must differ"},
+		{"backend: brew\nproject_store: other\n", "project_store"},
+	} {
+		write(tc.yaml)
+		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.contains) {
+			t.Fatalf("got %v, want %q", err, tc.contains)
+		}
+	}
+}

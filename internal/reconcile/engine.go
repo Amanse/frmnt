@@ -42,6 +42,10 @@ type Engine struct {
 	CheckCask func(context.Context, model.ID) error
 	ResolveID func(context.Context, model.ID) (model.ID, error)
 	Now       func() time.Time
+	// IsolatedProjectStore marks an engine whose store is dedicated to
+	// registered project manifests. Alternate manifests are trusted by the CLI
+	// after registry lookup, and system manifests are not desired there.
+	IsolatedProjectStore bool
 }
 type Request struct {
 	Kind                                    string
@@ -53,6 +57,7 @@ type Request struct {
 	Replace                                 []byte
 	ReplaceSet                              bool
 	Zap                                     bool
+	Clear                                   bool
 	Confirm                                 func(plan.Plan) error
 }
 type Result struct {
@@ -143,7 +148,12 @@ func (e Engine) desired(target string, doc manifest.Document, data state.Data) (
 	if err := add(target, doc); err != nil {
 		return v, err
 	}
-	if target != e.Config.Paths.Brewfile {
+	v.projectRoots[target] = entryIDs(doc)
+	// A dedicated project store only manages the selected project manifest.
+	// The system store combines its global Brewfile with an explicit registered
+	// alternate manifest, but never silently treats every registered project as
+	// a system package declaration.
+	if target != e.Config.Paths.Brewfile && !e.IsolatedProjectStore {
 		d, err := manifest.Load(e.Config.Paths.Brewfile)
 		if errors.Is(err, os.ErrNotExist) && len(data.Managed) == 0 && len(data.Projects) == 0 {
 			v.files[e.Config.Paths.Brewfile] = nil
@@ -151,29 +161,6 @@ func (e Engine) desired(target string, doc manifest.Document, data state.Data) (
 		} else if err != nil {
 			return v, fmt.Errorf("global Brewfile: %w", err)
 		} else if err = add(e.Config.Paths.Brewfile, d); err != nil {
-			return v, err
-		}
-	}
-	for _, p := range data.Projects {
-		if p.Path == target {
-			v.projectRoots[p.Path] = entryIDs(doc)
-			continue
-		}
-		if p.Path == e.Config.Paths.Brewfile {
-			continue
-		}
-		d, err := manifest.Load(p.Path)
-		if errors.Is(err, os.ErrNotExist) {
-			v.ids = append(v.ids, p.Roots...)
-			v.files[p.Path] = nil
-			v.identities[p.Path] = nil
-			continue
-		}
-		if err != nil {
-			return v, fmt.Errorf("project manifest %s: %w", p.Path, err)
-		}
-		v.projectRoots[p.Path] = entryIDs(d)
-		if err = add(p.Path, d); err != nil {
 			return v, err
 		}
 	}
@@ -193,6 +180,18 @@ func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Requ
 	if req.Temporary {
 		protected = append(protected, req.Add...)
 		v.ids = append(v.ids, req.Add...)
+	}
+	if req.Clear {
+		// Clearing a dedicated store removes all installed enabled packages
+		// that are not protected by active leases, claims or explicit exemptions.
+		var all []model.ID
+		for _, pkg := range s.Packages {
+			if e.enabled()[pkg.ID.Kind] {
+				all = append(all, pkg.ID)
+			}
+		}
+		p, err := plan.Build(plan.Input{Snapshot: s, Desired: nil, Protected: protected, Managed: all, Enabled: e.enabled(), AllowDrift: true})
+		return p, err
 	}
 	managed := d.Managed
 	if req.Kind == "uninstall" || req.Kind == "exec-gc" {
@@ -244,7 +243,7 @@ func edit(doc manifest.Document, req Request) (manifest.Document, error) {
 	if req.ReplaceSet {
 		return manifest.Parse(req.Replace)
 	}
-	if req.Temporary || req.Kind == "exec-gc" {
+	if req.Temporary || req.Kind == "exec-gc" || req.Clear {
 		return doc, nil
 	}
 	for _, id := range req.Add {
@@ -286,7 +285,7 @@ func loadTarget(path string, allowMissing bool) (manifest.Document, bool, error)
 }
 func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, req Request) (before, after manifest.Document, exists bool, v desiredView, p plan.Plan, err error) {
 	path := e.target(req)
-	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init" || req.AdoptAll)
+	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init" || req.AdoptAll || req.Clear)
 	if err != nil {
 		return
 	}
@@ -381,7 +380,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if err != nil {
 		return result, err
 	}
-	if target := e.target(req); target != e.Config.Paths.Brewfile {
+	if target := e.target(req); target != e.Config.Paths.Brewfile && !e.IsolatedProjectStore {
 		registered := false
 		for _, p := range data.Projects {
 			if p.Path == target {

@@ -24,6 +24,9 @@ Default config path `~/.config/frmnt/config.yml` (XDG overrides supported). Keys
 
 ```yaml
 backend: malt
+# ephemeral: install project tools temporarily for run/shell, then remove newly added packages.
+# malt|brew: use that separate backend/prefix for project tools and temporary exec.
+project_store: ephemeral
 MANAGE_FORMULAE: true
 MANAGE_CASKS: true
 MANAGE_TAPS: true
@@ -67,6 +70,7 @@ These commands may change package state when actually invoked. Begin with `--dry
 | `frmnt project add /path/to/project` | Register its Brewfile and protect shared project roots |
 | `frmnt run -- command` / `frmnt shell` | Registered project execution environment |
 | `frmnt project move OLD NEW` / `frmnt project remove PATH` | Relocate or unregister project claims |
+| `frmnt gc --projects` | Empty the configured dedicated project store (active leases protected; explicit store only) |
 | `frmnt history` / `frmnt restore ID --dry-run` | Inspect journal and preview restoring previous desired bytes |
 | `frmnt leases` | Inspect active/uncertain execution protection |
 | `frmnt upgrade [NAME]`, `frmnt update` | Explicit package and metadata updates |
@@ -90,7 +94,7 @@ The first command creates only a frmnt-owned file in its dedicated data-director
 - Malt 0.25.9 does not persist cask dependency edges in its schema. Such uncertainty can block automatic removal until dependable evidence is available. Homebrew casks use recorded receipt dependencies when present.
 - If the other backend currently manages casks, frmnt conservatively blocks a cask install/removal/upgrade whose artifact disjointness cannot be established. This prevents deleting or replacing another backend's application. A single cask-management backend is the current reliable workflow.
 - Homebrew formula bottle availability is checked for the target and dependency recipes. An explicit `--allow-source` permits source builds. Native dependency fallback behavior and metadata races remain controlled by Homebrew.
-- Temporary environments share the native store. Homebrew requests no-link installation for new temporary roots, while Malt can isolate dependency links but may link a requested root. Detached children can escape process groups. Uncertain executions, including the conservative interactive TTY path, retain their lease. After confirming the process is inactive, inspect it with `frmnt leases` and release it with `frmnt leases release TOKEN --yes`. This prevents package upgrades and cleanup from disrupting possible background processes. Ordinary executions with a proven completed process group cache tools for seven days.
+- Temporary environments share whichever native store they are assigned to. With `project_store: ephemeral` (the default), `frmnt run`/`shell` temporarily install missing project roots into the selected store with no-link semantics, then remove only newly added packages after a clean noninteractive exit. Project declarations are not added to the system Brewfile or treated as system desired state. For a physically separate project store, set `project_store` to the non-system backend (`malt` or `brew`) and use `frmnt gc --projects` to empty it when desired. Homebrew requests no-link installation for new temporary roots, while Malt can isolate dependency links but may link a requested root. Detached children can escape process groups. Uncertain executions, including the conservative interactive TTY path, retain their lease. After confirming the process is inactive, inspect it with `frmnt leases` and release it with `frmnt leases release TOKEN --yes`. This prevents package upgrades and cleanup from disrupting possible background processes. Ordinary executions with a proven completed process group cache tools for seven days.
 - Manifest history restores declarations and reconciles available versions. Homebrew does not provide exact version rollback as a general capability. Native application data is preserved by ordinary uninstall when supported by the cask; `frmnt zap --cask NAME` is an explicit, confirmed Homebrew-only request.
 - Optional ecosystems use their own native package manager semantics. The fixture-tested adapters need real integration coverage on an isolated machine with each enabled external tool. Some cask scripts, advanced Bundle options, dynamic Ruby, exact lockfiles, and broad version rollback are outside this release’s supported behavior.
 

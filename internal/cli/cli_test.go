@@ -129,3 +129,39 @@ func TestRenderHidesRetainedAndGroupsWarnings(t *testing.T) {
 		t.Fatal(out.String(), errOut.String())
 	}
 }
+
+func TestProjectStoreSelectionAndAddedIDs(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := App{}
+	_, separate, err := a.projectStoreConfig(cfg)
+	if err != nil || separate {
+		t.Fatalf("ephemeral default: %v %v", separate, err)
+	}
+	cfg.ProjectStore = "malt"
+	pc, separate, err := a.projectStoreConfig(cfg)
+	if err != nil || !separate || pc.Backend != model.Malt || pc.Paths.Brewfile == cfg.Paths.Brewfile {
+		t.Fatalf("%+v %v %v", pc, separate, err)
+	}
+	before := model.Snapshot{Packages: []model.Package{{ID: model.ID{Kind: model.Formula, Name: "one"}}}}
+	after := model.Snapshot{Packages: []model.Package{{ID: model.ID{Kind: model.Formula, Name: "one"}}, {ID: model.ID{Kind: model.Formula, Name: "two"}}}}
+	added := addedPackageIDs(before, after)
+	if len(added) != 1 || added[0].Name != "two" {
+		t.Fatalf("%+v", added)
+	}
+}
+
+func TestGCProjectsEphemeralIsActionable(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("MALT_PREFIX", filepath.Join(dir, "malt"))
+	var out, errOut bytes.Buffer
+	a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+	if code := a.Run(context.Background(), []string{"gc", "--projects"}); code == 0 || !strings.Contains(errOut.String(), "ephemeral") {
+		t.Fatalf("code=%d %s", code, errOut.String())
+	}
+}

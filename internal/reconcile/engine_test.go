@@ -288,3 +288,61 @@ func TestManualAliasResolvesWithoutChangingSource(t *testing.T) {
 		t.Fatal(f.calls)
 	}
 }
+
+func TestSystemScopeIgnoresRegisteredProjectRoots(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	b := formula("project-tool")
+	project := filepath.Join(t.TempDir(), "Brewfile")
+	if err := os.WriteFile(project, []byte("brew 'project-tool'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RegisterProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	f.snapshot.Packages = []model.Package{packageOf(b)}
+	r, err := e.Preview(ctx, Request{Kind: "status"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, a := range r.Plan.Drift {
+		if a.ID == b {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("project package was silently treated as system desired: %+v", r.Plan)
+	}
+}
+
+func TestIsolatedProjectStoreIgnoresSystemManifest(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'system-tool'\n")
+	e.IsolatedProjectStore = true
+	project := filepath.Join(t.TempDir(), "Brewfile")
+	beta := formula("project-tool")
+	if err := os.WriteFile(project, []byte("brew 'project-tool'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.snapshot.Packages = nil
+	r, err := e.Preview(ctx, Request{Kind: "project", File: project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Plan.Install) != 1 || r.Plan.Install[0].ID != beta {
+		t.Fatalf("%+v", r.Plan.Install)
+	}
+}
+
+func TestClearStoreRemovesAllInstalled(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'alpha'\n")
+	a, b := formula("alpha"), formula("drift")
+	f.snapshot.Packages = []model.Package{packageOf(a), packageOf(b)}
+	confirmed := false
+	r, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { confirmed = true; return nil }})
+	if err != nil || !confirmed || len(r.Removed) != 2 || len(f.snapshot.Packages) != 0 {
+		t.Fatalf("%+v calls=%v err=%v", r, f.calls, err)
+	}
+}

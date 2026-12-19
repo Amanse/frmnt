@@ -30,6 +30,12 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	if o.Ephemeral && o.Keep {
 		return a.fail(errors.New("--ephemeral and --keep conflict"), 2)
 	}
+	if o.Projects && o.Command != "gc" && o.Command != "cleanup" && o.Command != "autoremove" {
+		return a.fail(errors.New("--projects is only supported by gc"), 2)
+	}
+	if o.Projects {
+		return a.gcProjects(ctx, cfg, o)
+	}
 	if o.Project && o.Command != "project" {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -43,8 +49,22 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			return a.fail(err, 1)
 		}
 		o.File = p.Path
+		if o.Command != "run" && o.Command != "shell" {
+			pc, pe, separate, err := a.makeProjectEngine(cfg)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			if separate {
+				cfg, e = pc, pe
+			} else if projectMutation(o.Command) {
+				return a.fail(errors.New("project_store is ephemeral; project manifests are not installed into the system store. Use frmnt run/shell, or configure project_store: malt|brew for a dedicated store"), 1)
+			}
+		}
 	}
 	req := reconcile.Request{Kind: o.Command, File: o.File, Prune: o.Prune, AdoptAll: o.AdoptAll, AllowSource: o.AllowSource}
+	if o.Project && e.IsolatedProjectStore && (o.Command == "apply" || o.Command == "install") {
+		req.Kind = "project"
+	}
 	switch o.Command {
 	case "bundle":
 		return a.bundle(ctx, cfg, e, o)
@@ -506,11 +526,6 @@ func (a App) project(ctx context.Context, e reconcile.Engine, o options) int {
 		if err := e.RemoveProject(ctx, o.Args[1]); err != nil {
 			return a.fail(err, 1)
 		}
-		r, err := e.Run(ctx, reconcile.Request{Kind: "gc"})
-		a.renderResult(o, e.Config, r)
-		if err != nil {
-			return a.fail(err, 1)
-		}
 		return 0
 	}
 	return a.fail(errors.New("unknown project command"), 2)
@@ -564,7 +579,49 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 	}
 	return 0
 }
+func projectMutation(command string) bool {
+	switch command {
+	case "apply", "install", "uninstall", "remove", "rm", "tap", "untap", "zap", "gc", "cleanup", "autoremove", "upgrade", "update", "restore", "edit", "pin", "unpin", "services", "bundle":
+		return true
+	}
+	return false
+}
+
+func (a App) gcProjects(ctx context.Context, cfg config.Config, o options) int {
+	pc, pe, separate, err := a.makeProjectEngine(cfg)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if !separate {
+		return a.fail(errors.New("project_store is ephemeral; project tools are removed after run/shell. Use frmnt gc to collect legacy managed packages in the system store"), 1)
+	}
+	req := reconcile.Request{Kind: "gc", Clear: true, Prune: true}
+	if o.DryRun {
+		r, err := pe.Preview(ctx, req)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		return a.renderResult(o, pc, r)
+	}
+	req.Confirm = func(p plan.Plan) error {
+		for _, v := range p.Remove {
+			fmt.Fprintf(a.Err, "Remove %s %s (%s)\n", v.ID.Kind, v.ID.Name, v.Reason)
+		}
+		if o.Yes || a.confirm("Empty the project store and remove these packages?") {
+			return nil
+		}
+		return errors.New("project store cleanup declined")
+	}
+	r, err := pe.Run(ctx, req)
+	a.renderResult(o, pc, r)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+
 func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	systemCfg, systemEngine := cfg, e
 	if o.Command == "shell" && len(o.Args) == 0 {
 		shell := os.Getenv("SHELL")
 		if !filepath.IsAbs(shell) {
@@ -579,6 +636,8 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	explicit := o.Formulae != ""
 	var roots []model.ID
 	req := reconcile.Request{Kind: "exec", Temporary: !o.Keep, AllowSource: o.AllowSource}
+	ephemeralProject := false
+	var beforeObserved model.Snapshot
 	if o.Command == "run" || o.Command == "shell" {
 		if o.Ephemeral || o.Keep || o.Formulae != "" {
 			return a.fail(errors.New("project execution uses registered Brewfile roots; exec lifetime flags apply only to exec"), 2)
@@ -590,7 +649,7 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		if o.File != "" {
 			cwd = o.File
 		}
-		p, err := e.Project(ctx, cwd)
+		p, err := systemEngine.Project(ctx, cwd)
 		if err != nil {
 			return a.fail(err, 1)
 		}
@@ -598,22 +657,50 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		snapshot, err := e.Observe(ctx)
+		pc, pe, separate, err := a.makeProjectEngine(systemCfg)
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		roots, err = a.projectFormulaRoots(ctx, cfg, snapshot, doc)
+		activeCfg, activeEngine := systemCfg, systemEngine
+		if separate {
+			activeCfg, activeEngine = pc, pe
+		}
+		snapshot, err := activeEngine.Observe(ctx)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		roots, err = a.projectFormulaRoots(ctx, activeCfg, snapshot, doc)
 		if err != nil {
 			return a.fail(err, 1)
 		}
 		if len(roots) == 0 {
 			return a.fail(errors.New("registered project contains no formula execution roots"), 2)
 		}
-		req.Kind = "project"
-		req.File = p.Path
-		req.Temporary = false
+		cfg, e = activeCfg, activeEngine
 		explicit = true
+		if separate {
+			req.Kind = "project"
+			req.File = p.Path
+			req.Temporary = false
+		} else {
+			req.Kind = "exec"
+			req.File = ""
+			req.Temporary = true
+			req.Add = roots
+			req.AllowSource = o.AllowSource
+			ephemeralProject = true
+			beforeObserved = snapshot
+		}
 	} else if explicit {
+		if (o.Command == "exec" || o.Command == "x") && !o.Keep {
+			pc, pe, separate, err := a.makeProjectEngine(systemCfg)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			if separate {
+				cfg, e = pc, pe
+			}
+		}
 		for _, name := range strings.Split(o.Formulae, ",") {
 			id, err := model.Canonical(model.ID{Kind: model.Formula, Name: strings.TrimSpace(name)})
 			if err != nil {
@@ -631,6 +718,15 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	} else {
 		if filepath.Base(command) != command || strings.HasPrefix(command, "-") {
 			return a.fail(errors.New("script paths require --formulae"), 2)
+		}
+		if (o.Command == "exec" || o.Command == "x") && !o.Keep {
+			pc, pe, separate, err := a.makeProjectEngine(systemCfg)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			if separate {
+				cfg, e = pc, pe
+			}
 		}
 		candidates, err := a.providerCandidates(ctx, cfg, e, command)
 		if err != nil {
@@ -704,16 +800,36 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		return code
 	}
 	var cache []model.ID
-	if !o.Ephemeral && !o.Keep && req.Temporary {
+	if !ephemeralProject && !o.Ephemeral && !o.Keep && req.Temporary {
 		cache = roots
 	}
 	release(cache)
-	if o.Ephemeral {
-		if _, err := e.Run(ctx, reconcile.Request{Kind: "exec-gc", Remove: roots}); err != nil {
-			fmt.Fprintln(a.Err, "temporary cleanup pending:", err)
+	if ephemeralProject || o.Ephemeral {
+		cleanup := roots
+		if ephemeralProject {
+			cleanup = addedPackageIDs(beforeObserved, r.Snapshot)
+		}
+		if len(cleanup) > 0 {
+			if _, err := e.Run(ctx, reconcile.Request{Kind: "exec-gc", Remove: cleanup}); err != nil {
+				fmt.Fprintln(a.Err, "temporary cleanup pending:", err)
+			}
 		}
 	}
 	return code
+}
+
+func addedPackageIDs(before, after model.Snapshot) []model.ID {
+	seen := map[model.ID]bool{}
+	for _, p := range before.Packages {
+		seen[p.ID] = true
+	}
+	var out []model.ID
+	for _, p := range after.Packages {
+		if !seen[p.ID] {
+			out = append(out, p.ID)
+		}
+	}
+	return out
 }
 
 type providerCandidate struct {

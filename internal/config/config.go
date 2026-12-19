@@ -44,12 +44,13 @@ type Cache struct {
 }
 
 type Config struct {
-	Backend model.Backend `yaml:"backend"`
-	Brew    BackendConfig `yaml:"brew"`
-	Malt    BackendConfig `yaml:"malt"`
-	Paths   Paths         `yaml:"paths"`
-	Manage  Kinds         `yaml:",inline"`
-	Cache   Cache         `yaml:"cache"`
+	Backend      model.Backend `yaml:"backend"`
+	Brew         BackendConfig `yaml:"brew"`
+	Malt         BackendConfig `yaml:"malt"`
+	Paths        Paths         `yaml:"paths"`
+	Manage       Kinds         `yaml:",inline"`
+	Cache        Cache         `yaml:"cache"`
+	ProjectStore string        `yaml:"project_store"`
 }
 
 // Defaults uses absolute XDG paths when supplied, and an existing absolute
@@ -92,7 +93,8 @@ func Defaults() (Config, error) {
 		Brew:   BackendConfig{Prefix: "/opt/homebrew", Executable: "/opt/homebrew/bin/brew"},
 		Malt:   BackendConfig{Prefix: prefix, Executable: "/opt/homebrew/bin/malt"},
 		Paths:  Paths{Data: data, Brewfile: filepath.Join(data, "Brewfile"), State: filepath.Join(state, "frmnt"), Config: filepath.Join(conf, "frmnt", "config.yml")},
-		Manage: Kinds{Formulae: true, Casks: true, Taps: true}, Cache: Cache{WarnGiB: 5, PromptGiB: 10}}
+		Manage: Kinds{Formulae: true, Casks: true, Taps: true}, Cache: Cache{WarnGiB: 5, PromptGiB: 10},
+		ProjectStore: "ephemeral"}
 	return c, nil
 }
 
@@ -180,6 +182,15 @@ func (c Config) Validate() error {
 	if c.Cache.WarnGiB < 0 || c.Cache.PromptGiB < 0 || c.Cache.PromptGiB < c.Cache.WarnGiB {
 		return fmt.Errorf("cache thresholds must be nonnegative and prompt_gib must be at least warn_gib")
 	}
+	switch c.ProjectStore {
+	case "", "ephemeral":
+	case "brew", "malt":
+		if model.Backend(c.ProjectStore) == c.Backend {
+			return fmt.Errorf("project_store %q must differ from the system backend", c.ProjectStore)
+		}
+	default:
+		return fmt.Errorf("project_store must be ephemeral, brew or malt")
+	}
 	return nil
 }
 
@@ -200,6 +211,7 @@ var configSchema = schema{
 	"malt":            schema{"prefix": stringType, "executable": stringType},
 	"paths":           schema{"data": stringType, "brewfile": stringType, "state": stringType, "config": stringType},
 	"cache":           schema{"warn_gib": intType, "prompt_gib": intType},
+	"project_store":   stringType,
 	"MANAGE_FORMULAE": boolType, "MANAGE_CASKS": boolType, "MANAGE_TAPS": boolType,
 	"MANAGE_APP_STORE": boolType, "MANAGE_VSCODE": boolType, "MANAGE_GO": boolType,
 	"MANAGE_CARGO": boolType, "MANAGE_NPM": boolType, "MANAGE_UV": boolType, "MANAGE_KREW": boolType,

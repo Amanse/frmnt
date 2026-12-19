@@ -30,17 +30,17 @@ type App struct {
 }
 
 type options struct {
-	Command                                                                      string
-	Backend                                                                      model.Backend
-	Config                                                                       string
-	File                                                                         string
-	JSON                                                                         bool
-	DryRun                                                                       bool
-	Prune                                                                        bool
-	Args                                                                         []string
-	Kind                                                                         model.Kind
-	Formulae, Name                                                               string
-	Yes, AllowSource, AdoptAll, Select, Cache, Ephemeral, Keep, Project, Verbose bool
+	Command                                                                                string
+	Backend                                                                                model.Backend
+	Config                                                                                 string
+	File                                                                                   string
+	JSON                                                                                   bool
+	DryRun                                                                                 bool
+	Prune                                                                                  bool
+	Args                                                                                   []string
+	Kind                                                                                   model.Kind
+	Formulae, Name                                                                         string
+	Yes, AllowSource, AdoptAll, Select, Cache, Ephemeral, Keep, Project, Verbose, Projects bool
 }
 
 func parse(args []string) (options, error) {
@@ -84,7 +84,7 @@ func parse(args []string) (options, error) {
 			if inline {
 				return o, errors.New("--no-upgrade takes no value")
 			}
-		case "--json", "--dry-run", "--prune", "--yes", "--allow-source", "--adopt-all", "--select", "--cache", "--ephemeral", "--keep", "--project", "--verbose", "-v", "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
+		case "--json", "--dry-run", "--prune", "--yes", "--allow-source", "--adopt-all", "--select", "--cache", "--ephemeral", "--keep", "--project", "--projects", "--verbose", "-v", "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
 			if inline {
 				return o, fmt.Errorf("%s does not take a value", key)
 			}
@@ -115,6 +115,8 @@ func parse(args []string) (options, error) {
 				o.Keep = true
 			case "--project":
 				o.Project = true
+			case "--projects":
+				o.Projects = true
 			case "--verbose", "-v":
 				o.Verbose = true
 			case "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
