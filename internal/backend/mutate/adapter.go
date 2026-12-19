@@ -59,6 +59,13 @@ func (a Adapter) run(ctx context.Context, args ...string) ([]byte, error) {
 		cmd = model.Command{Executable: a.Config.Brew.Executable, Args: args, Env: map[string]string{
 			"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1",
 			"HOMEBREW_NO_AUTOREMOVE": "1", "HOMEBREW_NO_INSTALL_UPGRADE": "1",
+			// Empty overrides disable inherited Homebrew bypasses. These
+			// variables are treated as unset when blank by Homebrew.
+			"HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "",
+			"HOMEBREW_NO_REQUIRE_TAP_TRUST":          "",
+			"HOMEBREW_NO_VERIFY_ATTESTATIONS":        "",
+			"HOMEBREW_NO_SANDBOX_CASK":               "",
+			"HOMEBREW_CASK_OPTS":                     "",
 		}}
 	case model.Malt:
 		cmd = model.Command{Executable: a.Config.Malt.Executable, Args: args, Env: map[string]string{
@@ -85,7 +92,7 @@ func validateURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func (a Adapter) Install(ctx context.Context, id model.ID, o Options) error {
+func (a Adapter) Install(ctx context.Context, id model.ID, o Options) (err error) {
 	if err := a.check(); err != nil {
 		return err
 	}
@@ -136,14 +143,21 @@ func (a Adapter) Install(ctx context.Context, id model.ID, o Options) error {
 		}
 		return nil
 	}
-	// Trust is a separate, explicitly requested native grant scoped to this ID.
-	if o.Trusted && a.Config.Backend == model.Homebrew {
-		if _, err := a.run(ctx, "trust", flag(id.Kind), id.Name); err != nil {
+	name := id.Name
+	if a.Config.Backend == model.Homebrew {
+		var granted bool
+		name, granted, err = a.prepareBrew(ctx, id, o.Trusted)
+		if err != nil {
 			return err
 		}
+		defer func() {
+			if granted && err != nil {
+				err = fmt.Errorf("item trust may already have been granted for %q: %w", id.Name, err)
+			}
+		}()
 	}
 	if a.Config.Backend == model.Homebrew && id.Kind == model.Formula && !o.AllowSource {
-		if err := a.bottles(ctx, id.Name); err != nil {
+		if err := a.bottles(ctx, name); err != nil {
 			return err
 		}
 	}
@@ -161,11 +175,71 @@ func (a Adapter) Install(ctx context.Context, id model.ID, o Options) error {
 			}
 		}
 	}
-	args = append(args, id.Name)
-	_, err := a.run(ctx, args...)
+	args = append(args, name)
+	_, err = a.run(ctx, args...)
 	return err
 }
 
+// Homebrew install and upgrade can implicitly install a tap and grant item
+// trust for qualified names. Require an already installed tap and either
+// explicit consent or a matching item-level trust entry before invoking them.
+// Official API core names are shortened to avoid implicit tap installation.
+func (a Adapter) prepareBrew(ctx context.Context, id model.ID, explicit bool) (string, bool, error) {
+	parts := strings.Split(id.Name, "/")
+	if len(parts) == 1 {
+		return id.Name, false, nil
+	}
+	tap := strings.Join(parts[:2], "/")
+	if (id.Kind == model.Formula && tap == "homebrew/core") || (id.Kind == model.Cask && tap == "homebrew/cask") {
+		if explicit {
+			return "", false, fmt.Errorf("official items do not require an explicit trust grant")
+		}
+		return parts[2], false, nil
+	}
+	raw, err := a.run(ctx, "tap")
+	if err != nil {
+		return "", false, err
+	}
+	installed := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if err := validateID(model.ID{Kind: model.Tap, Name: line}); err != nil {
+			return "", false, fmt.Errorf("invalid Homebrew tap listing: %w", err)
+		}
+		if line == tap {
+			installed = true
+		}
+	}
+	if !installed {
+		return "", false, fmt.Errorf("tap %q must be explicitly installed before using %q", tap, id.Name)
+	}
+	if explicit {
+		if _, err := a.run(ctx, "trust", flag(id.Kind), id.Name); err != nil {
+			return "", false, err
+		}
+		return id.Name, true, nil
+	}
+	raw, err = a.run(ctx, "trust", "--json=v1", flag(id.Kind))
+	if err != nil {
+		return "", false, err
+	}
+	var entries []string
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return "", false, fmt.Errorf("invalid Homebrew %s trust listing", id.Kind)
+	}
+	for _, entry := range entries {
+		if strings.EqualFold(entry, id.Name) {
+			return id.Name, false, nil
+		}
+	}
+	return "", false, fmt.Errorf("%s %q requires explicit item trust before mutation", id.Kind, id.Name)
+}
+
+// Remove uses native uninstall dependency checks. Homebrew may also revoke
+// the removed item's trust entry when its tap is not trusted as a whole.
 func (a Adapter) Remove(ctx context.Context, id model.ID) error {
 	if err := a.check(); err != nil {
 		return err
@@ -178,6 +252,13 @@ func (a Adapter) Remove(ctx context.Context, id model.ID) error {
 		return err
 	}
 	name := id.Name
+	if a.Config.Backend == model.Homebrew {
+		var err error
+		name, _, err = a.prepareBrew(ctx, id, false)
+		if err != nil {
+			return err
+		}
+	}
 	if a.Config.Backend == model.Malt {
 		var err error
 		name, err = a.maltShortName(ctx, id)
@@ -203,6 +284,13 @@ func (a Adapter) Upgrade(ctx context.Context, id model.ID, allowSource bool) err
 		return fmt.Errorf("source permission requires a formula")
 	}
 	name := id.Name
+	if a.Config.Backend == model.Homebrew {
+		var err error
+		name, _, err = a.prepareBrew(ctx, id, false)
+		if err != nil {
+			return err
+		}
+	}
 	if a.Config.Backend == model.Malt {
 		var err error
 		name, err = a.maltShortName(ctx, id)
@@ -211,7 +299,7 @@ func (a Adapter) Upgrade(ctx context.Context, id model.ID, allowSource bool) err
 		}
 	}
 	if a.Config.Backend == model.Homebrew && id.Kind == model.Formula && !allowSource {
-		if err := a.bottles(ctx, id.Name); err != nil {
+		if err := a.bottles(ctx, name); err != nil {
 			return err
 		}
 	}

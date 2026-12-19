@@ -48,6 +48,12 @@ func args(t *testing.T, f *fakeRunner, index int, want ...string) {
 }
 func TestBrewTypedOperationsAndEnvironment(t *testing.T) {
 	a, f := fixture(t, model.Homebrew)
+	f.reply = func(c model.Command) (string, error) {
+		if reflect.DeepEqual(c.Args, []string{"tap"}) {
+			return "owner/tools", nil
+		}
+		return "", nil
+	}
 	ctx := context.Background()
 	if err := a.Install(ctx, id(model.Formula, "thing"), Options{AllowSource: true, Temporary: true}); err != nil {
 		t.Fatal(err)
@@ -56,34 +62,37 @@ func TestBrewTypedOperationsAndEnvironment(t *testing.T) {
 	if err := a.Install(ctx, id(model.Cask, "owner/tools/app"), Options{Trusted: true}); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 1, "trust", "--cask", "owner/tools/app")
-	args(t, f, 2, "install", "--cask", "owner/tools/app")
+	args(t, f, 1, "tap")
+	args(t, f, 2, "trust", "--cask", "owner/tools/app")
+	args(t, f, 3, "install", "--cask", "owner/tools/app")
 	if err := a.Install(ctx, id(model.Tap, "owner/tools"), Options{Trusted: true, TapURL: "https://example.org/owner/tools"}); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 3, "tap", "owner/tools", "https://example.org/owner/tools")
-	args(t, f, 4, "trust", "--tap", "owner/tools")
+	args(t, f, 4, "tap", "owner/tools", "https://example.org/owner/tools")
+	args(t, f, 5, "trust", "--tap", "owner/tools")
 	if err := a.Remove(ctx, id(model.Formula, "thing")); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 5, "uninstall", "--formula", "thing")
+	args(t, f, 6, "uninstall", "--formula", "thing")
 	if err := a.Remove(ctx, id(model.Tap, "owner/tools")); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 6, "untap", "owner/tools")
+	args(t, f, 7, "untap", "owner/tools")
 	if err := a.Upgrade(ctx, id(model.Cask, "app"), false); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 7, "upgrade", "--cask", "app")
+	args(t, f, 8, "upgrade", "--cask", "app")
 	if err := a.Update(ctx); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 8, "update")
+	args(t, f, 9, "update")
 	if err := a.CleanCache(ctx); err != nil {
 		t.Fatal(err)
 	}
-	args(t, f, 9, "cleanup", "--prune=30")
-	want := map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_AUTOREMOVE": "1", "HOMEBREW_NO_INSTALL_UPGRADE": "1"}
+	args(t, f, 10, "cleanup", "--prune=30")
+	want := map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "HOMEBREW_NO_AUTOREMOVE": "1", "HOMEBREW_NO_INSTALL_UPGRADE": "1",
+		"HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "", "HOMEBREW_NO_REQUIRE_TAP_TRUST": "",
+		"HOMEBREW_NO_VERIFY_ATTESTATIONS": "", "HOMEBREW_NO_SANDBOX_CASK": "", "HOMEBREW_CASK_OPTS": ""}
 	for _, c := range f.calls {
 		if c.Executable != a.Config.Brew.Executable || !reflect.DeepEqual(c.Env, want) {
 			t.Fatalf("unsafe command: %+v", c)
@@ -250,6 +259,100 @@ func TestBottleFailureAndNativeFailureNoFallback(t *testing.T) {
 	if err := a.Remove(context.Background(), id(model.Cask, "app")); !errors.Is(err, sentinel) {
 		t.Fatal(err)
 	}
+	if len(f.calls) != 1 {
+		t.Fatal(f.calls)
+	}
+}
+
+func TestBrewQualifiedTrustFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, taps, trust string
+		explicit          bool
+		calls             int
+	}{
+		{"absent tap", "other/tools", `["owner/tools/thing"]`, false, 1},
+		{"absent tap even with consent", "other/tools", `[]`, true, 1},
+		{"untrusted item", "owner/tools", `["owner/tools/other"]`, false, 2},
+		{"malformed trust", "owner/tools", `null`, false, 2},
+		{"malformed taps", "owner/tools\n--force", `[]`, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, f := fixture(t, model.Homebrew)
+			f.reply = func(c model.Command) (string, error) {
+				if reflect.DeepEqual(c.Args, []string{"tap"}) {
+					return tc.taps, nil
+				}
+				if reflect.DeepEqual(c.Args, []string{"trust", "--json=v1", "--formula"}) {
+					return tc.trust, nil
+				}
+				t.Fatalf("unexpected mutation or query: %+v", c)
+				return "", nil
+			}
+			if err := a.Install(ctx, id(model.Formula, "owner/tools/thing"), Options{AllowSource: true, Trusted: tc.explicit}); err == nil {
+				t.Fatal("unsafe install accepted")
+			}
+			if len(f.calls) != tc.calls {
+				t.Fatalf("unexpected calls: %+v", f.calls)
+			}
+			if !tc.explicit {
+				if err := a.Upgrade(ctx, id(model.Formula, "owner/tools/thing"), true); err == nil {
+					t.Fatal("unsafe upgrade accepted")
+				}
+				if err := a.Remove(ctx, id(model.Formula, "owner/tools/thing")); err == nil {
+					t.Fatal("unsafe removal accepted")
+				}
+			}
+		})
+	}
+}
+
+func TestBrewVerifiedItemAndPartialGrant(t *testing.T) {
+	a, f := fixture(t, model.Homebrew)
+	ctx := context.Background()
+	f.reply = func(c model.Command) (string, error) {
+		switch {
+		case reflect.DeepEqual(c.Args, []string{"tap"}):
+			return "owner/tools", nil
+		case reflect.DeepEqual(c.Args, []string{"trust", "--json=v1", "--cask"}):
+			return `["owner/tools/app"]`, nil
+		default:
+			return "", nil
+		}
+	}
+	if err := a.Upgrade(ctx, id(model.Cask, "owner/tools/app"), false); err != nil {
+		t.Fatal(err)
+	}
+	args(t, f, 0, "tap")
+	args(t, f, 1, "trust", "--json=v1", "--cask")
+	args(t, f, 2, "upgrade", "--cask", "owner/tools/app")
+	f.calls = nil
+	f.reply = func(c model.Command) (string, error) {
+		if reflect.DeepEqual(c.Args, []string{"tap"}) {
+			return "owner/tools", nil
+		}
+		if c.Executable == "/usr/bin/sw_vers" {
+			return "unknown", nil
+		}
+		return "", nil
+	}
+	err := a.Install(ctx, id(model.Formula, "owner/tools/thing"), Options{Trusted: true})
+	if err == nil || !strings.Contains(err.Error(), "trust may already have been granted") {
+		t.Fatalf("missing partial trust warning: %v", err)
+	}
+	args(t, f, 0, "tap")
+	args(t, f, 1, "trust", "--formula", "owner/tools/thing")
+	if len(f.calls) != 3 {
+		t.Fatal(f.calls)
+	}
+}
+
+func TestBrewOfficialNamesAvoidImplicitTap(t *testing.T) {
+	a, f := fixture(t, model.Homebrew)
+	if err := a.Install(context.Background(), id(model.Formula, "homebrew/core/thing"), Options{AllowSource: true}); err != nil {
+		t.Fatal(err)
+	}
+	args(t, f, 0, "install", "--formula", "thing")
 	if len(f.calls) != 1 {
 		t.Fatal(f.calls)
 	}
