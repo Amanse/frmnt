@@ -87,7 +87,24 @@ func (v Verifier) Verify(ctx context.Context, snapshot model.Snapshot) (model.Sn
 				p.Requested = e.requested
 			}
 			if p.ID.Kind == model.Cask {
-				p.DependenciesComplete = false
+				e := evidence[p.ID]
+				p.Dependencies = nil
+				p.DependenciesComplete = e.dependenciesKnown
+				for _, encoded := range e.dependencies {
+					kind, name, _ := strings.Cut(encoded, ":")
+					if strings.HasPrefix(name, "homebrew/core/") {
+						name = strings.TrimPrefix(name, "homebrew/core/")
+					}
+					if strings.HasPrefix(name, "homebrew/cask/") {
+						name = strings.TrimPrefix(name, "homebrew/cask/")
+					}
+					id := model.ID{Kind: model.Kind(kind), Name: name}
+					if !validID(id) || !seen[id] {
+						p.DependenciesComplete = false
+						continue
+					}
+					p.Dependencies = append(p.Dependencies, id)
+				}
 			}
 			if p.ID.Kind == model.Formula {
 				e := evidence[p.ID]
@@ -142,7 +159,39 @@ func (v Verifier) Verify(ctx context.Context, snapshot model.Snapshot) (model.Sn
 				p.Requested = evidence[p.ID].requested
 			}
 			if p.ID.Kind == model.Formula {
-				p.DependenciesComplete = false
+				e := evidence[p.ID]
+				p.DependenciesComplete = p.DependenciesComplete && e.dependenciesKnown
+				actual := map[model.ID]bool{}
+				for _, name := range e.dependencies {
+					var matches []model.ID
+					for id := range seen {
+						if id.Kind == model.Formula && (id.Name == name || id.Name[strings.LastIndex(id.Name, "/")+1:] == name) {
+							matches = append(matches, id)
+						}
+					}
+					if len(matches) != 1 {
+						p.DependenciesComplete = false
+						continue
+					}
+					actual[matches[0]] = true
+				}
+				observed := map[model.ID]bool{}
+				for _, id := range p.Dependencies {
+					observed[id] = true
+				}
+				if len(actual) != len(observed) {
+					p.DependenciesComplete = false
+				}
+				for id := range actual {
+					if !observed[id] {
+						p.DependenciesComplete = false
+					}
+				}
+				p.Dependencies = nil
+				for id := range actual {
+					p.Dependencies = append(p.Dependencies, id)
+				}
+				sort.Slice(p.Dependencies, func(i, j int) bool { return p.Dependencies[i].Name < p.Dependencies[j].Name })
 			}
 			if p.ID.Kind == model.Cask {
 				p.DependenciesComplete = false
@@ -294,12 +343,13 @@ func packageID(kind model.Kind, name, tap string) (model.ID, error) {
 	return model.ID{Kind: kind, Name: name}, nil
 }
 
+type depName struct {
+	FullName string `json:"full_name"`
+}
 type receipt struct {
-	Requested *bool `json:"installed_on_request"`
-	Runtime   []struct {
-		FullName string `json:"full_name"`
-	} `json:"runtime_dependencies"`
-	Source struct {
+	Requested *bool           `json:"installed_on_request"`
+	Runtime   json.RawMessage `json:"runtime_dependencies"`
+	Source    struct {
 		Tap     string `json:"tap"`
 		Version string `json:"version"`
 	} `json:"source"`
@@ -345,10 +395,11 @@ func brewEvidence(prefix string) (map[model.ID]item, error) {
 			}
 			id = k
 			versions = append(versions, keg.Name())
-			if r.Runtime == nil {
+			var runtime []depName
+			if err = json.Unmarshal(r.Runtime, &runtime); err != nil || runtime == nil {
 				depsKnown = false
 			}
-			for _, d := range r.Runtime {
+			for _, d := range runtime {
 				if !validID(model.ID{Kind: model.Formula, Name: d.FullName}) {
 					depsKnown = false
 					continue
@@ -427,7 +478,28 @@ func brewEvidence(prefix string) (map[model.ID]item, error) {
 		if _, ok := result[id]; ok {
 			return nil, fmt.Errorf("duplicate physical cask %s", id.Name)
 		}
-		result[id] = item{versions: []string{r.Source.Version}, requested: r.Requested}
+		var runtime map[string][]depName
+		err = json.Unmarshal(r.Runtime, &runtime)
+		e := item{versions: []string{r.Source.Version}, requested: r.Requested, dependenciesKnown: err == nil && runtime != nil}
+		for kind, rows := range runtime {
+			var k model.Kind
+			switch kind {
+			case "formula":
+				k = model.Formula
+			case "cask":
+				k = model.Cask
+			default:
+				e.dependenciesKnown = false
+				continue
+			}
+			if rows == nil {
+				e.dependenciesKnown = false
+			}
+			for _, d := range rows {
+				e.dependencies = append(e.dependencies, string(k)+":"+d.FullName)
+			}
+		}
+		result[id] = e
 	}
 	taps, err := tapEvidence(filepath.Join(prefix, "Library", "Taps"))
 	if err != nil {
@@ -523,15 +595,17 @@ type maltRow struct {
 }
 
 // Malt 0.25.9 uses db/malt.db and schema_version 19 (src/db/schema.zig).
-// Query the whole inventory in one read transaction. A failing statement,
+// Query the whole inventory in one statement. A failing statement,
 // integrity check, unexpected version or unrecognized attribution fails closed.
 const maltSQL = `
 SELECT 'integrity' tag, integrity_check name, NULL version, NULL tap, NULL full_name, NULL reason, NULL pinned FROM pragma_integrity_check
 UNION ALL SELECT 'schema', CAST(version AS TEXT), NULL,NULL,NULL,NULL,NULL FROM schema_version
-UNION ALL SELECT 'table',name,NULL,NULL,NULL,NULL,NULL FROM sqlite_master WHERE type='table' AND name IN ('schema_version','kegs','casks','taps')
+UNION ALL SELECT 'table',name,NULL,NULL,NULL,NULL,NULL FROM sqlite_master WHERE type='table' AND name IN ('schema_version','kegs','casks','taps','dependencies')
 UNION ALL SELECT 'formula',name,version,tap,full_name,install_reason,pinned FROM kegs
 UNION ALL SELECT 'cask',token,version,tap,NULL,NULL,pinned FROM casks
-UNION ALL SELECT 'tap',name,NULL,NULL,NULL,NULL,NULL FROM taps;`
+UNION ALL SELECT 'tap',name,NULL,NULL,NULL,NULL,NULL FROM taps
+UNION ALL SELECT 'edge',d.dep_name,k.name,k.tap,k.full_name,d.dep_type,NULL FROM dependencies d JOIN kegs k ON k.id=d.keg_id
+UNION ALL SELECT 'orphan',CAST(d.keg_id AS TEXT),NULL,NULL,NULL,NULL,NULL FROM dependencies d LEFT JOIN kegs k ON k.id=d.keg_id WHERE k.id IS NULL;`
 
 func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model.ID]item, error) {
 	dbdir := filepath.Join(prefix, "db")
@@ -591,6 +665,8 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 		return nil, fmt.Errorf("invalid Malt SQLite output")
 	}
 	tables := map[string]bool{}
+	edges := map[model.ID][]string{}
+	edgeKnown := map[model.ID]bool{}
 	schema := false
 	integrity := false
 	result := map[model.ID]item{}
@@ -626,6 +702,23 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 				return nil, fmt.Errorf("duplicate Malt tap")
 			}
 			result[id] = item{}
+		case "orphan":
+			return nil, fmt.Errorf("orphan Malt dependency")
+		case "edge":
+			if row.Version == nil || row.Tap == nil || row.Reason == nil {
+				return nil, fmt.Errorf("invalid Malt dependency")
+			}
+			id, err := packageID(model.Formula, *row.Version, *row.Tap)
+			if err != nil {
+				return nil, err
+			}
+			edges[id] = append(edges[id], name)
+			if _, ok := edgeKnown[id]; !ok {
+				edgeKnown[id] = true
+			}
+			if *row.Reason != "runtime" {
+				edgeKnown[id] = false
+			}
 		case "formula", "cask":
 			if row.Version == nil || !safeVersion(*row.Version) || row.Tap == nil || !parts(*row.Tap, 2) {
 				return nil, fmt.Errorf("unknown Malt tap or version for %s", name)
@@ -670,8 +763,21 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 			return nil, fmt.Errorf("unexpected Malt query row")
 		}
 	}
-	if !integrity || !schema || !tables["schema_version"] || !tables["kegs"] || !tables["casks"] || !tables["taps"] {
+	if !integrity || !schema || !tables["schema_version"] || !tables["kegs"] || !tables["casks"] || !tables["taps"] || !tables["dependencies"] {
 		return nil, fmt.Errorf("incomplete Malt database schema")
+	}
+	for id, e := range result {
+		if id.Kind != model.Formula {
+			continue
+		}
+		e.dependencies = edges[id]
+		e.dependenciesKnown = len(edges[id]) == 0 || edgeKnown[id]
+		result[id] = e
+	}
+	for id := range edges {
+		if _, ok := result[id]; !ok {
+			return nil, fmt.Errorf("Malt dependency has no matching parent")
+		}
 	}
 	return result, nil
 }

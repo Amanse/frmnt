@@ -161,10 +161,13 @@ func maltFixture(t *testing.T) (string, Verifier, model.Snapshot) {
 	}
 	sql := `CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
  INSERT INTO schema_version VALUES(19);
- CREATE TABLE kegs(name TEXT,version TEXT,tap TEXT,full_name TEXT,install_reason TEXT,pinned INTEGER);
+ CREATE TABLE kegs(id INTEGER PRIMARY KEY,name TEXT,version TEXT,tap TEXT,full_name TEXT,install_reason TEXT,pinned INTEGER);
+ CREATE TABLE dependencies(keg_id INTEGER,dep_name TEXT,dep_type TEXT);
  CREATE TABLE casks(token TEXT,version TEXT,tap TEXT,pinned INTEGER);
  CREATE TABLE taps(name TEXT);
- INSERT INTO kegs VALUES('foo','1','other/tools','other/tools/foo','direct',0);
+ INSERT INTO kegs VALUES(1,'foo','1','other/tools','other/tools/foo','direct',0);
+ INSERT INTO kegs VALUES(2,'barfoo','2','homebrew/core','barfoo','dependency',0);
+ INSERT INTO dependencies VALUES(1,'barfoo','runtime');
  INSERT INTO casks VALUES('bar','2','homebrew/cask',0);
  INSERT INTO taps VALUES('other/tools');`
 	if b, err := exec.Command("/usr/bin/sqlite3", db, sql).CombinedOutput(); err != nil {
@@ -182,8 +185,9 @@ func maltFixture(t *testing.T) (string, Verifier, model.Snapshot) {
 		return model.Result{Stdout: b}, err
 	})}
 	s := model.Snapshot{Backend: model.Malt, Prefix: root, Packages: []model.Package{
-		{ID: model.ID{Kind: model.Formula, Name: "other/tools/foo"}, Versions: []string{"1"}, DependenciesComplete: true},
+		{ID: model.ID{Kind: model.Formula, Name: "other/tools/foo"}, Versions: []string{"1"}, DependenciesComplete: true, Dependencies: []model.ID{{Kind: model.Formula, Name: "barfoo"}}},
 		{ID: model.ID{Kind: model.Cask, Name: "bar"}, Versions: []string{"2"}},
+		{ID: model.ID{Kind: model.Formula, Name: "barfoo"}, Versions: []string{"2"}},
 		{ID: model.ID{Kind: model.Tap, Name: "other/tools"}},
 	}}
 	return root, v, s
@@ -194,7 +198,7 @@ func TestMaltDatabase(t *testing.T) {
 	if err != nil || !out.Verified {
 		t.Fatalf("%+v %v", out, err)
 	}
-	if out.Packages[0].Requested == nil || !*out.Packages[0].Requested || out.Packages[0].DependenciesComplete {
+	if out.Packages[0].Requested == nil || !*out.Packages[0].Requested || !out.Packages[0].DependenciesComplete {
 		t.Fatal(out.Packages[0])
 	}
 	// An unregistered tap still qualifies a package from its own DB row.
@@ -234,6 +238,29 @@ func TestCancellation(t *testing.T) {
 	cancel()
 	out, err := v.Verify(ctx, s)
 	if !errors.Is(err, context.Canceled) || out.Verified {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+func TestMaltEdgesMustAgree(t *testing.T) {
+	_, v, s := maltFixture(t)
+	s.Packages[0].Dependencies = nil
+	out, err := v.Verify(context.Background(), s)
+	if err != nil || !out.Verified || out.Packages[0].DependenciesComplete || len(out.Packages[0].Dependencies) != 1 {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+func TestCaskReceiptDependencies(t *testing.T) {
+	root, v, s := brewFixture(t)
+	path := filepath.Join(root, "Caskroom", "bar", ".metadata", "INSTALL_RECEIPT.json")
+	put(t, path, `{"runtime_dependencies":{"formula":[{"full_name":"foo"}]},"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
+	out, err := v.Verify(context.Background(), s)
+	if err != nil || !out.Verified || !out.Packages[1].DependenciesComplete || !reflect.DeepEqual(out.Packages[1].Dependencies, []model.ID{{Kind: model.Formula, Name: "foo"}}) {
+		t.Fatalf("%+v %v", out, err)
+	}
+	put(t, path, `{"runtime_dependencies":{"formula":[{"full_name":"missing"}]},"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
+	out, err = v.Verify(context.Background(), s)
+	if err != nil || !out.Verified || out.Packages[1].DependenciesComplete {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
