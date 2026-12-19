@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"frmnt/internal/backend/mutate"
@@ -39,6 +40,7 @@ type Engine struct {
 	Inventory func(context.Context) (model.Snapshot, error)
 	Mutator   Mutator
 	CheckCask func(context.Context, model.ID) error
+	ResolveID func(context.Context, model.ID) (model.ID, error)
 	Now       func() time.Time
 }
 type Request struct {
@@ -282,13 +284,17 @@ func loadTarget(path string, allowMissing bool) (manifest.Document, bool, error)
 	d, err = manifest.Parse(nil)
 	return d, false, err
 }
-func (e Engine) prepare(s model.Snapshot, data state.Data, req Request) (before, after manifest.Document, exists bool, v desiredView, p plan.Plan, err error) {
+func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, req Request) (before, after manifest.Document, exists bool, v desiredView, p plan.Plan, err error) {
 	path := e.target(req)
 	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init" || req.AdoptAll)
 	if err != nil {
 		return
 	}
 	initial, err := e.desired(path, before, data)
+	if err != nil {
+		return before, after, exists, v, p, err
+	}
+	initial, err = e.canonicalView(ctx, s, initial)
 	if err != nil {
 		return before, after, exists, v, p, err
 	}
@@ -307,11 +313,28 @@ func (e Engine) prepare(s model.Snapshot, data state.Data, req Request) (before,
 			}
 		}
 	}
-	after, err = edit(before, req)
+	editReq := req
+	for _, entry := range before.Entries {
+		canonical, e2 := e.resolve(ctx, s, entry.ID)
+		if e2 != nil {
+			return before, after, exists, v, p, e2
+		}
+		if contains(req.Remove, canonical) && !contains(editReq.Remove, entry.ID) {
+			editReq.Remove = append(editReq.Remove, entry.ID)
+		}
+		if canonical != entry.ID && contains(editReq.Add, canonical) {
+			editReq.Add = without(editReq.Add, canonical)
+		}
+	}
+	after, err = edit(before, editReq)
 	if err != nil {
 		return
 	}
 	v, err = e.desired(path, after, data)
+	if err != nil {
+		return
+	}
+	v, err = e.canonicalView(ctx, s, v)
 	if err != nil {
 		return
 	}
@@ -332,7 +355,7 @@ func (e Engine) Preview(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	d = sharedProtection(d, other)
-	_, _, _, _, p, err := e.prepare(s, d, req)
+	_, _, _, _, p, err := e.prepare(ctx, s, d, req)
 	return Result{Plan: p, Snapshot: s}, err
 }
 
@@ -377,7 +400,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if req.Kind == "uninstall" || req.Kind == "exec-gc" {
 		req.uninstallScope = closure(s, req.Remove)
 	}
-	before, after, exists, v, p, err := e.prepare(s, data, req)
+	before, after, exists, v, p, err := e.prepare(ctx, s, data, req)
 	if err != nil {
 		return result, err
 	}
@@ -387,6 +410,10 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		return result, errors.New("native inventory must be independently verified before package changes")
 	}
 	oldView, err := e.desired(e.target(req), before, data)
+	if err != nil {
+		return result, err
+	}
+	oldView, err = e.canonicalView(ctx, s, oldView)
 	if err != nil {
 		return result, err
 	}
@@ -963,4 +990,53 @@ func sharedProtection(d, other state.Data) state.Data {
 		}
 	}
 	return d
+}
+
+func (e Engine) resolve(ctx context.Context, s model.Snapshot, id model.ID) (model.ID, error) {
+	if e.ResolveID == nil || has(s, id) || id.Kind != model.Formula && id.Kind != model.Cask || strings.Contains(id.Name, "/") {
+		return id, nil
+	}
+	return e.ResolveID(ctx, id)
+}
+func (e Engine) canonicalView(ctx context.Context, s model.Snapshot, v desiredView) (desiredView, error) {
+	entries := map[model.ID]manifest.Entry{}
+	var ids []model.ID
+	memo := map[model.ID]model.ID{}
+	resolve := func(id model.ID) (model.ID, error) {
+		if n, ok := memo[id]; ok {
+			return n, nil
+		}
+		n, err := e.resolve(ctx, s, id)
+		if err == nil {
+			memo[id] = n
+		}
+		return n, err
+	}
+	for _, id := range v.ids {
+		n, err := resolve(id)
+		if err != nil {
+			return v, err
+		}
+		ids = union(ids, []model.ID{n})
+		if entry, ok := v.entries[id]; ok {
+			if old, exists := entries[n]; exists && !reflect.DeepEqual(old.Options, entry.Options) {
+				return v, fmt.Errorf("conflicting alias declarations for %s", n.Name)
+			}
+			entries[n] = entry
+		}
+	}
+	for path, roots := range v.projectRoots {
+		var out []model.ID
+		for _, id := range roots {
+			n, err := resolve(id)
+			if err != nil {
+				return v, err
+			}
+			out = union(out, []model.ID{n})
+		}
+		v.projectRoots[path] = out
+	}
+	v.ids = ids
+	v.entries = entries
+	return v, nil
 }

@@ -207,14 +207,22 @@ func (e Engine) DesiredRoots(ctx context.Context) ([]model.ID, error) {
 	if err != nil {
 		return nil, err
 	}
-	return e.DesiredRootsWithData(d)
+	return e.DesiredRootsWithData(ctx, d)
 }
-func (e Engine) DesiredRootsWithData(d state.Data) ([]model.ID, error) {
+func (e Engine) DesiredRootsWithData(ctx context.Context, d state.Data) ([]model.ID, error) {
 	doc, err := manifest.Load(e.Config.Paths.Brewfile)
 	if err != nil {
 		return nil, err
 	}
 	v, err := e.desired(e.Config.Paths.Brewfile, doc, d)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := e.Observe(ctx)
+	if err != nil {
+		return nil, err
+	}
+	v, err = e.canonicalView(ctx, snapshot, v)
 	if err != nil {
 		return nil, err
 	}
@@ -227,12 +235,20 @@ func (e Engine) DesiredRootsWithData(d state.Data) ([]model.ID, error) {
 	})
 	return ids, nil
 }
-func (e Engine) DesiredServiceWithData(d state.Data, id model.ID) (string, error) {
+func (e Engine) DesiredServiceWithData(ctx context.Context, d state.Data, id model.ID) (string, error) {
 	doc, err := manifest.Load(e.Config.Paths.Brewfile)
 	if err != nil {
 		return "", err
 	}
 	v, err := e.desired(e.Config.Paths.Brewfile, doc, d)
+	if err != nil {
+		return "", err
+	}
+	snapshot, err := e.Observe(ctx)
+	if err != nil {
+		return "", err
+	}
+	v, err = e.canonicalView(ctx, snapshot, v)
 	if err != nil {
 		return "", err
 	}

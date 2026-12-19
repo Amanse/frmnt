@@ -262,6 +262,11 @@ func (a App) packageIDs(ctx context.Context, e reconcile.Engine, o options, inst
 			}
 			if len(matches) == 1 {
 				id = matches[0]
+			} else if id.Kind == model.Formula || id.Kind == model.Cask {
+				resolved, resolveErr := a.resolveNativeID(ctx, e.Config, id)
+				if resolveErr == nil {
+					id = resolved
+				}
 			}
 		}
 		if !installed {
@@ -591,6 +596,10 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			if err != nil {
 				return a.fail(err, 2)
 			}
+			id, err = a.resolveNativeID(ctx, cfg, id)
+			if err != nil {
+				return a.fail(err, 1)
+			}
 			if !containsID(roots, id) {
 				roots = append(roots, id)
 			}
@@ -764,7 +773,7 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			if id.Kind == model.Tap {
 				continue
 			}
-			current, err := e.DesiredRootsWithData(d)
+			current, err := e.DesiredRootsWithData(ctx, d)
 			if err != nil {
 				return err
 			}
@@ -805,7 +814,7 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			if !present {
 				return fmt.Errorf("upgraded package absent: %s", id.Name)
 			}
-			action, err := e.DesiredServiceWithData(d, id)
+			action, err := e.DesiredServiceWithData(ctx, d, id)
 			if err != nil {
 				return err
 			}

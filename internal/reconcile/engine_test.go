@@ -263,3 +263,28 @@ func TestEphemeralGCScope(t *testing.T) {
 		t.Fatal(f.calls)
 	}
 }
+func TestManualAliasResolvesWithoutChangingSource(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'python'\n")
+	canonical := formula("python@3")
+	f.snapshot.Packages = []model.Package{packageOf(canonical)}
+	e.ResolveID = func(_ context.Context, id model.ID) (model.ID, error) {
+		if id.Name == "python" {
+			return canonical, nil
+		}
+		return id, nil
+	}
+	if _, err := e.Run(ctx, Request{Kind: "apply"}); err != nil || len(f.calls) > 0 {
+		t.Fatalf("%v %v", err, f.calls)
+	}
+	b, _ := os.ReadFile(e.Config.Paths.Brewfile)
+	if string(b) != "brew 'python'\n" {
+		t.Fatal(string(b))
+	}
+	if _, err := e.Run(ctx, Request{Kind: "uninstall", Remove: []model.ID{canonical}}); err != nil {
+		t.Fatal(err)
+	}
+	if has(f.snapshot, canonical) || !reflect.DeepEqual(f.calls, []string{"remove python@3"}) {
+		t.Fatal(f.calls)
+	}
+}
