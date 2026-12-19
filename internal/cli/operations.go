@@ -566,6 +566,9 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	var roots []model.ID
 	req := reconcile.Request{Kind: "exec", Temporary: !o.Keep, AllowSource: o.AllowSource}
 	if o.Command == "run" || o.Command == "shell" {
+		if o.Ephemeral || o.Keep || o.Formulae != "" {
+			return a.fail(errors.New("project execution uses registered Brewfile roots; exec lifetime flags apply only to exec"), 2)
+		}
 		cwd, err := os.Getwd()
 		if err != nil {
 			return a.fail(err, 1)
@@ -581,10 +584,16 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		for _, r := range doc.Entries {
-			if r.ID.Kind == model.Formula {
-				roots = append(roots, r.ID)
-			}
+		snapshot, err := e.Observe(ctx)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		roots, err = a.projectFormulaRoots(ctx, cfg, snapshot, doc)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if len(roots) == 0 {
+			return a.fail(errors.New("registered project contains no formula execution roots"), 2)
 		}
 		req.Kind = "project"
 		req.File = p.Path
@@ -1145,4 +1154,32 @@ func (a App) nativeControl(ctx context.Context, cfg config.Config, e reconcile.E
 		return a.fail(err, 1)
 	}
 	return 0
+}
+
+func (a App) projectFormulaRoots(ctx context.Context, cfg config.Config, s model.Snapshot, doc manifest.Document) ([]model.ID, error) {
+	var roots []model.ID
+	for _, entry := range doc.Entries {
+		if entry.ID.Kind != model.Formula {
+			continue
+		}
+		id := entry.ID
+		present := false
+		for _, p := range s.Packages {
+			if p.ID == id {
+				present = true
+				break
+			}
+		}
+		if !present {
+			var err error
+			id, err = a.resolveNativeID(ctx, cfg, id)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if !containsID(roots, id) {
+			roots = append(roots, id)
+		}
+	}
+	return roots, nil
 }
