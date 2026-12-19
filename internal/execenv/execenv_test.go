@@ -3,10 +3,14 @@ package execenv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"frmnt/internal/model"
 )
@@ -121,5 +125,27 @@ func TestRetargetOptDoesNotChangeResolvedCommand(t *testing.T) {
 	}
 	if exe != filepath.Join(s.Prefix, "Cellar", "one", "1.0", "bin", "one") || strings.Contains(path, opt) {
 		t.Fatalf("unrestricted resolution: %s %s", exe, path)
+	}
+}
+
+func TestRunTrackedBackground(t *testing.T) {
+	var out bytes.Buffer
+	code, uncertain, err := RunTracked(context.Background(), "/bin/sh", "/bin", []string{"-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; exit 9"}, nil, &out, nil)
+	pid, parseErr := strconv.Atoi(strings.TrimSpace(out.String()))
+	if parseErr != nil {
+		t.Fatalf("missing child pid: %q %v", out.String(), err)
+	}
+	defer syscall.Kill(pid, syscall.SIGKILL)
+	if err != nil || code != 9 || !uncertain {
+		t.Fatalf("code=%d uncertain=%t err=%v", code, uncertain, err)
+	}
+}
+
+func TestRunTrackedCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, uncertain, err := RunTracked(ctx, "/bin/sh", "/bin", []string{"-c", "sleep 30 & wait"}, nil, nil, nil)
+	if !errors.Is(err, context.DeadlineExceeded) || !uncertain {
+		t.Fatalf("uncertain=%t err=%v", uncertain, err)
 	}
 }

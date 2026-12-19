@@ -3,6 +3,7 @@ package execenv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"frmnt/internal/model"
 )
@@ -207,13 +209,39 @@ func Resolve(s model.Snapshot, roots []model.ID, command string, ambientPath str
 	return "", "", fmt.Errorf("command not found: %s", command)
 }
 
-// Run executes a resolved command with an isolated PATH and forwards streams.
-// A terminated child returns its shell-compatible signal status.
+// Run executes a resolved command and forwards streams.
 func Run(ctx context.Context, executable, path string, args []string, in io.Reader, out, errOut io.Writer) (int, error) {
+	code, _, err := RunTracked(ctx, executable, path, args, in, out, errOut)
+	return code, err
+}
+
+// RunTracked reports whether descendants may remain after the child exits.
+// Noninteractive children get their own process group. Interactive commands
+// retain the foreground terminal group and are always considered uncertain.
+// A descendant can detach from the process group, so group checks cannot
+// establish that all descendants have exited.
+func RunTracked(ctx context.Context, executable, path string, args []string, in io.Reader, out, errOut io.Writer) (int, bool, error) {
 	if !filepath.IsAbs(executable) {
-		return 0, fmt.Errorf("absolute executable required")
+		return 0, false, fmt.Errorf("absolute executable required")
 	}
-	cmd := exec.CommandContext(ctx, executable, args...)
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	terminal := func(v any) bool {
+		f, ok := v.(*os.File)
+		if !ok {
+			return false
+		}
+		st, err := f.Stat()
+		return err == nil && st.Mode()&os.ModeCharDevice != 0
+	}
+	interactive := terminal(in) || terminal(out) || terminal(errOut)
+	cmd := exec.Command(executable, args...)
+	if !interactive {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+	// Bound waiting for inherited pipes held open by background children.
+	cmd.WaitDelay = 200 * time.Millisecond
 	cmd.Env = make([]string, 0, len(os.Environ())+1)
 	for _, entry := range os.Environ() {
 		if !strings.HasPrefix(entry, "PATH=") {
@@ -224,18 +252,44 @@ func Run(ctx context.Context, executable, path string, args []string, in io.Read
 	cmd.Stdin = in
 	cmd.Stdout = out
 	cmd.Stderr = errOut
-	err := cmd.Run()
-	if err == nil {
-		return 0, nil
+	if err := cmd.Start(); err != nil {
+		return 0, false, err
 	}
-	if ctx.Err() != nil {
-		return 0, ctx.Err()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		select {
+		case err = <-done:
+		default:
+			if interactive {
+				_ = cmd.Process.Kill()
+			} else {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			}
+			<-done
+			return 0, true, ctx.Err()
+		}
+	}
+	uncertain := interactive
+	if !interactive {
+		// ESRCH is the only result that establishes the group is absent.
+		probe := syscall.Kill(-cmd.Process.Pid, 0)
+		uncertain = probe != syscall.ESRCH
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return 0, true, err
+	}
+	if err == nil {
+		return 0, uncertain, nil
 	}
 	if exit, ok := err.(*exec.ExitError); ok {
 		if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			return 128 + int(status.Signal()), nil
+			return 128 + int(status.Signal()), uncertain, nil
 		}
-		return exit.ExitCode(), nil
+		return exit.ExitCode(), uncertain, nil
 	}
-	return 0, err
+	return 0, true, err
 }
