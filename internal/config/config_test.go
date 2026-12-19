@@ -1,0 +1,123 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"frmnt/internal/model"
+)
+
+func cleanEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{"XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "MALT_PREFIX"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("HOME", t.TempDir())
+}
+
+func TestDefaultsAndEnvironment(t *testing.T) {
+	cleanEnv(t)
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Backend != model.Malt || c.Malt.Prefix != "/opt/malt" || !c.Manage.Formulae || !c.Manage.Casks || !c.Manage.Taps || c.Manage.Go || c.Cache != (Cache{5, 10}) {
+		t.Fatalf("%+v", c)
+	}
+	if c.Paths.Brewfile != filepath.Join(c.Paths.Data, "Brewfile") {
+		t.Fatal(c.Paths)
+	}
+	t.Setenv("MALT_PREFIX", "/custom/malt")
+	t.Setenv("XDG_STATE_HOME", "/custom/state")
+	c, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Malt.Prefix != "/custom/malt" || c.Paths.State != "/custom/state/frmnt" {
+		t.Fatal(c)
+	}
+}
+
+func TestLoad(t *testing.T) {
+	cleanEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yml")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("backend: brew\nbrew:\n  prefix: /custom/brew\n  executable: /custom/brew/bin/brew\nmalt:\n  prefix: /custom/malt\n  executable: /custom/bin/malt\nMANAGE_CASKS: false\ncache:\n  warn_gib: 2\n  prompt_gib: 3\n")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Backend != model.Homebrew || c.Brew.Prefix != "/custom/brew" || c.Malt.Executable != "/custom/bin/malt" || c.Manage.Casks || !c.Manage.Formulae || c.Cache != (Cache{2, 3}) || c.Paths.Config != path {
+		t.Fatalf("%+v", c)
+	}
+	for _, tc := range []struct{ yaml, contains string }{
+		{"unknown: true", "field unknown"},
+		{"MANAGE_TYPO: true\n", "field MANAGE_TYPO"},
+		{"backend: other", "backend"},
+		{"malt:\n  prefix: relative", "absolute"},
+		{"brew:\n  executable: /opt/malt/bin/../brew", "absolute"},
+		{"cache:\n  warn_gib: -1", "threshold"},
+		{"cache:\n  prompt_gib: 2", "threshold"},
+		{"MANAGE_GO: true", "not yet supported"},
+		{"paths:\n  state: /same\n  data: /same", "distinct"},
+		{"backend: [", "decode"},
+		{"backend: malt\n---\nbackend: brew", "exactly one"},
+		{"backend: malt\nbackend: brew", "decode"},
+	} {
+		t.Run(tc.yaml, func(t *testing.T) {
+			write(tc.yaml)
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), tc.contains) {
+				t.Fatalf("got %v, want %q", err, tc.contains)
+			}
+		})
+	}
+}
+
+func TestInvalidEnvironmentAndMissingFile(t *testing.T) {
+	cleanEnv(t)
+	if _, err := Load(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("missing explicit config accepted")
+	}
+	if _, err := Load("relative"); err == nil {
+		t.Fatal("relative config accepted")
+	}
+	t.Setenv("MALT_PREFIX", "relative")
+	if _, err := Load(""); err == nil {
+		t.Fatal("relative prefix accepted")
+	}
+	t.Setenv("MALT_PREFIX", "")
+	t.Setenv("XDG_DATA_HOME", "relative")
+	if _, err := Load(""); err == nil {
+		t.Fatal("relative XDG accepted")
+	}
+}
+
+func TestDataPathDerivesBrewfile(t *testing.T) {
+	cleanEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte("paths:\n  data: /custom/data\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Paths.Brewfile != "/custom/data/Brewfile" {
+		t.Fatal(c.Paths)
+	}
+	if err := os.WriteFile(path, []byte("paths:\n  data: /custom/data\n  brewfile: /custom/other\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = Load(path)
+	if err != nil || c.Paths.Brewfile != "/custom/other" {
+		t.Fatalf("%+v %v", c, err)
+	}
+}
