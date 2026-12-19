@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"frmnt/internal/model"
@@ -108,6 +110,8 @@ func (v Verifier) Verify(ctx context.Context, snapshot model.Snapshot) (model.Sn
 			}
 			if p.ID.Kind == model.Formula {
 				e := evidence[p.ID]
+				observed := append([]model.ID(nil), p.Dependencies...)
+				wasComplete := p.DependenciesComplete
 				p.Dependencies = nil
 				p.DependenciesComplete = e.dependenciesKnown
 				deps := map[model.ID]bool{}
@@ -120,6 +124,23 @@ func (v Verifier) Verify(ctx context.Context, snapshot model.Snapshot) (model.Sn
 					if !deps[id] {
 						p.Dependencies = append(p.Dependencies, id)
 						deps[id] = true
+					}
+				}
+				if wasComplete {
+					actual := map[model.ID]bool{}
+					for _, id := range observed {
+						actual[id] = true
+					}
+					if len(actual) != len(deps) {
+						p.DependenciesComplete = false
+					}
+					for id := range actual {
+						if !deps[id] {
+							p.DependenciesComplete = false
+							if seen[id] {
+								p.Dependencies = append(p.Dependencies, id)
+							}
+						}
 					}
 				}
 				sort.Slice(p.Dependencies, func(i, j int) bool { return p.Dependencies[i].Name < p.Dependencies[j].Name })
@@ -157,6 +178,12 @@ func (v Verifier) Verify(ctx context.Context, snapshot model.Snapshot) (model.Sn
 			p := &out.Packages[i]
 			if p.ID.Kind != model.Tap {
 				p.Requested = evidence[p.ID].requested
+				nativePin := p.Pinned
+				physicalPin := evidence[p.ID].pinned
+				if physicalPin == nil || (nativePin != nil && *nativePin != *physicalPin) {
+					return fail(fmt.Errorf("Malt pin mismatch for %s", p.ID.Name))
+				}
+				p.Pinned = physicalPin
 			}
 			if p.ID.Kind == model.Formula {
 				e := evidence[p.ID]
@@ -262,6 +289,7 @@ func validID(id model.ID) bool {
 }
 
 type item struct {
+	pinned            *bool
 	versions          []string
 	requested         *bool
 	dependencies      []string
@@ -347,11 +375,18 @@ type depName struct {
 	FullName string `json:"full_name"`
 }
 type receipt struct {
-	Requested *bool           `json:"installed_on_request"`
-	Runtime   json.RawMessage `json:"runtime_dependencies"`
-	Source    struct {
-		Tap     string `json:"tap"`
-		Version string `json:"version"`
+	LoadedFromAPI bool            `json:"loaded_from_api"`
+	StoreSHA      string          `json:"store_sha256"`
+	Requested     *bool           `json:"installed_on_request"`
+	Runtime       json.RawMessage `json:"runtime_dependencies"`
+	Source        struct {
+		Tap      string `json:"tap"`
+		Vendor   string `json:"vendor"`
+		Version  string `json:"version"`
+		Versions struct {
+			Stable string `json:"stable"`
+			Head   string `json:"head"`
+		} `json:"versions"`
 	} `json:"source"`
 }
 
@@ -385,6 +420,9 @@ func brewEvidence(prefix string) (map[model.ID]item, error) {
 			var r receipt
 			if err = readJSON(filepath.Join(prefix, "Cellar", rack.Name(), keg.Name(), "INSTALL_RECEIPT.json"), &r); err != nil {
 				return nil, err
+			}
+			if !receiptVersionMatches(keg.Name(), r.Source.Versions.Stable, r.Source.Versions.Head) {
+				return nil, fmt.Errorf("formula receipt version mismatch for %s/%s", rack.Name(), keg.Name())
 			}
 			k, err := packageID(model.Formula, rack.Name(), r.Source.Tap)
 			if err != nil {
@@ -468,6 +506,13 @@ func brewEvidence(prefix string) (map[model.ID]item, error) {
 				var definition map[string]any
 				if err = readJSON(path, &definition); err != nil || definition == nil {
 					return nil, fmt.Errorf("missing or invalid cask definition %s", path)
+				}
+				if len(definition) == 0 {
+					if !r.LoadedFromAPI {
+						return nil, fmt.Errorf("empty cask definition without API receipt %s", path)
+					}
+				} else if token, ok := definition["token"].(string); !ok || token != c.Name() {
+					return nil, fmt.Errorf("cask definition identity mismatch %s", path)
 				}
 				count++
 			}
@@ -605,9 +650,12 @@ UNION ALL SELECT 'formula',name,version,tap,full_name,install_reason,pinned FROM
 UNION ALL SELECT 'cask',token,version,tap,NULL,NULL,pinned FROM casks
 UNION ALL SELECT 'tap',name,NULL,NULL,NULL,NULL,NULL FROM taps
 UNION ALL SELECT 'edge',d.dep_name,k.name,k.tap,k.full_name,d.dep_type,NULL FROM dependencies d JOIN kegs k ON k.id=d.keg_id
+UNION ALL SELECT 'kegpath',name,version,tap,cellar_path,CAST(revision AS TEXT),NULL FROM kegs
+UNION ALL SELECT 'caskpath',token,app_path,NULL,NULL,NULL,NULL FROM casks
+UNION ALL SELECT 'kegdigest',cellar_path,store_sha256,NULL,NULL,NULL,NULL FROM kegs
 UNION ALL SELECT 'orphan',CAST(d.keg_id AS TEXT),NULL,NULL,NULL,NULL,NULL FROM dependencies d LEFT JOIN kegs k ON k.id=d.keg_id WHERE k.id IS NULL;`
 
-func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model.ID]item, error) {
+func (v Verifier) maltEvidence(ctx context.Context, prefix, original string) (map[model.ID]item, error) {
 	dbdir := filepath.Join(prefix, "db")
 	entries, err := dirs(dbdir, true)
 	if err != nil {
@@ -644,10 +692,11 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 	header := make([]byte, 20)
 	_, err = f.Read(header)
 	f.Close()
-	if err != nil || string(header[:16]) != "SQLite format 3\x00" || header[18] != 1 || header[19] != 1 {
+	if err != nil || string(header[:16]) != "SQLite format 3\x00" || (header[18] != 1 && header[18] != 2) || header[19] != header[18] {
 		return nil, fmt.Errorf("unsupported Malt SQLite header or journal mode")
 	}
-	r, err := v.Runner.Run(ctx, model.Command{Executable: "/usr/bin/sqlite3", Args: []string{"-readonly", "-batch", "-bail", "-json", dbpath, maltSQL}})
+	uri := url.URL{Scheme: "file", Path: dbpath, RawQuery: "mode=ro&immutable=1"}
+	r, err := v.Runner.Run(ctx, model.Command{Executable: "/usr/bin/sqlite3", Args: []string{"-readonly", "-batch", "-bail", "-json", uri.String(), maltSQL}})
 	if err != nil {
 		return nil, fmt.Errorf("Malt read-only SQLite query: %w", err)
 	}
@@ -670,6 +719,11 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 	schema := false
 	integrity := false
 	result := map[model.ID]item{}
+	physical := map[string]bool{}
+	kegTaps := map[string]string{}
+	kegVersions := map[string]string{}
+	digests := map[string]string{}
+	caskPaths := map[string]*string{}
 	for _, row := range rows {
 		if row.Name == nil {
 			return nil, fmt.Errorf("null Malt inventory name")
@@ -702,6 +756,49 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 				return nil, fmt.Errorf("duplicate Malt tap")
 			}
 			result[id] = item{}
+		case "kegpath":
+			if !parts(name, 1) || row.Version == nil || row.FullName == nil || row.Reason == nil {
+				return nil, fmt.Errorf("invalid Malt keg path record")
+			}
+			revision, err := strconv.Atoi(*row.Reason)
+			if err != nil || revision < 0 || !safeVersion(*row.Version) {
+				return nil, fmt.Errorf("invalid Malt revision")
+			}
+			leaf := *row.Version
+			if revision > 0 {
+				leaf += "_" + strconv.Itoa(revision)
+			}
+			expected := filepath.Join(original, "Cellar", name, leaf)
+			if *row.FullName != expected {
+				return nil, fmt.Errorf("Malt cellar path mismatch for %s", name)
+			}
+			actual := filepath.Join(prefix, "Cellar", name, leaf)
+			resolved, err := realDir(actual)
+			if err != nil || resolved != actual {
+				return nil, fmt.Errorf("missing or linked Malt keg %s", actual)
+			}
+			if physical[actual] {
+				return nil, fmt.Errorf("duplicate Malt keg path %s", actual)
+			}
+			physical[actual] = true
+			if row.Tap == nil || !parts(*row.Tap, 2) {
+				return nil, fmt.Errorf("invalid Malt keg tap")
+			}
+			kegTaps[actual] = *row.Tap
+			kegVersions[actual] = *row.Version
+		case "kegdigest":
+			if row.Version == nil {
+				return nil, fmt.Errorf("missing Malt store digest")
+			}
+			if _, ok := digests[name]; ok {
+				return nil, fmt.Errorf("duplicate Malt keg digest")
+			}
+			digests[name] = *row.Version
+		case "caskpath":
+			if !parts(name, 1) {
+				return nil, fmt.Errorf("invalid Malt cask path record")
+			}
+			caskPaths[name] = row.Version
 		case "orphan":
 			return nil, fmt.Errorf("orphan Malt dependency")
 		case "edge":
@@ -734,7 +831,15 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 			if kind == model.Formula && (row.FullName == nil || (*row.FullName != name && *row.FullName != *row.Tap+"/"+name)) {
 				return nil, fmt.Errorf("conflicting Malt full name for %s", name)
 			}
+			if row.Pinned == nil || (*row.Pinned != 0 && *row.Pinned != 1) {
+				return nil, fmt.Errorf("invalid Malt pin for %s", name)
+			}
+			pin := *row.Pinned == 1
 			e := result[id]
+			if e.pinned != nil && *e.pinned != pin {
+				return nil, fmt.Errorf("conflicting Malt pins for %s", name)
+			}
+			e.pinned = &pin
 			for _, version := range e.versions {
 				if version == *row.Version {
 					return nil, fmt.Errorf("duplicate Malt version for %s", name)
@@ -766,6 +871,23 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 	if !integrity || !schema || !tables["schema_version"] || !tables["kegs"] || !tables["casks"] || !tables["taps"] || !tables["dependencies"] {
 		return nil, fmt.Errorf("incomplete Malt database schema")
 	}
+	for path := range physical {
+		originalPath := filepath.Join(original, strings.TrimPrefix(path, prefix+string(filepath.Separator)))
+		digest, ok := digests[originalPath]
+		if !ok {
+			return nil, fmt.Errorf("missing Malt keg digest %s", path)
+		}
+		var r receipt
+		if err := readJSON(filepath.Join(path, "INSTALL_RECEIPT.json"), &r); err != nil {
+			return nil, err
+		}
+		if r.Source.Vendor != "malt" || r.Source.Tap != kegTaps[path] || r.StoreSHA != digest || (r.Source.Versions.Stable != kegVersions[path] && r.Source.Versions.Stable != filepath.Base(path)) {
+			return nil, fmt.Errorf("Malt keg receipt identity mismatch %s", path)
+		}
+	}
+	if err := checkMaltPhysical(prefix, physical, caskPaths); err != nil {
+		return nil, err
+	}
 	for id, e := range result {
 		if id.Kind != model.Formula {
 			continue
@@ -780,4 +902,158 @@ func (v Verifier) maltEvidence(ctx context.Context, prefix, _ string) (map[model
 		}
 	}
 	return result, nil
+}
+
+// A receipt records the upstream version separately from the keg revision.
+func receiptVersionMatches(keg, stable, head string) bool {
+	for _, v := range []string{stable, head} {
+		if v == "" {
+			continue
+		}
+		if keg == v {
+			return true
+		}
+		if rest, ok := strings.CutPrefix(keg, v+"_"); ok && regexp.MustCompile(`^[1-9][0-9]*$`).MatchString(rest) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadMalt reads the installed inventory directly from the versioned database.
+// It never invokes Malt's listing commands, which may initialize or migrate the
+// database. An absent prefix or unsupported database is an error.
+func (v Verifier) ReadMalt(ctx context.Context, prefix string) (model.Snapshot, error) {
+	s := model.Snapshot{Backend: model.Malt, Prefix: prefix}
+	if err := ctx.Err(); err != nil {
+		return s, err
+	}
+	if v.Runner == nil {
+		return s, fmt.Errorf("missing native runner")
+	}
+	root, err := realDir(prefix)
+	if err != nil {
+		return s, fmt.Errorf("Malt prefix identity: %w", err)
+	}
+	exe, err := realExecutable(v.MaltExecutable)
+	if err != nil {
+		return s, err
+	}
+	if filepath.Base(exe) != "malt" {
+		return s, fmt.Errorf("unexpected Malt executable identity")
+	}
+	r, err := v.Runner.Run(ctx, model.Command{Executable: v.MaltExecutable, Args: []string{"--version"}, Env: map[string]string{"MALT_PREFIX": prefix}})
+	if err != nil {
+		return s, fmt.Errorf("Malt version query: %w", err)
+	}
+	if strings.TrimSpace(string(r.Stdout)) != "malt 0.25.9" {
+		return s, fmt.Errorf("unsupported Malt version")
+	}
+	evidence, err := v.maltEvidence(ctx, root, prefix)
+	if err != nil {
+		return s, err
+	}
+	for id, e := range evidence {
+		p := model.Package{ID: id, Versions: append([]string(nil), e.versions...), Requested: e.requested, Pinned: e.pinned}
+		sort.Strings(p.Versions)
+		switch id.Kind {
+		case model.Tap:
+			p.DependenciesComplete = true
+		case model.Formula:
+			p.DependenciesComplete = e.dependenciesKnown
+			seen := map[model.ID]bool{}
+			for _, name := range e.dependencies {
+				var matches []model.ID
+				for other := range evidence {
+					if other.Kind == model.Formula && (other.Name == name || other.Name[strings.LastIndex(other.Name, "/")+1:] == name) {
+						matches = append(matches, other)
+					}
+				}
+				if len(matches) != 1 {
+					p.DependenciesComplete = false
+					continue
+				}
+				if !seen[matches[0]] {
+					p.Dependencies = append(p.Dependencies, matches[0])
+					seen[matches[0]] = true
+				}
+			}
+			sort.Slice(p.Dependencies, func(i, j int) bool { return p.Dependencies[i].Name < p.Dependencies[j].Name })
+		case model.Cask:
+			s.Warnings = append(s.Warnings, "Unknown cask dependencies: "+id.Name)
+		}
+		if id.Kind == model.Formula && !p.DependenciesComplete {
+			s.Warnings = append(s.Warnings, "Incomplete formula dependencies: "+id.Name)
+		}
+		s.Packages = append(s.Packages, p)
+	}
+	sort.Slice(s.Packages, func(i, j int) bool {
+		a, b := s.Packages[i].ID, s.Packages[j].ID
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		return a.Name < b.Name
+	})
+	sort.Strings(s.Warnings)
+	s.Verified = true
+	return s, nil
+}
+
+// Malt's Caskroom is best effort. An application path can serve as physical
+// evidence when no Caskroom exists. Unknown or absent artifacts fail closed.
+func checkMaltPhysical(prefix string, expected map[string]bool, casks map[string]*string) error {
+	racks, err := dirs(filepath.Join(prefix, "Cellar"), true)
+	if err != nil {
+		return err
+	}
+	found := map[string]bool{}
+	for _, rack := range racks {
+		if !physicalDir(rack) || !parts(rack.Name(), 1) {
+			return fmt.Errorf("invalid Malt rack %s", rack.Name())
+		}
+		dir := filepath.Join(prefix, "Cellar", rack.Name())
+		versions, err := dirs(dir, false)
+		if err != nil {
+			return err
+		}
+		if len(versions) == 0 {
+			return fmt.Errorf("empty Malt rack %s", dir)
+		}
+		for _, version := range versions {
+			path := filepath.Join(dir, version.Name())
+			if !physicalDir(version) || !expected[path] {
+				return fmt.Errorf("unrecorded or linked Malt keg %s", path)
+			}
+			found[path] = true
+		}
+	}
+	if len(found) != len(expected) {
+		return fmt.Errorf("Malt keg inventory incomplete")
+	}
+	rooms, err := dirs(filepath.Join(prefix, "Caskroom"), true)
+	if err != nil {
+		return err
+	}
+	present := map[string]bool{}
+	for _, room := range rooms {
+		if !physicalDir(room) {
+			return fmt.Errorf("invalid Malt caskroom entry %s", room.Name())
+		}
+		if _, ok := casks[room.Name()]; !ok {
+			return fmt.Errorf("unrecorded Malt caskroom %s", room.Name())
+		}
+		present[room.Name()] = true
+	}
+	for name, app := range casks {
+		if present[name] {
+			continue
+		}
+		if app == nil || !filepath.IsAbs(*app) || filepath.Clean(*app) != *app {
+			return fmt.Errorf("no physical Malt cask evidence for %s", name)
+		}
+		if _, err := os.Stat(*app); err != nil {
+			return fmt.Errorf("missing Malt cask artifact for %s", name)
+		}
+	}
+	return nil
 }

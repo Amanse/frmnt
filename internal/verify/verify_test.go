@@ -3,6 +3,7 @@ package verify
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,8 +31,8 @@ func brewFixture(t *testing.T) (string, Verifier, model.Snapshot) {
 	root := t.TempDir()
 	brew := filepath.Join(root, "bin", "brew")
 	put(t, brew, "#!/bin/sh\n", 0755)
-	put(t, filepath.Join(root, "Cellar", "foo", "1.0", "INSTALL_RECEIPT.json"), `{"installed_on_request":true,"runtime_dependencies":[],"source":{"tap":"homebrew/core"}}`, 0644)
-	put(t, filepath.Join(root, "Caskroom", "bar", ".metadata", "INSTALL_RECEIPT.json"), `{"installed_on_request":false,"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
+	put(t, filepath.Join(root, "Cellar", "foo", "1.0", "INSTALL_RECEIPT.json"), `{"installed_on_request":true,"runtime_dependencies":[],"source":{"tap":"homebrew/core","versions":{"stable":"1.0"}}}`, 0644)
+	put(t, filepath.Join(root, "Caskroom", "bar", ".metadata", "INSTALL_RECEIPT.json"), `{"installed_on_request":false,"loaded_from_api":true,"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
 	put(t, filepath.Join(root, "Caskroom", "bar", ".metadata", "2.0,3", "stamp", "Casks", "bar.json"), `{}`, 0644)
 	put(t, filepath.Join(root, "Library", "Taps", "other", "homebrew-apps", ".git", "config"), "[remote \"origin\"]\n url = https://github.com/other/homebrew-apps.git\n", 0644)
 	v := Verifier{BrewExecutable: brew, Runner: runnerFunc(func(_ context.Context, c model.Command) (model.Result, error) {
@@ -161,15 +162,25 @@ func maltFixture(t *testing.T) (string, Verifier, model.Snapshot) {
 	}
 	sql := `CREATE TABLE schema_version(version INTEGER PRIMARY KEY);
  INSERT INTO schema_version VALUES(19);
- CREATE TABLE kegs(id INTEGER PRIMARY KEY,name TEXT,version TEXT,tap TEXT,full_name TEXT,install_reason TEXT,pinned INTEGER);
+ CREATE TABLE kegs(id INTEGER PRIMARY KEY,name TEXT,version TEXT,tap TEXT,full_name TEXT,install_reason TEXT,pinned INTEGER,revision INTEGER,cellar_path TEXT,store_sha256 TEXT);
  CREATE TABLE dependencies(keg_id INTEGER,dep_name TEXT,dep_type TEXT);
- CREATE TABLE casks(token TEXT,version TEXT,tap TEXT,pinned INTEGER);
+ CREATE TABLE casks(token TEXT,version TEXT,tap TEXT,pinned INTEGER,app_path TEXT);
  CREATE TABLE taps(name TEXT);
- INSERT INTO kegs VALUES(1,'foo','1','other/tools','other/tools/foo','direct',0);
- INSERT INTO kegs VALUES(2,'barfoo','2','homebrew/core','barfoo','dependency',0);
+ INSERT INTO kegs VALUES(1,'foo','1','other/tools','other/tools/foo','direct',0,0,'%s/Cellar/foo/1','abc');
+ INSERT INTO kegs VALUES(2,'barfoo','2','homebrew/core','barfoo','dependency',0,0,'%s/Cellar/barfoo/2','def');
  INSERT INTO dependencies VALUES(1,'barfoo','runtime');
- INSERT INTO casks VALUES('bar','2','homebrew/cask',0);
+ INSERT INTO casks VALUES('bar','2','homebrew/cask',0,'%s/Applications/bar.app');
  INSERT INTO taps VALUES('other/tools');`
+	sql = fmt.Sprintf(sql, root, root, root)
+	for _, r := range []struct{ path, tap, version, digest string }{{"Cellar/foo/1", "other/tools", "1", "abc"}, {"Cellar/barfoo/2", "homebrew/core", "2", "def"}} {
+		put(t, filepath.Join(root, r.path, "INSTALL_RECEIPT.json"), fmt.Sprintf(`{"source":{"vendor":"malt","tap":%q,"versions":{"stable":%q}},"store_sha256":%q}`, r.tap, r.version, r.digest), 0644)
+	}
+
+	for _, dir := range []string{"Cellar/foo/1", "Cellar/barfoo/2", "Applications/bar.app"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if b, err := exec.Command("/usr/bin/sqlite3", db, sql).CombinedOutput(); err != nil {
 		t.Fatalf("%s %v", b, err)
 	}
@@ -253,14 +264,67 @@ func TestMaltEdgesMustAgree(t *testing.T) {
 func TestCaskReceiptDependencies(t *testing.T) {
 	root, v, s := brewFixture(t)
 	path := filepath.Join(root, "Caskroom", "bar", ".metadata", "INSTALL_RECEIPT.json")
-	put(t, path, `{"runtime_dependencies":{"formula":[{"full_name":"foo"}]},"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
+	put(t, path, `{"loaded_from_api":true,"runtime_dependencies":{"formula":[{"full_name":"foo"}]},"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
 	out, err := v.Verify(context.Background(), s)
 	if err != nil || !out.Verified || !out.Packages[1].DependenciesComplete || !reflect.DeepEqual(out.Packages[1].Dependencies, []model.ID{{Kind: model.Formula, Name: "foo"}}) {
 		t.Fatalf("%+v %v", out, err)
 	}
-	put(t, path, `{"runtime_dependencies":{"formula":[{"full_name":"missing"}]},"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
+	put(t, path, `{"loaded_from_api":true,"runtime_dependencies":{"formula":[{"full_name":"missing"}]},"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
 	out, err = v.Verify(context.Background(), s)
 	if err != nil || !out.Verified || out.Packages[1].DependenciesComplete {
+		t.Fatalf("%+v %v", out, err)
+	}
+}
+
+func TestMaltPinsAndDirectRead(t *testing.T) {
+	root, v, s := maltFixture(t)
+	yes := true
+	s.Packages[0].Pinned = &yes
+	out, err := v.Verify(context.Background(), s)
+	if err != nil || out.Verified || !strings.Contains(out.Warnings[len(out.Warnings)-1], "pin mismatch") {
+		t.Fatalf("%+v %v", out, err)
+	}
+	// A checkpointed WAL-mode database has a version 2 header even after
+	// SQLite closes and removes its sidecars.
+	db := filepath.Join(root, "db", "malt.db")
+	if b, err := exec.Command("/usr/bin/sqlite3", db, "PRAGMA journal_mode=wal;").CombinedOutput(); err != nil {
+		t.Fatalf("%s %v", b, err)
+	}
+	direct, err := v.ReadMalt(context.Background(), root)
+	if err != nil || !direct.Verified || len(direct.Packages) != 4 {
+		t.Fatalf("%+v %v", direct, err)
+	}
+	for _, p := range direct.Packages {
+		if p.ID.Name == "other/tools/foo" && (p.Pinned == nil || *p.Pinned || !p.DependenciesComplete || len(p.Dependencies) != 1) {
+			t.Fatal(p)
+		}
+	}
+	if err := os.WriteFile(db+"-wal", []byte("unsafe"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = v.ReadMalt(context.Background(), root); err == nil {
+		t.Fatal("accepted active WAL")
+	}
+}
+func TestBrewReceiptIdentityAndEdges(t *testing.T) {
+	root, v, s := brewFixture(t)
+	path := filepath.Join(root, "Cellar", "foo", "1.0", "INSTALL_RECEIPT.json")
+	put(t, path, `{"source":{"tap":"homebrew/core","versions":{"stable":"9"}},"runtime_dependencies":[]}`, 0644)
+	out, err := v.Verify(context.Background(), s)
+	if err != nil || out.Verified {
+		t.Fatalf("%+v %v", out, err)
+	}
+	put(t, path, `{"source":{"tap":"homebrew/core","versions":{"stable":"1.0"}},"runtime_dependencies":[]}`, 0644)
+	s.Packages[0].DependenciesComplete = true
+	s.Packages[0].Dependencies = []model.ID{{Kind: model.Formula, Name: "missing"}}
+	out, err = v.Verify(context.Background(), s)
+	if err != nil || !out.Verified || out.Packages[0].DependenciesComplete {
+		t.Fatalf("%+v %v", out, err)
+	}
+	cask := filepath.Join(root, "Caskroom", "bar", ".metadata", "INSTALL_RECEIPT.json")
+	put(t, cask, `{"source":{"tap":"other/apps","version":"2.0,3"}}`, 0644)
+	out, err = v.Verify(context.Background(), s)
+	if err != nil || out.Verified {
 		t.Fatalf("%+v %v", out, err)
 	}
 }
