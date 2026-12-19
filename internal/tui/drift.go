@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"frmnt/internal/model"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type Choice struct {
@@ -256,7 +257,12 @@ func (m *Model) View() tea.View {
 	}
 	fmt.Fprintf(&b, "\n%d selected · %d shown\n", len(m.selection), len(filtered))
 	fmt.Fprintln(&b, dim.Render("↑/↓ navigate · Space select · / search · Ctrl+A all · Ctrl+D clear · Enter submit · Esc cancel"))
-	v := tea.NewView(b.String())
+	lines := strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n")
+	width := max(m.width, 1)
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, width, "…")
+	}
+	v := tea.NewView(strings.Join(lines, "\n"))
 	v.AltScreen = true
 	return v
 }

@@ -2,6 +2,8 @@ package tui
 
 import (
 	"frmnt/internal/model"
+	"github.com/charmbracelet/x/ansi"
+	"strings"
 	"testing"
 )
 
@@ -37,5 +39,16 @@ func TestCancelDoesNotReturnSelection(t *testing.T) {
 	r := m.Result()
 	if !r.Cancelled || len(r.Adopt) > 0 {
 		t.Fatal(r)
+	}
+}
+
+func TestNarrowTerminal(t *testing.T) {
+	m := New([]Choice{{ID: model.ID{Kind: model.Formula, Name: "example/long-tap/very-long-package-name"}, CanAdopt: true, Reason: "a long reason"}})
+	m.width = 24
+	m.height = 10
+	for _, line := range strings.Split(m.View().Content, "\n") {
+		if ansi.StringWidth(line) > 24 {
+			t.Fatalf("line wraps: %q", line)
+		}
 	}
 }
