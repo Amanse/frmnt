@@ -293,3 +293,112 @@ func sourceTap(id model.ID) (model.ID, bool) {
 	}
 	return model.ID{Kind: model.Tap, Name: parts[0] + "/" + parts[1]}, true
 }
+
+// Clear plans removal of every installed core package in a disposable
+// dedicated store, except packages protected by an active execution lease.
+// Pins, ownership, claims, drift policy and disabled kinds do not preserve
+// packages in a clearing store.
+func Clear(s model.Snapshot, protected []model.ID) (Plan, error) {
+	var out Plan
+	pkgs := map[model.ID]model.Package{}
+	for _, p := range s.Packages {
+		if !valid(p.ID) {
+			return out, fmt.Errorf("invalid installed ID: %+v", p.ID)
+		}
+		if _, ok := pkgs[p.ID]; ok {
+			return out, fmt.Errorf("duplicate installed ID: %+v", p.ID)
+		}
+		for _, d := range p.Dependencies {
+			if !valid(d) {
+				return out, fmt.Errorf("invalid dependency of %+v: %+v", p.ID, d)
+			}
+		}
+		pkgs[p.ID] = p
+	}
+	for _, id := range protected {
+		if !valid(id) {
+			return out, fmt.Errorf("invalid protected ID: %+v", id)
+		}
+	}
+	protect := map[model.ID]bool{}
+	for _, id := range protected {
+		protect[id] = true
+	}
+	// Protect the full known dependency closure of active leased roots.
+	queue := append([]model.ID(nil), protected...)
+	for len(queue) > 0 {
+		id := queue[0]
+		queue = queue[1:]
+		for _, dep := range pkgs[id].Dependencies {
+			if !protect[dep] {
+				protect[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+	candidates := map[model.ID]bool{}
+	for _, id := range ids(func() map[model.ID]bool {
+		m := map[model.ID]bool{}
+		for id := range pkgs {
+			m[id] = true
+		}
+		return m
+	}()) {
+		if protect[id] {
+			out.Retained = append(out.Retained, Action{id, "protected"})
+			continue
+		}
+		if id.Kind != model.Formula && id.Kind != model.Cask && id.Kind != model.Tap {
+			out.Retained = append(out.Retained, Action{id, "unsupported kind"})
+			continue
+		}
+		candidates[id] = true
+	}
+	// Dependents before dependencies using known edges; cycles and unknown
+	// edges fall back to a deterministic kind/name order so cleanup converges.
+	indegree := map[model.ID]int{}
+	edges := map[model.ID]map[model.ID]bool{}
+	for id := range candidates {
+		indegree[id] = 0
+	}
+	for id := range candidates {
+		ds := append([]model.ID(nil), pkgs[id].Dependencies...)
+		if tap, ok := sourceTap(id); ok {
+			ds = append(ds, tap)
+		}
+		edges[id] = map[model.ID]bool{}
+		for _, d := range ds {
+			if candidates[d] && !edges[id][d] {
+				edges[id][d] = true
+				indegree[d]++
+			}
+		}
+	}
+	for len(indegree) > 0 {
+		ready := map[model.ID]bool{}
+		for id, n := range indegree {
+			if n == 0 {
+				ready[id] = true
+			}
+		}
+		if len(ready) == 0 {
+			break
+		}
+		id := ids(ready)[0]
+		out.Remove = append(out.Remove, Action{id, "frmnt store cleanup"})
+		delete(indegree, id)
+		for d := range edges[id] {
+			indegree[d]--
+		}
+	}
+	if len(indegree) > 0 {
+		remaining := map[model.ID]bool{}
+		for id := range indegree {
+			remaining[id] = true
+		}
+		for _, id := range ids(remaining) {
+			out.Remove = append(out.Remove, Action{id, "frmnt store cleanup"})
+		}
+	}
+	return out, nil
+}

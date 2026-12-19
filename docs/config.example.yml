@@ -1,7 +1,8 @@
 # Copy to ~/.config/frmnt/config.yml and adjust literal values.
 backend: malt
-# ephemeral removes project tools after run/shell; malt/brew uses that separate store.
-project_store: ephemeral
+# frmnt uses the dedicated Homebrew-based store below for projects/exec/non-system tools.
+# ephemeral is the legacy temporary-in-system-store mode.
+project_store: frmnt
 brew:
   prefix: /opt/homebrew
   executable: /opt/homebrew/bin/brew
@@ -10,6 +11,7 @@ malt:
   # prefix: /opt/malt  # omitted: existing absolute MALT_PREFIX, then /opt/malt
 # paths:
 #   brewfile: /Users/your-account/Brewfile
+#   store: /Users/your-account/.local/share/frmnt/store
 MANAGE_FORMULAE: true
 MANAGE_CASKS: true
 MANAGE_TAPS: true

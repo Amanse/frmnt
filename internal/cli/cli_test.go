@@ -136,12 +136,16 @@ func TestProjectStoreSelectionAndAddedIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := App{}
-	_, separate, err := a.projectStoreConfig(cfg)
-	if err != nil || separate {
-		t.Fatalf("ephemeral default: %v %v", separate, err)
+	pc, separate, err := a.projectStoreConfig(cfg)
+	if err != nil || !separate || pc.Backend != model.Homebrew || pc.Brew.Prefix != cfg.Paths.Store || pc.Brew.Executable != filepath.Join(cfg.Paths.Store, "bin", "brew") || pc.Paths.Brewfile == cfg.Paths.Brewfile {
+		t.Fatalf("%+v %v %v", pc, separate, err)
+	}
+	cfg.ProjectStore = "ephemeral"
+	if _, separate, err := a.projectStoreConfig(cfg); err != nil || separate {
+		t.Fatalf("ephemeral: %v %v", separate, err)
 	}
 	cfg.ProjectStore = "malt"
-	pc, separate, err := a.projectStoreConfig(cfg)
+	pc, separate, err = a.projectStoreConfig(cfg)
 	if err != nil || !separate || pc.Backend != model.Malt || pc.Paths.Brewfile == cfg.Paths.Brewfile {
 		t.Fatalf("%+v %v %v", pc, separate, err)
 	}
@@ -159,11 +163,114 @@ func TestGCProjectsEphemeralIsActionable(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
 	t.Setenv("MALT_PREFIX", filepath.Join(dir, "malt"))
+	conf := filepath.Join(dir, "config", "frmnt")
+	if err := os.MkdirAll(conf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(conf, "config.yml"), []byte("backend: brew\nproject_store: ephemeral\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	var out, errOut bytes.Buffer
 	a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
 	if code := a.Run(context.Background(), []string{"gc", "--projects"}); code == 0 || !strings.Contains(errOut.String(), "ephemeral") {
 		t.Fatalf("code=%d %s", code, errOut.String())
 	}
+}
+
+func TestEnsureFrmntStoreBootstrap(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source-brew")
+	if err := os.MkdirAll(filepath.Join(src, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "Library", "Homebrew"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	script := []byte("#!/bin/bash\necho fixture\n")
+	if err := os.WriteFile(filepath.Join(src, "bin", "brew"), script, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "Library", "Homebrew", "brew.sh"), []byte("# fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Brew.Prefix = src
+	cfg.Brew.Executable = filepath.Join(src, "bin", "brew")
+	cfg.Paths.Data = filepath.Join(dir, "data")
+	cfg.Paths.Store = filepath.Join(cfg.Paths.Data, "store")
+	cfg.Paths.Brewfile = filepath.Join(cfg.Paths.Data, "Brewfile")
+	cfg.Paths.State = filepath.Join(dir, "state")
+	cfg.Paths.Config = filepath.Join(dir, "config.yml")
+	for i := 0; i < 2; i++ {
+		if err := ensureFrmntStore(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(cfg.Paths.Store, "bin", "brew"))
+	if err != nil || !bytes.Equal(got, script) {
+		t.Fatalf("%q %v", got, err)
+	}
+	info, err := os.Stat(filepath.Join(cfg.Paths.Store, "bin", "brew"))
+	if err != nil || info.Mode().Perm()&0111 == 0 {
+		t.Fatalf("%v %v", info, err)
+	}
+	link, err := os.Readlink(filepath.Join(cfg.Paths.Store, "Library", "Homebrew"))
+	srcResolved, _ := filepath.EvalSymlinks(src)
+	if err != nil || link != filepath.Join(srcResolved, "Library", "Homebrew") {
+		t.Fatalf("%q %v", link, err)
+	}
+	if !frmntStoreReady(cfg) {
+		t.Fatal("store not ready after bootstrap")
+	}
+}
+
+func TestStoreInitCommand(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "source-brew")
+	if err := os.MkdirAll(filepath.Join(src, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "Library", "Homebrew"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "bin", "brew"), []byte("#!/bin/bash\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "Library", "Homebrew", "brew.sh"), []byte("# fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	conf := filepath.Join(dir, "config", "frmnt")
+	if err := os.MkdirAll(conf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(conf, "config.yml")
+	content := "backend: brew\nbrew:\n  prefix: " + src + "\n  executable: " + filepath.Join(src, "bin", "brew") + "\n"
+	if err := os.WriteFile(configPath, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+	if code := a.Run(context.Background(), []string{"store", "init"}); code != 0 {
+		t.Fatalf("code=%d %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "frmnt store ready") || !frmntStoreReady(mustConfig(t, configPath)) {
+		t.Fatalf("%s", out.String())
+	}
+}
+
+func mustConfig(t *testing.T, path string) config.Config {
+	t.Helper()
+	c, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 func TestRenderSyncedHeadlineAndColor(t *testing.T) {

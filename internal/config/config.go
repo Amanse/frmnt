@@ -34,6 +34,7 @@ type Kinds struct {
 type Paths struct {
 	Data     string `yaml:"data"`
 	Brewfile string `yaml:"brewfile"`
+	Store    string `yaml:"store"`
 	State    string `yaml:"state"`
 	Config   string `yaml:"config"`
 }
@@ -92,9 +93,9 @@ func Defaults() (Config, error) {
 	c := Config{Backend: model.Malt,
 		Brew:   BackendConfig{Prefix: "/opt/homebrew", Executable: "/opt/homebrew/bin/brew"},
 		Malt:   BackendConfig{Prefix: prefix, Executable: "/opt/homebrew/bin/malt"},
-		Paths:  Paths{Data: data, Brewfile: filepath.Join(data, "Brewfile"), State: filepath.Join(state, "frmnt"), Config: filepath.Join(conf, "frmnt", "config.yml")},
+		Paths:  Paths{Data: data, Brewfile: filepath.Join(data, "Brewfile"), Store: filepath.Join(data, "store"), State: filepath.Join(state, "frmnt"), Config: filepath.Join(conf, "frmnt", "config.yml")},
 		Manage: Kinds{Formulae: true, Casks: true, Taps: true}, Cache: Cache{WarnGiB: 5, PromptGiB: 10},
-		ProjectStore: "ephemeral"}
+		ProjectStore: "frmnt"}
 	return c, nil
 }
 
@@ -144,6 +145,9 @@ func Load(path string) (Config, error) {
 	if !hasMappingKey(root, "paths", "brewfile") {
 		c.Paths.Brewfile = filepath.Join(c.Paths.Data, "Brewfile")
 	}
+	if !hasMappingKey(root, "paths", "store") {
+		c.Paths.Store = filepath.Join(c.Paths.Data, "store")
+	}
 	if c.Paths.Config != path {
 		return Config{}, fmt.Errorf("paths.config must match loaded config path")
 	}
@@ -155,7 +159,7 @@ func (c Config) Validate() error {
 	if c.Backend != model.Malt && c.Backend != model.Homebrew {
 		return fmt.Errorf("unsupported backend %q", c.Backend)
 	}
-	paths := map[string]string{"brew.prefix": c.Brew.Prefix, "brew.executable": c.Brew.Executable, "malt.prefix": c.Malt.Prefix, "malt.executable": c.Malt.Executable, "paths.data": c.Paths.Data, "paths.brewfile": c.Paths.Brewfile, "paths.state": c.Paths.State, "paths.config": c.Paths.Config}
+	paths := map[string]string{"brew.prefix": c.Brew.Prefix, "brew.executable": c.Brew.Executable, "malt.prefix": c.Malt.Prefix, "malt.executable": c.Malt.Executable, "paths.data": c.Paths.Data, "paths.brewfile": c.Paths.Brewfile, "paths.store": c.Paths.Store, "paths.state": c.Paths.State, "paths.config": c.Paths.Config}
 	for key, p := range paths {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsRune(p, '\x00') {
 			return fmt.Errorf("%s must be a clean absolute path", key)
@@ -170,11 +174,11 @@ func (c Config) Validate() error {
 	if c.Brew.Executable == c.Malt.Executable || c.Brew.Prefix == c.Malt.Prefix {
 		return fmt.Errorf("backend paths must be distinct")
 	}
-	p := []string{c.Paths.Data, c.Paths.Brewfile, c.Paths.State, c.Paths.Config}
+	p := []string{c.Paths.Data, c.Paths.Brewfile, c.Paths.Store, c.Paths.State, c.Paths.Config}
 	for i := range p {
 		for j := 0; j < i; j++ {
 			if p[i] == p[j] {
-				return fmt.Errorf("data, Brewfile, state and config paths must be distinct")
+				return fmt.Errorf("data, Brewfile, store, state and config paths must be distinct")
 			}
 		}
 	}
@@ -183,13 +187,13 @@ func (c Config) Validate() error {
 		return fmt.Errorf("cache thresholds must be nonnegative and prompt_gib must be at least warn_gib")
 	}
 	switch c.ProjectStore {
-	case "", "ephemeral":
+	case "", "frmnt", "ephemeral":
 	case "brew", "malt":
 		if model.Backend(c.ProjectStore) == c.Backend {
 			return fmt.Errorf("project_store %q must differ from the system backend", c.ProjectStore)
 		}
 	default:
-		return fmt.Errorf("project_store must be ephemeral, brew or malt")
+		return fmt.Errorf("project_store must be frmnt, ephemeral, brew or malt")
 	}
 	return nil
 }
@@ -209,7 +213,7 @@ var configSchema = schema{
 	"backend":         stringType,
 	"brew":            schema{"prefix": stringType, "executable": stringType},
 	"malt":            schema{"prefix": stringType, "executable": stringType},
-	"paths":           schema{"data": stringType, "brewfile": stringType, "state": stringType, "config": stringType},
+	"paths":           schema{"data": stringType, "brewfile": stringType, "store": stringType, "state": stringType, "config": stringType},
 	"cache":           schema{"warn_gib": intType, "prompt_gib": intType},
 	"project_store":   stringType,
 	"MANAGE_FORMULAE": boolType, "MANAGE_CASKS": boolType, "MANAGE_TAPS": boolType,

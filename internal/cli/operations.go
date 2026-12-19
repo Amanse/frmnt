@@ -58,7 +58,7 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			if separate {
 				cfg, e = pc, pe
 			} else if projectMutation(o.Command) {
-				return a.fail(errors.New("project_store is ephemeral; project manifests are not installed into the system store. Use frmnt run/shell, or configure project_store: malt|brew for a dedicated store"), 1)
+				return a.fail(errors.New("project_store is ephemeral; project manifests are not installed into the system store. Use frmnt run/shell, or configure project_store: frmnt for the dedicated store"), 1)
 			}
 		}
 	}
@@ -106,7 +106,11 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			if o.Command == "status" {
 				return a.status(ctx, cfg, e, o, r.Snapshot, &r.Plan, false)
 			}
-			return a.renderResult(o, cfg, r)
+			code := a.renderResult(o, cfg, r)
+			if code == 0 && o.DryRun && (o.Command == "gc" || o.Command == "cleanup" || o.Command == "autoremove") {
+				return a.gcStore(ctx, cfg, o)
+			}
+			return code
 		}
 		if o.Command == "cleanup" {
 			o.Cache = true
@@ -197,6 +201,11 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	if err != nil {
 		return a.fail(err, 1)
 	}
+	if o.Command == "gc" || o.Command == "cleanup" || o.Command == "autoremove" {
+		if code := a.gcStore(ctx, cfg, o); code != 0 {
+			return code
+		}
+	}
 	if o.Cache {
 		return a.cache(ctx, cfg, e, o)
 	}
@@ -232,7 +241,11 @@ func (a App) renderResult(o options, cfg config.Config, r reconcile.Result) int 
 	if o.File != "" {
 		manifest = o.File
 	}
-	return a.render(o, statusReport{Backend: cfg.Backend, Manifest: manifest, Inventory: r.Snapshot, Plan: &r.Plan})
+	store := ""
+	if cfg.Paths.Store != "" && cfg.Brew.Prefix == cfg.Paths.Store {
+		store = "frmnt"
+	}
+	return a.render(o, statusReport{Store: store, Backend: cfg.Backend, Manifest: manifest, Inventory: r.Snapshot, Plan: &r.Plan})
 }
 func (a App) writeJSON(v any) int {
 	enc := json.NewEncoder(a.Out)
@@ -640,39 +653,14 @@ func projectMutation(command string) bool {
 }
 
 func (a App) gcProjects(ctx context.Context, cfg config.Config, o options) int {
-	pc, pe, separate, err := a.makeProjectEngine(cfg)
+	_, _, separate, err := a.makeProjectEngine(cfg)
 	if err != nil {
 		return a.fail(err, 1)
 	}
 	if !separate {
 		return a.fail(errors.New("project_store is ephemeral; project tools are removed after run/shell. Use frmnt gc to collect legacy managed packages in the system store"), 1)
 	}
-	req := reconcile.Request{Kind: "gc", Clear: true, Prune: true}
-	if o.DryRun {
-		r, err := pe.Preview(ctx, req)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		return a.renderResult(o, pc, r)
-	}
-	req.Confirm = func(p plan.Plan) error {
-		st := newStyles(a.Err)
-		for _, v := range p.Remove {
-			fmt.Fprintf(a.Err, "%s %s %s %s\n", st.danger("Remove"), st.kind(v.ID.Kind), st.bold(v.ID.Name), st.dim("("+v.Reason+")"))
-		}
-		if o.Yes || a.confirm("Empty the project store and remove these packages?") {
-			return nil
-		}
-		return errors.New("project store cleanup declined")
-	}
-	runCtx, stopProgress := a.withProgress(ctx, o)
-	r, err := pe.Run(runCtx, req)
-	stopProgress()
-	a.renderResult(o, pc, r)
-	if err != nil {
-		return a.fail(err, 1)
-	}
-	return 0
+	return a.gcStore(ctx, cfg, o)
 }
 
 func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {

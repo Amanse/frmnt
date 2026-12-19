@@ -444,7 +444,7 @@ func TestActiveLeaseRetainsClearedStorePackages(t *testing.T) {
 	}
 }
 
-func TestRetainedLeaseSurvivesStaleProcessIdentity(t *testing.T) {
+func TestRetainedLeaseDoesNotBlockStoreClear(t *testing.T) {
 	ctx := context.Background()
 	e, f := fixture(t, "")
 	leased, drift := formula("leased"), formula("drift")
@@ -460,11 +460,34 @@ func TestRetainedLeaseSurvivesStaleProcessIdentity(t *testing.T) {
 	if _, err = e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }}); err != nil {
 		t.Fatal(err)
 	}
-	if !has(f.snapshot, leased) || has(f.snapshot, drift) {
-		t.Fatalf("retained lease lost: leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
+	if has(f.snapshot, leased) || has(f.snapshot, drift) {
+		t.Fatalf("store not cleared: leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
 	}
 	d, err := e.ReadState(ctx)
-	if err != nil || len(d.Leases) != 1 || !d.Leases[0].Retained {
-		t.Fatalf("%+v %v", d.Leases, err)
+	if err != nil || len(d.Leases) != 0 {
+		t.Fatalf("retained lease survived clear: %+v %v", d.Leases, err)
+	}
+}
+
+func TestClearIgnoresClaimsAndPins(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	pinned := formula("pinned")
+	p := packageOf(pinned)
+	pin := true
+	p.Pinned = &pin
+	f.snapshot.Packages = []model.Package{p}
+	// Add a claim directly to state for the same package.
+	if err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		return db.Update(ctx, s, func(d *state.Data) error {
+			d.Claims = []state.Claim{{ID: pinned, Expires: e.now().Add(time.Hour)}}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }})
+	if err != nil || has(f.snapshot, pinned) || len(r.Removed) != 1 {
+		t.Fatalf("%+v %v calls=%v", r, err, f.calls)
 	}
 }

@@ -135,3 +135,26 @@ func TestInvalidIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestClearRemovesEverythingIgnoringPins(t *testing.T) {
+	a, b, c := f("a"), f("b"), f("c")
+	pin := true
+	p := pkg(a, b)
+	p.Pinned = &pin
+	unknown := pkg(c)
+	unknown.Pinned = nil
+	p2, err := Clear(snapshot(p, pkg(b), unknown), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs(t, p2.Remove, a, b, c)
+	if len(p2.Retained) != 0 || len(p2.Blocked) != 0 {
+		t.Fatalf("%+v", p2)
+	}
+	p3, err := Clear(snapshot(p, pkg(b), unknown), []model.ID{b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs(t, p3.Remove, a, c)
+	checkIDs(t, p3.Retained, b)
+}

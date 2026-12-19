@@ -24,9 +24,11 @@ Default config path `~/.config/frmnt/config.yml` (XDG overrides supported). Keys
 
 ```yaml
 backend: malt
-# ephemeral: install project tools temporarily for run/shell, then remove newly added packages.
-# malt|brew: use that separate backend/prefix for project tools and temporary exec.
-project_store: ephemeral
+# frmnt: dedicated Homebrew-based store for projects, exec, and non-system tools (default).
+# ephemeral: old temporary-in-system-store mode.
+project_store: frmnt
+# paths:
+#   store: /Users/you/.local/share/frmnt/store
 MANAGE_FORMULAE: true
 MANAGE_CASKS: true
 MANAGE_TAPS: true
@@ -65,12 +67,13 @@ These commands may change package state when actually invoked. Begin with `--dry
 | `frmnt exec --formulae=jq,yq -- ./script.sh` | Run a command with selected installed keg paths |
 | `frmnt exec --ephemeral cowsay Hello` | Release the temporary claim and collect its verified unneeded closure when the session is proven inactive |
 | `frmnt exec --keep jq -- --version` | Promote the tool to the permanent Brewfile |
-| `frmnt gc` | Collect expired/unneeded managed roots |
-| `frmnt gc --cache` | Explicitly confirm native stale cache/version cleanup |
+| `frmnt gc` | Collect system managed orphans and always clear the frmnt project/exec store |
+| `frmnt gc --cache` | Clear the frmnt store and explicitly confirm native stale cache/version cleanup |
 | `frmnt project add /path/to/project` | Register its Brewfile and protect shared project roots |
 | `frmnt run -- command` / `frmnt shell` | Registered project execution environment |
 | `frmnt project move OLD NEW` / `frmnt project remove PATH` | Relocate or unregister project claims |
-| `frmnt gc --projects` | Empty the configured dedicated project store (active leases protected; explicit store only) |
+| `frmnt gc --projects` | Empty only the frmnt project/exec store |
+| `frmnt store status` / `frmnt store init` | Inspect or initialize the frmnt project/exec store |
 | `frmnt history` / `frmnt restore ID --dry-run` | Inspect journal and preview restoring previous desired bytes |
 | `frmnt leases` | Inspect active, retained, stale, or unknown execution protection |
 | `frmnt upgrade [NAME]`, `frmnt update` | Explicit package and metadata updates |
@@ -100,7 +103,7 @@ The first command creates only a frmnt-owned file in its dedicated data-director
 - Malt 0.25.9 does not persist cask dependency edges in its schema. Such uncertainty can block automatic removal until dependable evidence is available. Homebrew casks use recorded receipt dependencies when present.
 - If the other backend currently manages casks, frmnt conservatively blocks a cask install/removal/upgrade whose artifact disjointness cannot be established. This prevents deleting or replacing another backend's application. A single cask-management backend is the current reliable workflow.
 - Homebrew formula bottle availability is checked for the target and dependency recipes. An explicit `--allow-source` permits source builds. Native dependency fallback behavior and metadata races remain controlled by Homebrew.
-- Temporary environments share whichever native store they are assigned to. With `project_store: ephemeral` (the default), `frmnt run`/`shell` temporarily install missing project roots into the selected store with no-link semantics, then remove only newly added packages after a clean noninteractive exit. Project declarations are not added to the system Brewfile or treated as system desired state. For a physically separate project store, set `project_store` to the non-system backend (`malt` or `brew`) and use `frmnt gc --projects` to empty it when desired. Homebrew requests no-link installation for new temporary roots, while Malt can isolate dependency links but may link a requested root. Detached children can escape process groups. Interactive terminal commands are always conservatively treated as uncertain because the child shares the terminal foreground group and can spawn background descendants; frmnt reports `lease retained` (shown as `retained` by `frmnt leases`) and does not auto-clean those packages. Leases whose recorded non-retained process identity is confirmed dead are reaped automatically (shown as `stale` by `frmnt leases`); active leases only block package changes that overlap their protected package closure, so unrelated installs can proceed. After confirming an uncertain process is inactive, release its lease with `frmnt leases release TOKEN --yes`, then run `frmnt gc` to collect temporary packages if needed. Ordinary executions with a proven completed process group cache tools for seven days.
+- The default `project_store: frmnt` is a dedicated Homebrew-based store at `paths.store` (default `~/.local/share/frmnt/store`). frmnt initializes it with a private `bin/brew` entrypoint linked to the configured Homebrew library, so `frmnt run`/`shell`, `--project apply/install`, and non-`--keep` `exec`/`x` install project and temporary tools there without touching `/opt/homebrew` or the system Brewfile. `frmnt store status` inspects it and `frmnt store init` initializes it explicitly; project/exec initialize it on first use. `frmnt gc` always clears the disposable frmnt store (project declarations, claims, pins, and retained leases do not keep packages there) and also collects system managed orphans; `frmnt gc --projects` clears only the frmnt store. Store clearing asks for confirmation on a terminal; use `frmnt gc --yes` noninteractively. Packages needed again are reinstalled per project or exec. Ordinary exec/temporary tools cache in the frmnt store until `gc`. A live execution lease from a still-running process protects its package closure; interactive terminal commands are conservatively treated as uncertain because the child shares the terminal foreground group, so frmnt reports `lease retained` and a retained lease never blocks `gc` clearing the store. `--keep` remains the explicit promotion path into the system store. `project_store: ephemeral` preserves the old temporary-in-system-store behavior for compatibility. Detached children can escape process groups; after confirming an uncertain process is inactive, release its lease with `frmnt leases release TOKEN --yes` if desired. Ordinary executions with a proven completed process group cache tools for seven days.
 - Manifest history restores declarations and reconciles available versions. Homebrew does not provide exact version rollback as a general capability. Native application data is preserved by ordinary uninstall when supported by the cask; `frmnt zap --cask NAME` is an explicit, confirmed Homebrew-only request.
 - Optional ecosystems use their own native package manager semantics. The fixture-tested adapters need real integration coverage on an isolated machine with each enabled external tool. Some cask scripts, advanced Bundle options, dynamic Ruby, exact lockfiles, and broad version rollback are outside this release’s supported behavior.
 

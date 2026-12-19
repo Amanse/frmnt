@@ -14,6 +14,8 @@ This file tracks every implementation change made on this branch so the work can
 - `cfe8359` — Mark retained leases so they are not auto-reaped after uncertain executions, and name the interactive TTY retention reason.
 - `e87b296` — Reap stale execution leases and scope lease conflicts to protected package changes.
 
+- `760acd3` — Add dedicated frmnt store for projects, exec, and disposable non-system packages, with `frmnt gc` always clearing it.
+
 ## Implemented details
 
 ### 1. In-place adoption (`frmnt adopt`)
@@ -166,6 +168,26 @@ Tests added:
 
 - `internal/cli/lease_test.go` — `TestLeaseActiveTreatsRetainedAsActive`.
 - `internal/reconcile/engine_test.go` — `TestRetainedLeaseSurvivesStaleProcessIdentity` verifies retained lease survives stale process callback and retains cleared-store packages.
+
+
+### 9. Dedicated frmnt store for projects, exec, and non-system packages
+
+Files: `internal/config/config.go`, `internal/config/config_test.go`, `internal/cli/store.go`, `internal/cli/project_store.go`, `internal/cli/cli.go`, `internal/cli/operations.go`, `internal/cli/cli_test.go`, `internal/plan/plan.go`, `internal/plan/plan_test.go`, `internal/reconcile/engine.go`, `internal/reconcile/engine_test.go`, `README.md`, `docs/EXECUTION-PLAN.md`, `docs/config.example.yml`.
+
+- `project_store` now defaults to `frmnt` (legacy `ephemeral`, `brew`, `malt` still accepted). New `paths.store` config path defaults to `<paths.data>/store`; config validates it as an absolute distinct path.
+- The frmnt store is a dedicated Homebrew-based store prefix. `ensureFrmntStore` copies the configured source `bin/brew` script privately into `<store>/bin/brew` (so Homebrew resolves prefix/cellar to the store) and links `<store>/Library/Homebrew` to the source Homebrew library, with a separate empty `Library/Taps`. `frmnt store init|status` exposes it; project/exec operations auto-initialize it. Store engine uses Homebrew backend with `Brew.Prefix = paths.store`, `Brew.Executable = store/bin/brew`, `Paths.Brewfile = <data>/project-store.Brewfile`, native-only management kinds, and shared state DB with a distinct scope.
+- `frmnt run`/`shell`, `--project apply/install`, and non-`--keep` `exec`/`x` route to the frmnt store; system Homebrew/Brewfile remain untouched. `--keep` still targets/promotes into the system store. `--project status/plan` targets the store too.
+- `plan.Clear` builds a clear plan for all installed core packages, ignoring desired state, ownership, claims, pins, enabled-kind flags and retained leases; it orders removals using known dependency edges and falls back to deterministic order for cycles/unknown edges. `Engine.viewPlan` `Request.Clear` protects only active non-retained execution lease closures. After clearing protected packages, engine removes claims/leases referencing packages no longer installed.
+- `frmnt gc` (and cleanup/autoremove) always clears the dedicated project store in addition to system managed orphan collection; `frmnt gc --projects` clears only the frmnt store. `gc --dry-run` previews both system and frmnt store plans. Store clear honors confirmation/`--yes` and displays as `frmnt store` with `✓ frmnt store empty` when done. `gc --cache` also clears the frmnt store before cache cleanup.
+- `frmnt project`/system operations no longer expose `malt|brew` store messages for default path; existing ephemeral error guidance updated to mention `project_store: frmnt`.
+- Local setup: `~/.config/frmnt/config.yml` now includes `project_store: frmnt`; `frmnt store init` initialized `~/.local/share/frmnt/store` (bin/brew copy + Library symlink). Store is empty until project/exec/gc use.
+
+Tests added:
+
+- `internal/config/config_test.go` — default `project_store == frmnt`, paths.store derivation/override, store distinct path validation.
+- `internal/plan/plan_test.go` — `TestClearRemovesEverythingIgnoringPins` including active-protected closure.
+- `internal/reconcile/engine_test.go` — updated retained-lease clear expectation (`TestRetainedLeaseDoesNotBlockStoreClear`), `TestClearIgnoresClaimsAndPins`.
+- `internal/cli/cli_test.go` — updated default selection test, `TestEnsureFrmntStoreBootstrap`, `TestStoreInitCommand`, ephemeral config fixture.
 
 ### Verification performed
 

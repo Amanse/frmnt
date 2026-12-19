@@ -187,16 +187,17 @@ func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Requ
 		v.ids = append(v.ids, req.Add...)
 	}
 	if req.Clear {
-		// Clearing a dedicated store removes all installed enabled packages
-		// that are not protected by active leases, claims or explicit exemptions.
-		var all []model.ID
-		for _, pkg := range s.Packages {
-			if e.enabled()[pkg.ID.Kind] {
-				all = append(all, pkg.ID)
+		// A clearing store is disposable: ignore desired declarations, claims,
+		// pins and retained leases, protecting only packages leased by a live
+		// non-retained execution.
+		var active []model.ID
+		for _, l := range d.Leases {
+			if l.Retained {
+				continue
 			}
+			active = append(active, l.IDs...)
 		}
-		p, err := plan.Build(plan.Input{Snapshot: s, Desired: nil, Protected: protected, Managed: all, Enabled: e.enabled(), AllowDrift: true})
-		return p, err
+		return plan.Clear(s, active)
 	}
 	managed := d.Managed
 	if req.Kind == "uninstall" || req.Kind == "exec-gc" {
@@ -523,6 +524,9 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		if l.Token == req.OwnLease {
 			continue
 		}
+		if req.Clear && l.Retained {
+			continue
+		}
 		if conflicts := leasePlanConflicts(s, l, p, promotions); len(conflicts) > 0 {
 			names := make([]string, len(conflicts))
 			for i, id := range conflicts {
@@ -838,6 +842,38 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		result.Snapshot = s
 		result.Removed = append(result.Removed, a.ID)
 		progress.Emit(ctx, progress.Event{Action: "Removing", ID: a.ID, Index: removedCount, Total: removalTotal, Done: true})
+	}
+	if req.Clear {
+		present := map[model.ID]bool{}
+		for _, pkg := range s.Packages {
+			present[pkg.ID] = true
+		}
+		if err = db.Update(ctx, scope, func(d *state.Data) error {
+			var leases []state.Lease
+			for _, l := range d.Leases {
+				keep := false
+				for _, id := range l.IDs {
+					if present[id] {
+						keep = true
+						break
+					}
+				}
+				if keep {
+					leases = append(leases, l)
+				}
+			}
+			d.Leases = leases
+			var claims []state.Claim
+			for _, c := range d.Claims {
+				if present[c.ID] {
+					claims = append(claims, c)
+				}
+			}
+			d.Claims = claims
+			return nil
+		}); err != nil {
+			return result, err
+		}
 	}
 	result.Plan = p
 	result.Snapshot = s

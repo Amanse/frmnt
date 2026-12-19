@@ -26,7 +26,7 @@ func TestDefaultsAndEnvironment(t *testing.T) {
 	if c.Backend != model.Malt || c.Malt.Prefix != "/opt/malt" || !c.Manage.Formulae || !c.Manage.Casks || !c.Manage.Taps || c.Manage.Go || c.Cache != (Cache{5, 10}) {
 		t.Fatalf("%+v", c)
 	}
-	if c.Paths.Brewfile != filepath.Join(c.Paths.Data, "Brewfile") {
+	if c.Paths.Brewfile != filepath.Join(c.Paths.Data, "Brewfile") || c.Paths.Store != filepath.Join(c.Paths.Data, "store") {
 		t.Fatal(c.Paths)
 	}
 	t.Setenv("MALT_PREFIX", "/custom/malt")
@@ -109,14 +109,14 @@ func TestDataPathDerivesBrewfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Paths.Brewfile != "/custom/data/Brewfile" {
+	if c.Paths.Brewfile != "/custom/data/Brewfile" || c.Paths.Store != "/custom/data/store" {
 		t.Fatal(c.Paths)
 	}
-	if err := os.WriteFile(path, []byte("paths:\n  data: /custom/data\n  brewfile: /custom/other\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("paths:\n  data: /custom/data\n  brewfile: /custom/other\n  store: /custom/store\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	c, err = Load(path)
-	if err != nil || c.Paths.Brewfile != "/custom/other" {
+	if err != nil || c.Paths.Brewfile != "/custom/other" || c.Paths.Store != "/custom/store" {
 		t.Fatalf("%+v %v", c, err)
 	}
 }
@@ -145,7 +145,7 @@ func TestRejectMalformedYAMLTypes(t *testing.T) {
 func TestProjectStoreConfig(t *testing.T) {
 	cleanEnv(t)
 	c, err := Load("")
-	if err != nil || c.ProjectStore != "ephemeral" {
+	if err != nil || c.ProjectStore != "frmnt" {
 		t.Fatalf("%+v %v", c, err)
 	}
 	path := filepath.Join(t.TempDir(), "config.yml")
@@ -155,6 +155,14 @@ func TestProjectStoreConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	write("backend: brew\nproject_store: frmnt\n")
+	if c, err = Load(path); err != nil || c.ProjectStore != "frmnt" {
+		t.Fatalf("%+v %v", c, err)
+	}
+	write("backend: brew\nproject_store: ephemeral\n")
+	if c, err = Load(path); err != nil || c.ProjectStore != "ephemeral" {
+		t.Fatalf("%+v %v", c, err)
+	}
 	write("backend: brew\nproject_store: malt\n")
 	if c, err = Load(path); err != nil || c.ProjectStore != "malt" {
 		t.Fatalf("%+v %v", c, err)
@@ -163,6 +171,7 @@ func TestProjectStoreConfig(t *testing.T) {
 		{"backend: brew\nproject_store: brew\n", "must differ"},
 		{"backend: malt\nproject_store: malt\n", "must differ"},
 		{"backend: brew\nproject_store: other\n", "project_store"},
+		{"backend: brew\npaths:\n  data: /same\n  store: /same\n", "distinct"},
 	} {
 		write(tc.yaml)
 		if _, err := Load(path); err == nil || !strings.Contains(err.Error(), tc.contains) {

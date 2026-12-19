@@ -238,6 +238,9 @@ func (a App) Run(ctx context.Context, args []string) int {
 	if o.Command == "adopt" {
 		return a.adopt(ctx, cfg, o)
 	}
+	if o.Command == "store" {
+		return a.store(ctx, cfg, o)
+	}
 	engine, err := a.makeEngine(cfg)
 	if err != nil {
 		return a.fail(err, 1)
@@ -286,6 +289,7 @@ func enabledKinds(cfg config.Config) map[model.Kind]bool {
 }
 
 type statusReport struct {
+	Store           string          `json:"store,omitempty"`
 	Backend         model.Backend   `json:"backend"`
 	Manifest        string          `json:"manifest"`
 	ManifestMissing bool            `json:"manifest_missing,omitempty"`
@@ -313,7 +317,8 @@ func (a App) help() {
 		{"exec / x", "Run formula tools temporarily"},
 		{"run / shell", "Registered project environment"},
 		{"project", "Register/list/remove projects"},
-		{"gc", "Collect managed orphan packages"},
+		{"store [init|status]", "Inspect or initialize the frmnt project/exec store"},
+		{"gc", "Collect managed orphan packages and clear the frmnt store"},
 		{"upgrade / update", "Explicit package/metadata updates"},
 		{"shim", "Install/remove frmnt-owned shim"},
 		{"history", "View operation journal"},
@@ -350,6 +355,8 @@ func (a App) render(o options, report statusReport) int {
 	switch {
 	case report.ManifestMissing:
 		fmt.Fprintln(&b, st.warning("! Brewfile missing"))
+	case synced && report.Store != "":
+		fmt.Fprintln(&b, st.success("✓ frmnt store empty"))
 	case synced:
 		fmt.Fprintln(&b, st.success("✓ All in sync"))
 	case report.Plan != nil && planIsSynced(p) && !report.Inventory.Verified:
@@ -377,7 +384,11 @@ func (a App) render(o options, report statusReport) int {
 		}
 		fmt.Fprintln(&b, headline)
 	}
-	fmt.Fprintf(&b, "  %s %s %s\n", st.bold(string(report.Backend)), st.dim("•"), st.accent(report.Inventory.Prefix))
+	label := string(report.Backend)
+	if report.Store != "" {
+		label = "frmnt store"
+	}
+	fmt.Fprintf(&b, "  %s %s %s\n", st.bold(label), st.dim("•"), st.accent(report.Inventory.Prefix))
 	fmt.Fprintf(&b, "  %s %s\n", st.bold("Brewfile"), st.accent(report.Manifest))
 	counts := []string{st.bold(fmt.Sprint(len(report.Inventory.Packages))) + " installed entries"}
 	if report.Managed != nil {
