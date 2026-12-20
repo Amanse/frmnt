@@ -194,3 +194,52 @@ func TestClearRejectsMalformedInventory(t *testing.T) {
 		t.Fatal("invalid protection accepted")
 	}
 }
+
+func TestClearProtectsSourceTapsAndBlocksUnknownDependencies(t *testing.T) {
+	tapID := tap("owner/repo")
+	third := model.ID{Kind: model.Formula, Name: "owner/repo/tool"}
+	other := f("other")
+	// Protected qualified formula must retain its source tap.
+	p, err := Clear(snapshot(pkg(third), pkg(tapID), pkg(other)), []model.ID{third})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs(t, p.Remove, other)
+	checkIDs(t, p.Retained, third, tapID)
+
+	// Incomplete metadata for a protected package blocks uncertain removals.
+	incomplete := pkg(third)
+	incomplete.DependenciesComplete = false
+	p, err = Clear(snapshot(incomplete, pkg(tapID), pkg(other)), []model.ID{third})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Remove) != 0 {
+		t.Fatalf("uncertain removal scheduled: %+v", p.Remove)
+	}
+	checkIDs(t, p.Blocked, other)
+
+	// Incomplete metadata among removal candidates blocks all removals.
+	candidate := pkg(other)
+	candidate.DependenciesComplete = false
+	p, err = Clear(snapshot(candidate, pkg(f("second"))), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Remove) != 0 || len(p.Blocked) != 2 {
+		t.Fatalf("incomplete candidate plan: %+v", p)
+	}
+}
+
+func TestClearRetainsCasksInDisposableStore(t *testing.T) {
+	cask := model.ID{Kind: model.Cask, Name: "example/tools/app"}
+	p, err := Clear(snapshot(pkg(cask), pkg(f("kept"))), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkIDs(t, p.Remove, f("kept"))
+	checkIDs(t, p.Retained, cask)
+	if p.Retained[0].Reason != "cask unsupported in disposable store" {
+		t.Fatalf("reason: %+v", p.Retained)
+	}
+}

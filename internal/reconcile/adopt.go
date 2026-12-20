@@ -30,11 +30,38 @@ type Adoption struct {
 	Operation       string        `json:"operation,omitempty"`
 }
 
+type manifestSnapshot struct {
+	exists   bool
+	source   []byte
+	identity os.FileInfo
+}
+
 type adoptionDraft struct {
 	report        Adoption
 	before, after manifest.Document
 	exists        bool
 	identity      os.FileInfo
+	inputs        map[string]manifestSnapshot
+}
+
+func (d adoptionDraft) revalidate() error {
+	for path, snapshot := range d.inputs {
+		if !snapshot.exists {
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("manifest appeared during adoption: %s", path)
+			}
+			continue
+		}
+		fi, err := os.Stat(path)
+		if err != nil || snapshot.identity == nil || !os.SameFile(fi, snapshot.identity) {
+			return fmt.Errorf("manifest identity changed during adoption: %s", path)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(snapshot.source, b) {
+			return fmt.Errorf("manifest changed during adoption: %s", path)
+		}
+	}
+	return nil
 }
 
 // Adopt imports existing packages into the configured global manifest and
@@ -55,6 +82,8 @@ func (e Engine) Adopt(ctx context.Context, dryRun bool, trusted map[model.ID]boo
 		if err != nil {
 			return result, err
 		}
+		d.Leases = e.activeLeases(ctx, d.Leases)
+		other.Leases = e.activeLeases(ctx, other.Leases)
 		d = sharedProtection(d, other)
 		draft, err := e.adoptionDraft(ctx, s, d, trusted)
 		return draft.report, err
@@ -116,25 +145,20 @@ func (e Engine) Adopt(ctx context.Context, dryRun bool, trusted map[model.ID]boo
 	if !sameAdoptionInventory(s, current) {
 		return result, errors.New("inventory changed during adoption; retry")
 	}
-	if draft.exists {
-		fi, e2 := os.Stat(result.Manifest)
-		if e2 != nil || !os.SameFile(fi, draft.identity) {
-			return result, errors.New("Brewfile identity changed during adoption")
-		}
+	if err = draft.revalidate(); err != nil {
+		return result, err
 	}
-	if !draft.exists || !bytes.Equal(draft.before.Source, draft.after.Source) {
-		if err = os.MkdirAll(filepath.Dir(result.Manifest), 0700); err != nil {
-			return result, err
-		}
-		previous := draft.before.Source
-		if draft.exists && previous == nil {
-			previous = []byte{}
-		}
-		if err = manifest.Write(result.Manifest, previous, draft.after.Source); err != nil {
-			return result, err
-		}
-		result.ManifestChanged = true
+	if err = os.MkdirAll(filepath.Dir(result.Manifest), 0700); err != nil {
+		return result, err
 	}
+	previous := draft.before.Source
+	if draft.exists && previous == nil {
+		previous = []byte{}
+	}
+	if err = manifest.Write(result.Manifest, previous, draft.after.Source); err != nil {
+		return result, err
+	}
+	result.ManifestChanged = !draft.exists || !bytes.Equal(draft.before.Source, draft.after.Source)
 	op.Status = "manifest_committed"
 	if err = db.Record(ctx, scope, op); err != nil {
 		return result, err
@@ -147,7 +171,7 @@ func (e Engine) Adopt(ctx context.Context, dryRun bool, trusted map[model.ID]boo
 
 func (e Engine) adoptionDraft(ctx context.Context, s model.Snapshot, d state.Data, trusted map[model.ID]bool) (adoptionDraft, error) {
 	r := Adoption{Backend: s.Backend, Prefix: s.Prefix, Manifest: e.Config.Paths.Brewfile, Roots: []model.ID{}, Added: []model.ID{}, Managed: []model.ID{}, Protected: []model.ID{}}
-	draft := adoptionDraft{report: r}
+	draft := adoptionDraft{report: r, inputs: map[string]manifestSnapshot{}}
 	if !s.Verified {
 		return draft, errors.New("adoption requires independently verified installed inventory")
 	}
@@ -163,6 +187,9 @@ func (e Engine) adoptionDraft(ctx context.Context, s model.Snapshot, d state.Dat
 		if err != nil {
 			return draft, err
 		}
+		draft.inputs[r.Manifest] = manifestSnapshot{exists: true, source: append([]byte(nil), existing.Source...), identity: draft.identity}
+	} else {
+		draft.inputs[r.Manifest] = manifestSnapshot{exists: false}
 	}
 	enabled := e.enabled()
 	var packages []model.Package
@@ -204,12 +231,18 @@ func (e Engine) adoptionDraft(ctx context.Context, s model.Snapshot, d state.Dat
 		}
 		doc, err := manifest.Load(project.Path)
 		if errors.Is(err, os.ErrNotExist) {
+			draft.inputs[project.Path] = manifestSnapshot{exists: false}
 			protectedRoots = append(protectedRoots, project.Roots...)
 			continue
 		}
 		if err != nil {
 			return draft, fmt.Errorf("project %s: %w", project.Path, err)
 		}
+		projectInfo, statErr := os.Stat(project.Path)
+		if statErr != nil {
+			return draft, statErr
+		}
+		draft.inputs[project.Path] = manifestSnapshot{exists: true, source: append([]byte(nil), doc.Source...), identity: projectInfo}
 		for _, entry := range doc.Entries {
 			id, err := e.resolve(ctx, s, entry.ID)
 			if err != nil {

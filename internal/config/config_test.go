@@ -183,3 +183,27 @@ func TestProjectStoreConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveBackendValidatesCompleteConfigurationBeforeWriting(t *testing.T) {
+	cleanEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yml")
+	original := "backend: malt\nproject_store: brew\n"
+	if err := os.WriteFile(path, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckBackendSave(path, model.Homebrew); err == nil || !strings.Contains(err.Error(), "must differ") {
+		t.Fatalf("conflicting backend save accepted: %v", err)
+	}
+	if err := SaveBackend(path, model.Homebrew); err == nil {
+		t.Fatal("SaveBackend accepted invalid resulting config")
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != original {
+		t.Fatalf("invalid save modified config: %q", after)
+	}
+	// A legacy derived project configuration remains usable in memory.
+	c, err := Load(path)
+	if err != nil || c.Backend != model.Malt || c.ProjectStore != "brew" {
+		t.Fatalf("%+v %v", c, err)
+	}
+}

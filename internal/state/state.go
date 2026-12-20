@@ -40,6 +40,10 @@ type Lease struct {
 	// Retained marks a lease kept because background descendants could not be
 	// ruled out. It is never auto-reaped and requires explicit release.
 	Retained bool `json:",omitempty"`
+	// FormatVersion distinguishes current leases from legacy leases written
+	// before retained/uncertain lifetimes were tracked. Zero is treated as
+	// conservatively protected until explicit release.
+	FormatVersion int `json:",omitempty"`
 }
 type Project struct {
 	Path  string

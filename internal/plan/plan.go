@@ -295,9 +295,11 @@ func sourceTap(id model.ID) (model.ID, bool) {
 }
 
 // Clear plans removal of every installed core package in a disposable
-// dedicated store, except packages protected by an active execution lease.
+// dedicated store, except packages protected by an active execution lease and
+// packages whose dependency information cannot be established conservatively.
 // Pins, ownership, claims, drift policy and disabled kinds do not preserve
-// packages in a clearing store.
+// packages in a clearing store. Casks are never removed from a disposable
+// store because their shared system artifacts cannot be isolated.
 func Clear(s model.Snapshot, protected []model.ID) (Plan, error) {
 	var out Plan
 	pkgs := map[model.ID]model.Package{}
@@ -324,12 +326,30 @@ func Clear(s model.Snapshot, protected []model.ID) (Plan, error) {
 	for _, id := range protected {
 		protect[id] = true
 	}
-	// Protect the full known dependency closure of active leased roots.
+	// Protect the full known dependency closure (including source taps) of
+	// active leased roots. Incomplete metadata makes the closure uncertain.
+	unknown := false
 	queue := append([]model.ID(nil), protected...)
+	seen := map[model.ID]bool{}
 	for len(queue) > 0 {
 		id := queue[0]
 		queue = queue[1:]
-		for _, dep := range pkgs[id].Dependencies {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		p, ok := pkgs[id]
+		if !ok {
+			continue
+		}
+		if id.Kind != model.Tap && !p.DependenciesComplete {
+			unknown = true
+		}
+		deps := append([]model.ID(nil), p.Dependencies...)
+		if tap, ok := sourceTap(id); ok {
+			deps = append(deps, tap)
+		}
+		for _, dep := range deps {
 			if !protect[dep] {
 				protect[dep] = true
 				queue = append(queue, dep)
@@ -348,14 +368,40 @@ func Clear(s model.Snapshot, protected []model.ID) (Plan, error) {
 			out.Retained = append(out.Retained, Action{id, "protected"})
 			continue
 		}
-		if id.Kind != model.Formula && id.Kind != model.Cask && id.Kind != model.Tap {
+		if id.Kind == model.Cask {
+			out.Retained = append(out.Retained, Action{id, "cask unsupported in disposable store"})
+			continue
+		}
+		if id.Kind != model.Formula && id.Kind != model.Tap {
 			out.Retained = append(out.Retained, Action{id, "unsupported kind"})
 			continue
 		}
 		candidates[id] = true
 	}
-	// Dependents before dependencies using known edges; cycles and unknown
-	// edges fall back to a deterministic kind/name order so cleanup converges.
+	blocked := map[model.ID]string{}
+	if !s.Verified || unknown {
+		reason := "retained package dependencies unknown"
+		if !s.Verified {
+			reason = "inventory not independently verified"
+		}
+		for id := range candidates {
+			blocked[id] = reason
+			delete(candidates, id)
+		}
+	}
+	// Unknown edges among deletion candidates could hide ordering or retained
+	// dependencies if deletion fails. Keep the package and block all removals.
+	for id := range candidates {
+		if id.Kind != model.Tap && !pkgs[id].DependenciesComplete {
+			for d := range candidates {
+				blocked[d] = "candidate dependencies unknown"
+			}
+			candidates = map[model.ID]bool{}
+			break
+		}
+	}
+	// Dependents before dependencies using known edges; cycles fall back to a
+	// deterministic kind/name order so cleanup converges.
 	indegree := map[model.ID]int{}
 	edges := map[model.ID]map[model.ID]bool{}
 	for id := range candidates {
@@ -400,5 +446,17 @@ func Clear(s model.Snapshot, protected []model.ID) (Plan, error) {
 			out.Remove = append(out.Remove, Action{id, "frmnt store cleanup"})
 		}
 	}
+	for _, id := range blockedIDs(blocked) {
+		out.Blocked = append(out.Blocked, Action{id, blocked[id]})
+	}
 	return out, nil
+}
+
+func blockedIDs(m map[model.ID]string) []model.ID {
+	out := make([]model.ID, 0, len(m))
+	for id := range m {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
+	return out
 }

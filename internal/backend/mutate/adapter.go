@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -58,7 +59,7 @@ func (a Adapter) run(ctx context.Context, args ...string) ([]byte, error) {
 	var cmd model.Command
 	switch a.Config.Backend {
 	case model.Homebrew:
-		cmd = model.Command{Executable: a.Config.Brew.Executable, Args: args, Env: map[string]string{
+		env := map[string]string{
 			"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1",
 			"HOMEBREW_NO_AUTOREMOVE": "1", "HOMEBREW_NO_INSTALL_UPGRADE": "1",
 			// Empty overrides disable inherited Homebrew bypasses. These
@@ -68,7 +69,15 @@ func (a Adapter) run(ctx context.Context, args ...string) ([]byte, error) {
 			"HOMEBREW_NO_VERIFY_ATTESTATIONS":        "",
 			"HOMEBREW_NO_SANDBOX_CASK":               "",
 			"HOMEBREW_CASK_OPTS":                     "",
-		}}
+		}
+		if a.Config.StoreSourceBrewExecutable != "" {
+			// Homebrew derives HOMEBREW_USER_CONFIG_HOME from XDG_CONFIG_HOME
+			// first. Scope trust, services env and other user config to the
+			// disposable store instead of the user's shared Homebrew config.
+			env["XDG_CONFIG_HOME"] = filepath.Join(a.Config.Brew.Prefix, "config")
+			env["HOMEBREW_XDG_CONFIG_HOME"] = ""
+		}
+		cmd = model.Command{Executable: a.Config.Brew.Executable, Args: args, Env: env}
 	case model.Malt:
 		cmd = model.Command{Executable: a.Config.Malt.Executable, Args: args, Env: map[string]string{
 			"MALT_PREFIX": a.Config.Malt.Prefix, "MALT_BREW_PATH": a.Config.Brew.Executable,
@@ -297,6 +306,29 @@ func (a Adapter) Remove(ctx context.Context, id model.ID) error {
 		}
 	}
 	_, err := a.run(ctx, "uninstall", flag(id.Kind), name)
+	return err
+}
+
+// RemoveStore removes a formula from a disposable frmnt-owned store. It forces
+// removal of every installed keg and clears any pin without applying that
+// behavior to system stores.
+func (a Adapter) RemoveStore(ctx context.Context, id model.ID) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := validateID(id); err != nil {
+		return err
+	}
+	if id.Kind == model.Tap {
+		return a.Remove(ctx, id)
+	}
+	if id.Kind != model.Formula {
+		return fmt.Errorf("disposable store removal requires a formula")
+	}
+	if a.Config.StoreSourceBrewExecutable == "" {
+		return fmt.Errorf("forced store removal requires the dedicated frmnt store")
+	}
+	_, err := a.run(ctx, "uninstall", "--formula", "--force", id.Name)
 	return err
 }
 

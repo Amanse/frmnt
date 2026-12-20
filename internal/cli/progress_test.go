@@ -104,3 +104,25 @@ func TestWithProgressDisabledModesAndPlainOutput(t *testing.T) {
 		t.Fatalf("disabled progress wrote output: %q", errOut.String())
 	}
 }
+
+func TestProgressFrameRespectsNarrowTerminalWidthsAndCompletion(t *testing.T) {
+	st := styleSet{color: false}
+	id := model.ID{Kind: model.Formula, Name: "alpha"}
+	for _, width := range []int{1, 4, 5, 10, 19} {
+		lines := progressFrame("Installing", id, 1, 5, 0, false, "native output line", width, st)
+		for _, line := range lines {
+			if ansi.StringWidth(line) > width {
+				t.Fatalf("width %d line wraps (%d): %q", width, ansi.StringWidth(line), line)
+			}
+		}
+	}
+	// A completed item before the last package must not show 100%.
+	mid := progressFrame("Installing", id, 2, 5, 0, true, "", 80, st)
+	if strings.Contains(mid[1], "100%") {
+		t.Fatalf("mid-progress done reported 100%%: %q", mid[1])
+	}
+	last := progressFrame("Installing", id, 5, 5, 0, true, "", 80, st)
+	if !strings.Contains(last[1], "100%") {
+		t.Fatalf("final completion not 100%%: %q", last[1])
+	}
+}

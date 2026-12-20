@@ -275,7 +275,9 @@ func mustConfig(t *testing.T, path string) config.Config {
 
 func TestRenderSyncedHeadlineAndColor(t *testing.T) {
 	var out, errOut bytes.Buffer
+	resetColorEnv(t)
 	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm-256color")
 	t.Setenv("FORCE_COLOR", "1")
 	a := App{Out: &out, Err: &errOut}
 	report := statusReport{
@@ -383,6 +385,9 @@ func TestEnsureFrmntStoreRepairsAccidentalHomebrewClone(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(cfg.Paths.Store, "Library", "Homebrew", "cmd"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(cfg.Paths.Store, "Library", "Homebrew", "brew.sh"), []byte("# clone library\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(cfg.Paths.Store, ".git"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -414,12 +419,51 @@ func TestEnsureFrmntStoreRepairsAccidentalHomebrewClone(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cfg.Paths.Store, "Cellar", "kept", "1.0")); err != nil {
 		t.Fatalf("installed package lost: %v", err)
 	}
-	for _, stray := range []string{filepath.Join(cfg.Paths.Store, "docs"), filepath.Join(cfg.Paths.Store, "README.md"), filepath.Join(cfg.Paths.Store, "Library", "README.md")} {
-		if _, err := os.Stat(stray); !os.IsNotExist(err) {
-			t.Fatalf("clone artifact retained %s: %v", stray, err)
+	for _, preserved := range []string{filepath.Join(cfg.Paths.Store, "docs"), filepath.Join(cfg.Paths.Store, "README.md"), filepath.Join(cfg.Paths.Store, "Library", "README.md")} {
+		if _, err := os.Stat(preserved); err != nil {
+			t.Fatalf("unrelated data removed %s: %v", preserved, err)
 		}
 	}
 	if !frmntStoreReady(cfg) {
 		t.Fatal("repaired store not ready")
+	}
+}
+
+func TestAdoptRejectsUnsupportedScopeFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("MALT_PREFIX", filepath.Join(dir, "malt"))
+	for _, args := range [][]string{
+		{"adopt", "--projects"},
+		{"adopt", "--formulae=jq"},
+		{"adopt", "--name", "jq"},
+	} {
+		var out, errOut bytes.Buffer
+		a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+		if code := a.Run(context.Background(), args); code != 2 || !strings.Contains(errOut.String(), "adopt accepts") {
+			t.Fatalf("%v code=%d %s", args, code, errOut.String())
+		}
+	}
+}
+
+func TestBackendAbsentDistinguishesPartialInstallation(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Malt.Prefix = filepath.Join(dir, "malt")
+	cfg.Malt.Executable = filepath.Join(dir, "bin", "malt")
+	if !backendAbsent(cfg, model.Malt) {
+		t.Fatal("complete absence not detected")
+	}
+	if err := os.MkdirAll(cfg.Malt.Prefix, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if backendAbsent(cfg, model.Malt) {
+		t.Fatal("partially installed backend treated as absent")
 	}
 }

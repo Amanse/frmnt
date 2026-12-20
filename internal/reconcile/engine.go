@@ -51,6 +51,13 @@ type Engine struct {
 	// registered project manifests. Alternate manifests are trusted by the CLI
 	// after registry lookup, and system manifests are not desired there.
 	IsolatedProjectStore bool
+	// Prepare runs only for authorized mutations, after read-only previews,
+	// to provision or validate an execution store before state or package writes.
+	Prepare func(context.Context) error
+	// Dependencies returns the complete runtime dependency closure for a
+	// package that is not installed yet. Unknown metadata is reported with
+	// complete=false and conservatively blocks concurrent leased mutations.
+	Dependencies func(context.Context, model.ID) ([]model.ID, bool, error)
 }
 type Request struct {
 	Kind                                    string
@@ -64,6 +71,9 @@ type Request struct {
 	Zap                                     bool
 	Clear                                   bool
 	Confirm                                 func(plan.Plan) error
+	// TemporaryEntries carries declarative options and prerequisite taps for
+	// temporary project execution without editing the system manifest.
+	TemporaryEntries []manifest.Entry
 }
 type Result struct {
 	Plan            plan.Plan      `json:"plan"`
@@ -134,6 +144,18 @@ func (e Engine) desired(target string, doc manifest.Document, data state.Data) (
 	v := desiredView{entries: map[model.ID]manifest.Entry{}, files: map[string][]byte{}, identities: map[string]os.FileInfo{}, projectRoots: map[string][]model.ID{}}
 	origins := map[model.ID]string{}
 	add := func(path string, d manifest.Document) error {
+		if e.IsolatedProjectStore && e.Config.StoreSourceBrewExecutable != "" {
+			for _, entry := range d.Entries {
+				if entry.ID.Kind == model.Cask {
+					return fmt.Errorf("casks are not supported in the disposable frmnt store: %s", entry.ID.Name)
+				}
+				if action, err := serviceAction(entry); err != nil {
+					return err
+				} else if action != "" {
+					return fmt.Errorf("services are not supported in the disposable frmnt store: %s", entry.ID.Name)
+				}
+			}
+		}
 		v.files[path] = d.Source
 		fi, err := os.Stat(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -154,6 +176,25 @@ func (e Engine) desired(target string, doc manifest.Document, data state.Data) (
 		return v, err
 	}
 	v.projectRoots[target] = entryIDs(doc)
+	if !e.IsolatedProjectStore {
+		// Existing system-store projects remain protected during migration:
+		// their last-known roots are preserved even if a manifest is missing,
+		// without making those projects desired system installations.
+		for _, p := range data.Projects {
+			if p.Path == target || p.Path == e.Config.Paths.Brewfile {
+				continue
+			}
+			pd, err := manifest.Load(p.Path)
+			if errors.Is(err, os.ErrNotExist) {
+				v.projectRoots[p.Path] = append([]model.ID(nil), p.Roots...)
+				continue
+			}
+			if err != nil {
+				return v, fmt.Errorf("project manifest %s: %w", p.Path, err)
+			}
+			v.projectRoots[p.Path] = entryIDs(pd)
+		}
+	}
 	// A dedicated project store only manages the selected project manifest.
 	// The system store combines its global Brewfile with an explicit registered
 	// alternate manifest, but never silently treats every registered project as
@@ -186,15 +227,20 @@ func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Requ
 		protected = append(protected, req.Add...)
 		v.ids = append(v.ids, req.Add...)
 	}
-	if req.Clear {
-		// A clearing store is disposable: ignore desired declarations, claims,
-		// pins and retained leases, protecting only packages leased by a live
-		// non-retained execution.
-		var active []model.ID
-		for _, l := range d.Leases {
-			if l.Retained {
+	if !e.IsolatedProjectStore {
+		for path, roots := range v.projectRoots {
+			if path == e.target(req) {
 				continue
 			}
+			protected = append(protected, roots...)
+		}
+	}
+	if req.Clear {
+		// A clearing store is disposable: ignore desired declarations, claims
+		// and pins, but protect the package closure of every live, retained or
+		// legacy-ambiguous execution lease.
+		var active []model.ID
+		for _, l := range d.Leases {
 			active = append(active, l.IDs...)
 		}
 		return plan.Clear(s, active)
@@ -291,7 +337,7 @@ func loadTarget(path string, allowMissing bool) (manifest.Document, bool, error)
 }
 func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, req Request) (before, after manifest.Document, exists bool, v desiredView, p plan.Plan, err error) {
 	path := e.target(req)
-	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init" || req.AdoptAll || req.Clear)
+	before, exists, err = loadTarget(path, len(req.Add) > 0 || req.Kind == "init" || req.AdoptAll || req.Clear || (e.IsolatedProjectStore && req.Kind == "gc"))
 	if err != nil {
 		return
 	}
@@ -343,11 +389,18 @@ func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, 
 	if err != nil {
 		return
 	}
+	if req.Temporary && len(req.TemporaryEntries) > 0 {
+		for _, entry := range req.TemporaryEntries {
+			v.entries[entry.ID] = entry
+		}
+	}
 	p, err = e.viewPlan(s, v, data, req)
 	return
 }
 func (e Engine) leaseIsActive(ctx context.Context, lease state.Lease) bool {
-	if lease.Retained || e.LeaseActive == nil {
+	// Retained leases and legacy payloads whose lifetime cannot be established
+	// stay conservatively active until explicit release.
+	if lease.Retained || lease.FormatVersion == 0 || e.LeaseActive == nil {
 		return true
 	}
 	active, err := e.LeaseActive(ctx, lease)
@@ -384,6 +437,11 @@ func (e Engine) pruneStaleLeases(ctx context.Context, db *state.Store, scope sta
 }
 
 func (e Engine) withStateDb(ctx context.Context, prune bool, fn func(*state.Store, state.Scope) error) error {
+	if e.Prepare != nil {
+		if err := e.Prepare(ctx); err != nil {
+			return err
+		}
+	}
 	lock, err := e.lock(ctx)
 	if err != nil {
 		return err
@@ -429,6 +487,11 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	}
 	if req.Kind == "" {
 		req.Kind = "apply"
+	}
+	if e.Prepare != nil {
+		if err = e.Prepare(ctx); err != nil {
+			return result, err
+		}
 	}
 	lock, err := e.lock(ctx)
 	if err != nil {
@@ -520,14 +583,28 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			}
 		}
 	}
+	otherLeases := make([]state.Lease, 0, len(data.Leases))
 	for _, l := range data.Leases {
-		if l.Token == req.OwnLease {
-			continue
+		if l.Token != req.OwnLease {
+			otherLeases = append(otherLeases, l)
 		}
-		if req.Clear && l.Retained {
-			continue
+	}
+	var installDeps map[model.ID][]model.ID
+	if len(otherLeases) > 0 && len(p.Install) > 0 {
+		installDeps = map[model.ID][]model.ID{}
+		for _, a := range p.Install {
+			if e.Dependencies == nil {
+				return result, fmt.Errorf("active execution lease %s prevents package changes; cannot establish the dependency set for %s", otherLeases[0].Token, a.ID.Name)
+			}
+			deps, complete, depErr := e.Dependencies(ctx, a.ID)
+			if depErr != nil || !complete {
+				return result, fmt.Errorf("active execution lease %s prevents package changes; cannot establish the dependency set for %s", otherLeases[0].Token, a.ID.Name)
+			}
+			installDeps[a.ID] = deps
 		}
-		if conflicts := leasePlanConflicts(s, l, p, promotions); len(conflicts) > 0 {
+	}
+	for _, l := range otherLeases {
+		if conflicts := leasePlanConflicts(s, l, p, promotions, installDeps); len(conflicts) > 0 {
 			names := make([]string, len(conflicts))
 			for i, id := range conflicts {
 				names[i] = string(id.Kind) + " " + id.Name
@@ -580,7 +657,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if err = checkFiles(oldView); err != nil {
 		return result, err
 	}
-	if !req.Temporary && (!exists || !bytes.Equal(before.Source, after.Source)) {
+	if !req.Temporary && !req.Clear && !(req.Kind == "gc" && !exists) && (!exists || !bytes.Equal(before.Source, after.Source)) {
 		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return result, err
 		}
@@ -815,6 +892,14 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 				return result, errors.New("zap backend unavailable")
 			}
 			err = z.Zap(ctx, a.ID)
+		} else if req.Clear && e.Config.StoreSourceBrewExecutable != "" {
+			if remover, ok := e.Mutator.(interface {
+				RemoveStore(context.Context, model.ID) error
+			}); ok {
+				err = remover.RemoveStore(ctx, a.ID)
+			} else {
+				err = e.Mutator.Remove(ctx, a.ID)
+			}
 		} else {
 			err = e.Mutator.Remove(ctx, a.ID)
 		}
@@ -849,20 +934,9 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			present[pkg.ID] = true
 		}
 		if err = db.Update(ctx, scope, func(d *state.Data) error {
-			var leases []state.Lease
-			for _, l := range d.Leases {
-				keep := false
-				for _, id := range l.IDs {
-					if present[id] {
-						keep = true
-						break
-					}
-				}
-				if keep {
-					leases = append(leases, l)
-				}
-			}
-			d.Leases = leases
+			// Active/retained/legacy leases protect their IDs (including
+			// reservations not installed yet) and must survive store clearing.
+			_ = present
 			var claims []state.Claim
 			for _, c := range d.Claims {
 				if present[c.ID] {
@@ -950,7 +1024,7 @@ func without(a []model.ID, id model.ID) []model.ID {
 	}
 	return out
 }
-func leasePlanConflicts(s model.Snapshot, lease state.Lease, p plan.Plan, promotions []model.ID) []model.ID {
+func leasePlanConflicts(s model.Snapshot, lease state.Lease, p plan.Plan, promotions []model.ID, installDeps map[model.ID][]model.ID) []model.ID {
 	protected := map[model.ID]bool{}
 	for _, id := range lease.IDs {
 		protected[id] = true
@@ -968,6 +1042,9 @@ func leasePlanConflicts(s model.Snapshot, lease state.Lease, p plan.Plan, promot
 	}
 	for _, a := range p.Install {
 		add(a.ID)
+		for _, dep := range installDeps[a.ID] {
+			add(dep)
+		}
 	}
 	for _, a := range p.Remove {
 		add(a.ID)

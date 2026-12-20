@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"frmnt/internal/config"
@@ -76,20 +78,55 @@ type adoptionReport struct {
 	AutoSelected        bool `json:"auto_selected"`
 }
 
+func backendAbsent(cfg config.Config, backend model.Backend) bool {
+	var prefix, executable string
+	if backend == model.Homebrew {
+		prefix, executable = cfg.Brew.Prefix, cfg.Brew.Executable
+	} else {
+		prefix, executable = cfg.Malt.Prefix, cfg.Malt.Executable
+	}
+	_, prefixErr := os.Lstat(prefix)
+	_, exeErr := os.Lstat(executable)
+	return errors.Is(prefixErr, os.ErrNotExist) && errors.Is(exeErr, os.ErrNotExist)
+}
+
 func (a App) adopt(ctx context.Context, cfg config.Config, o options) int {
-	if len(o.Args) > 0 || o.File != "" || o.Project || o.Prune || o.Select || o.AdoptAll || o.Cache || o.Kind != "" || o.Ephemeral || o.Keep || o.AllowSource {
+	if len(o.Args) > 0 || o.File != "" || o.Project || o.Projects || o.Formulae != "" || o.Name != "" || o.Prune || o.Select || o.AdoptAll || o.Cache || o.Kind != "" || o.Ephemeral || o.Keep || o.AllowSource {
 		return a.fail(fmt.Errorf("adopt accepts --backend, --config, --dry-run and --json; it imports the configured global Brewfile"), 2)
 	}
 	auto := false
 	if o.Backend == "" {
 		selected, err := a.inventory(ctx, cfg)
 		if err != nil {
-			return a.fail(err, 1)
-		}
-		if selected.Verified && len(selected.Packages) == 0 {
+			if !backendAbsent(cfg, cfg.Backend) {
+				return a.fail(err, 1)
+			}
 			other := otherConfig(cfg)
-			candidate, err := a.inventory(ctx, other)
-			if err == nil && candidate.Verified && len(candidate.Packages) > 0 {
+			candidate, otherErr := a.inventory(ctx, other)
+			if otherErr != nil {
+				if backendAbsent(cfg, other.Backend) {
+					return a.fail(fmt.Errorf("selected %s backend is unavailable: %w", cfg.Backend, err), 1)
+				}
+				return a.fail(fmt.Errorf("selected %s backend is unavailable (%v); alternate %s could not be verified: %w", cfg.Backend, err, other.Backend, otherErr), 1)
+			}
+			if !candidate.Verified {
+				return a.fail(fmt.Errorf("%s inventory is not independently verified", other.Backend), 1)
+			}
+			if len(candidate.Packages) == 0 {
+				return a.fail(fmt.Errorf("selected %s backend is unavailable and %s has no installed packages: %w", cfg.Backend, other.Backend, err), 1)
+			}
+			cfg = other
+			auto = true
+		} else if selected.Verified && len(selected.Packages) == 0 {
+			other := otherConfig(cfg)
+			candidate, otherErr := a.inventory(ctx, other)
+			if otherErr != nil {
+				if !backendAbsent(cfg, other.Backend) {
+					return a.fail(fmt.Errorf("alternate %s backend could not be verified: %w", other.Backend, otherErr), 1)
+				}
+			} else if !candidate.Verified {
+				return a.fail(fmt.Errorf("%s inventory is not independently verified", other.Backend), 1)
+			} else if len(candidate.Packages) > 0 {
 				cfg = other
 				auto = true
 			}
@@ -102,6 +139,11 @@ func (a App) adopt(ctx context.Context, cfg config.Config, o options) int {
 	trusted, err := a.adoptionTrust(ctx, cfg)
 	if err != nil {
 		return a.fail(err, 1)
+	}
+	if !o.DryRun {
+		if err = config.CheckBackendSave(cfg.Paths.Config, cfg.Backend); err != nil {
+			return a.fail(fmt.Errorf("cannot record selected backend %s without leaving invalid configuration: %w", cfg.Backend, err), 1)
+		}
 	}
 	result, err := e.Adopt(ctx, o.DryRun, trusted)
 	if err != nil {

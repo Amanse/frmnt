@@ -9,6 +9,7 @@ import (
 
 	"frmnt/internal/manifest"
 	"frmnt/internal/model"
+	"frmnt/internal/state"
 )
 
 func TestAdoptInPlacePreservesRootsAndClaims(t *testing.T) {
@@ -92,5 +93,57 @@ func TestAdoptRejectsUnverifiedInventory(t *testing.T) {
 	}
 	if len(f.calls) != 0 {
 		t.Fatal(f.calls)
+	}
+}
+
+func TestAdoptRevalidatesUnchangedManifestBytes(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'jq'\n")
+	jq := formula("jq")
+	f.snapshot.Packages = []model.Package{packageOf(jq)}
+	base := e.Inventory
+	count := 0
+	e.Inventory = func(ctx context.Context) (model.Snapshot, error) {
+		count++
+		s, err := base(ctx)
+		if count == 2 {
+			// Same inode, new bytes removing the declaration during adoption.
+			if err := os.WriteFile(e.Config.Paths.Brewfile, []byte("# changed\n"), 0600); err != nil {
+				return s, err
+			}
+		}
+		return s, err
+	}
+	if _, err := e.Adopt(ctx, false, nil); err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("same-inode manifest edit accepted: %v", err)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Managed) != 0 {
+		t.Fatalf("ownership recorded after concurrent manifest edit: %+v %v", d, err)
+	}
+}
+
+func TestAdoptPreviewFiltersStaleLeasesLikeExecution(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	jq := formula("jq")
+	f.snapshot.Packages = []model.Package{packageOf(jq)}
+	if _, err := e.Reserve(ctx, []model.ID{jq}, 4242, "old-start"); err != nil {
+		t.Fatal(err)
+	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return false, nil }
+	preview, err := e.Adopt(ctx, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Protected) != 0 || len(preview.Managed) != 1 {
+		t.Fatalf("preview retained stale lease: %+v", preview)
+	}
+	actual, err := e.Adopt(ctx, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(actual.Protected) != 0 || len(actual.Managed) != 1 {
+		t.Fatalf("actual adoption mismatched preview: %+v", actual)
 	}
 }

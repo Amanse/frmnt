@@ -37,6 +37,7 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	if o.Projects {
 		return a.gcProjects(ctx, cfg, o)
 	}
+	systemCfg := cfg
 	if o.Project && o.Command != "project" {
 		cwd, err := os.Getwd()
 		if err != nil {
@@ -50,6 +51,9 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			return a.fail(err, 1)
 		}
 		o.File = p.Path
+		if o.Command == "gc" || o.Command == "cleanup" || o.Command == "autoremove" {
+			return a.gcProjects(ctx, systemCfg, o)
+		}
 		if o.Command != "run" && o.Command != "shell" {
 			pc, pe, separate, err := a.makeProjectEngine(cfg)
 			if err != nil {
@@ -61,6 +65,9 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 				return a.fail(errors.New("project_store is ephemeral; project manifests are not installed into the system store. Use frmnt run/shell, or configure project_store: frmnt for the dedicated store"), 1)
 			}
 		}
+	}
+	if o.JSON && !o.Project && (o.Command == "gc" || o.Command == "cleanup" || o.Command == "autoremove") {
+		return a.gcJSON(ctx, cfg, e, o)
 	}
 	req := reconcile.Request{Kind: o.Command, File: o.File, Prune: o.Prune, AdoptAll: o.AdoptAll, AllowSource: o.AllowSource}
 	if o.Project && e.IsolatedProjectStore && (o.Command == "apply" || o.Command == "install") {
@@ -174,7 +181,7 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	case "restore":
 		return a.restore(ctx, cfg, e, o)
 	case "leases":
-		return a.leases(ctx, e, o)
+		return a.leases(ctx, systemCfg, o)
 	default:
 		return a.fail(fmt.Errorf("unsupported command %q", o.Command), 2)
 	}
@@ -214,6 +221,97 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	}
 	return 0
 }
+
+type gcCacheJSON struct {
+	Cleaned bool `json:"cleaned"`
+}
+
+type gcJSONReport struct {
+	System *reconcile.Result `json:"system,omitempty"`
+	Store  *reconcile.Result `json:"store,omitempty"`
+	Cache  *gcCacheJSON      `json:"cache,omitempty"`
+	Errors map[string]string `json:"errors,omitempty"`
+}
+
+func (r *gcJSONReport) addError(scope string, err error) {
+	if r.Errors == nil {
+		r.Errors = map[string]string{}
+	}
+	r.Errors[scope] = err.Error()
+}
+
+// gcJSON emits one strict JSON document for multi-scope GC and its aliases,
+// with separate per-store plans/results and error state.
+func (a App) gcJSON(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	report := gcJSONReport{}
+	req := reconcile.Request{Kind: o.Command, File: o.File, Prune: o.Prune, AdoptAll: o.AdoptAll, AllowSource: o.AllowSource}
+	if !o.DryRun && o.Command == "cleanup" {
+		o.Cache = true
+		req.Kind = "gc"
+	}
+	if o.DryRun {
+		r, err := e.Preview(ctx, req)
+		if err != nil {
+			report.addError("system", err)
+		} else {
+			report.System = &r
+		}
+		_, sr, separate, err := a.projectStorePreview(ctx, cfg, o)
+		if err != nil {
+			report.addError("store", err)
+		} else if separate {
+			report.Store = &sr
+		}
+	} else {
+		if req.Prune {
+			req.Confirm = func(p plan.Plan) error {
+				st := newStyles(a.Err)
+				for _, v := range p.Remove {
+					fmt.Fprintf(a.Err, "%s %s %s %s\n", st.danger("Remove"), st.kind(v.ID.Kind), st.bold(v.ID.Name), st.dim("("+v.Reason+")"))
+				}
+				if o.Yes || a.confirm("Proceed with these removals?") {
+					return nil
+				}
+				return errors.New("drift removal declined")
+			}
+		}
+		runCtx, stopProgress := a.withProgress(ctx, o)
+		r, err := e.Run(runCtx, req)
+		stopProgress()
+		if err != nil {
+			report.addError("system", err)
+		} else {
+			report.System = &r
+			_, sr, separate, storeErr := a.projectStoreRun(ctx, cfg, o)
+			if storeErr != nil {
+				report.addError("store", storeErr)
+			} else if separate {
+				report.Store = &sr
+			}
+			if storeErr == nil && o.Cache {
+				if cacheErr := a.runCache(ctx, cfg, e, o); cacheErr != nil {
+					report.addError("cache", cacheErr)
+				} else {
+					report.Cache = &gcCacheJSON{Cleaned: true}
+				}
+			}
+		}
+	}
+	if code := a.writeJSON(report); code != 0 {
+		return code
+	}
+	if len(report.Errors) > 0 {
+		for _, scope := range []string{"system", "store", "cache"} {
+			if msg := report.Errors[scope]; msg != "" {
+				st := newStyles(a.Err)
+				fmt.Fprintln(a.Err, st.danger("frmnt:"), st.danger(scope+": "+msg))
+			}
+		}
+		return 1
+	}
+	return 0
+}
+
 func (a App) renderResult(o options, cfg config.Config, r reconcile.Result) int {
 	if o.JSON {
 		return a.writeJSON(r)
@@ -592,21 +690,75 @@ func (a App) history(ctx context.Context, e reconcile.Engine, o options) int {
 	}
 	return 0
 }
-func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
-	d, err := e.ReadState(ctx)
-	if err != nil {
+
+type leaseView struct {
+	Scope   string        `json:"scope"`
+	Backend model.Backend `json:"backend"`
+	Prefix  string        `json:"prefix"`
+	Status  string        `json:"status"`
+	state.Lease
+}
+
+type leaseScope struct {
+	label string
+	cfg   config.Config
+	scope state.Scope
+}
+
+func (a App) leases(ctx context.Context, base config.Config, o options) int {
+	var scopes []leaseScope
+	systemScope := reconcile.Engine{Config: base}.Scope()
+	scopes = append(scopes, leaseScope{label: "system", cfg: base, scope: systemScope})
+	if pc, separate, err := a.projectStoreConfig(base); err != nil {
 		return a.fail(err, 1)
+	} else if separate {
+		projectScope := reconcile.Engine{Config: pc}.Scope()
+		if projectScope != systemScope {
+			label := "project store"
+			if pc.StoreSourceBrewExecutable != "" || pc.ProjectStore == "" || pc.ProjectStore == "frmnt" {
+				label = "frmnt store"
+			}
+			scopes = append(scopes, leaseScope{label: label, cfg: pc, scope: projectScope})
+		}
 	}
-	st := newStyles(a.Out)
+	type scopedLease struct {
+		leaseScope
+		lease state.Lease
+	}
+	var all []scopedLease
+	for _, sc := range scopes {
+		e := reconcile.Engine{Config: sc.cfg}
+		d, err := state.LoadReadOnly(ctx, e.StatePath(), sc.scope)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		for _, l := range d.Leases {
+			all = append(all, scopedLease{leaseScope: sc, lease: l})
+		}
+	}
 	if len(o.Args) == 0 {
 		if o.JSON {
-			return a.writeJSON(d.Leases)
+			records := make([]leaseView, 0, len(all))
+			for _, item := range all {
+				status := "active"
+				if item.lease.Retained {
+					status = "retained"
+				} else if active, checkErr := a.leaseActive(ctx, item.lease); checkErr != nil {
+					status = "unknown"
+				} else if !active {
+					status = "stale"
+				}
+				records = append(records, leaseView{Scope: item.label, Backend: item.scope.Backend, Prefix: item.scope.Prefix, Status: status, Lease: item.lease})
+			}
+			return a.writeJSON(records)
 		}
-		if len(d.Leases) == 0 {
+		st := newStyles(a.Out)
+		if len(all) == 0 {
 			fmt.Fprintln(a.Out, st.dim("No active execution leases"))
 			return 0
 		}
-		for _, l := range d.Leases {
+		for _, item := range all {
+			l := item.lease
 			ids := make([]string, len(l.IDs))
 			for i, id := range l.IDs {
 				ids[i] = string(id.Kind) + " " + id.Name
@@ -619,25 +771,36 @@ func (a App) leases(ctx context.Context, e reconcile.Engine, o options) int {
 			} else if !active {
 				status = st.warning("stale")
 			}
-			fmt.Fprintf(a.Out, "%s  %s  %s  %s\n", st.title(l.Token), status, st.dim(fmt.Sprintf("pid=%d", l.PID)), st.bold(strings.Join(ids, ", ")))
+			fmt.Fprintf(a.Out, "%s  %s  %s  %s  %s\n", st.title(l.Token), status, st.dim(item.label), st.dim(fmt.Sprintf("pid=%d", l.PID)), st.bold(strings.Join(ids, ", ")))
 		}
 		return 0
 	}
 	if len(o.Args) != 2 || o.Args[0] != "release" || !o.Yes {
 		return a.fail(errors.New("leases release TOKEN --yes requires you to verify the process is inactive"), 2)
 	}
-	if o.DryRun {
-		fmt.Fprintln(a.Out, st.warning("Would release lease"), st.title(o.Args[1]))
-		return 0
-	}
-	for _, l := range d.Leases {
-		if l.Token == o.Args[1] {
-			r, err := a.Runner.Run(ctx, model.Command{Executable: "/bin/ps", Args: []string{"-p", fmt.Sprint(l.PID), "-o", "lstart="}})
-			if err == nil && strings.TrimSpace(string(r.Stdout)) == l.ProcessStart {
-				return a.fail(errors.New("lease owner is still running"), 1)
-			}
+	var found *scopedLease
+	for i := range all {
+		if all[i].lease.Token == o.Args[1] {
+			found = &all[i]
+			break
 		}
 	}
+	if found == nil {
+		return a.fail(fmt.Errorf("lease not found: %s", o.Args[1]), 1)
+	}
+	st := newStyles(a.Out)
+	if o.DryRun {
+		fmt.Fprintln(a.Out, st.warning("Would release lease"), st.title(o.Args[1]), st.dim("("+found.label+")"))
+		return 0
+	}
+	running, err := a.leaseProcessRunning(ctx, found.lease)
+	if err != nil {
+		return a.fail(fmt.Errorf("cannot verify lease owner: %w", err), 1)
+	}
+	if running {
+		return a.fail(errors.New("lease owner is still running or process status is uncertain"), 1)
+	}
+	e := reconcile.Engine{Config: found.cfg}
 	if err := e.Release(ctx, o.Args[1], nil); err != nil {
 		return a.fail(err, 1)
 	}
@@ -678,6 +841,7 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	command, args := o.Args[0], o.Args[1:]
 	explicit := o.Formulae != ""
 	var roots []model.ID
+	var leaseRoots []model.ID
 	req := reconcile.Request{Kind: "exec", Temporary: !o.Keep, AllowSource: o.AllowSource}
 	ephemeralProject := false
 	var beforeObserved model.Snapshot
@@ -712,7 +876,9 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		roots, err = a.projectFormulaRoots(ctx, activeCfg, snapshot, doc)
+		var projectEntries []manifest.Entry
+		var installRoots []model.ID
+		roots, projectEntries, installRoots, err = a.projectExecutionManifest(ctx, activeCfg, snapshot, doc)
 		if err != nil {
 			return a.fail(err, 1)
 		}
@@ -729,10 +895,12 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			req.Kind = "exec"
 			req.File = ""
 			req.Temporary = true
-			req.Add = roots
+			req.Add = installRoots
+			req.TemporaryEntries = projectEntries
 			req.AllowSource = o.AllowSource
 			ephemeralProject = true
 			beforeObserved = snapshot
+			leaseRoots = installRoots
 		}
 	} else if explicit {
 		if (o.Command == "exec" || o.Command == "x") && !o.Keep {
@@ -803,7 +971,10 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	if err != nil || strings.TrimSpace(string(start.Stdout)) == "" {
 		return a.fail(errors.New("cannot establish execution process identity"), 1)
 	}
-	lease, err := e.Reserve(ctx, roots, os.Getpid(), strings.TrimSpace(string(start.Stdout)))
+	if len(leaseRoots) == 0 {
+		leaseRoots = roots
+	}
+	lease, err := e.ReserveRetained(ctx, leaseRoots, os.Getpid(), strings.TrimSpace(string(start.Stdout)))
 	if err != nil {
 		return a.fail(err, 1)
 	}
@@ -920,22 +1091,55 @@ func (a App) providerCandidates(ctx context.Context, cfg config.Config, e reconc
 		sort.Slice(installed, func(i, j int) bool { return installed[i].ID.Name < installed[j].ID.Name })
 		return installed, nil
 	}
-	// Provider discovery is global Homebrew metadata. Use the configured
-	// source Homebrew when this engine targets the derived frmnt store so
-	// which-formula never triggers an update/clone inside the disposable store.
+	// Provider discovery uses Homebrew's shared metadata cache read-only. The
+	// native `which-formula` helper invokes `brew update --auto-update` when
+	// the cache is missing or stale, so never call it from a preview path.
 	brewExecutable := cfg.Brew.Executable
 	if cfg.StoreSourceBrewExecutable != "" {
 		brewExecutable = cfg.StoreSourceBrewExecutable
 	}
-	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"which-formula", cmd}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
+	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"--cache"}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
 	if err != nil {
 		return nil, fmt.Errorf("provider discovery unavailable; use --formulae: %w", err)
 	}
+	cacheRoot := strings.TrimSpace(string(r.Stdout))
+	if !filepath.IsAbs(cacheRoot) {
+		return nil, fmt.Errorf("provider discovery returned an invalid cache path; use --formulae")
+	}
+	metadata, err := os.ReadFile(filepath.Join(cacheRoot, "api", "internal", "executables.txt"))
+	if err != nil {
+		return nil, fmt.Errorf("provider metadata unavailable; use --formulae or refresh Homebrew metadata explicitly: %w", err)
+	}
 	var found []providerCandidate
-	for _, name := range strings.Fields(string(r.Stdout)) {
-		id, e := model.Canonical(model.ID{Kind: model.Formula, Name: name})
+	for _, line := range strings.Split(string(metadata), "\n") {
+		entry := strings.TrimSpace(line)
+		if entry == "" {
+			continue
+		}
+		namePart, commandsText, ok := strings.Cut(entry, ":")
+		if !ok {
+			continue
+		}
+		namePart = strings.TrimSpace(namePart)
+		if idx := strings.IndexByte(namePart, '('); idx >= 0 {
+			namePart = namePart[:idx]
+		}
+		if namePart == "" {
+			continue
+		}
+		matches := false
+		for _, executable := range strings.Fields(commandsText) {
+			if executable == cmd {
+				matches = true
+				break
+			}
+		}
+		if !matches {
+			continue
+		}
+		id, e := model.Canonical(model.ID{Kind: model.Formula, Name: namePart})
 		if e != nil {
-			return nil, fmt.Errorf("invalid provider response: %w", e)
+			return nil, fmt.Errorf("invalid provider metadata entry: %w", e)
 		}
 		duplicate := false
 		for _, candidate := range found {
@@ -978,9 +1182,6 @@ func (a App) chooseProvider(ctx context.Context, o options, command string, cand
 	return model.ID{}, fmt.Errorf("%d providers for %s (%s); use --formulae=<name> on a noninteractive terminal or run on a TTY to choose", len(candidates), command, strings.Join(names, ", "))
 }
 func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
-	progressCtx, stopProgress := a.withProgress(ctx, o)
-	defer stopProgress()
-	ctx = progressCtx
 	st := newStyles(a.Out)
 	adapter := mutate.Adapter{Config: cfg, Runner: a.Runner}
 	if o.Command == "update" {
@@ -992,14 +1193,21 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			fmt.Fprintln(a.Out, st.warning("Would update metadata"))
 			return 0
 		}
+		progressCtx, stopProgress := a.withProgress(ctx, o)
+		ctx = progressCtx
 		progress.Emit(ctx, progress.Event{Action: "Updating metadata"})
 		err := e.WithState(ctx, func(_ *state.Store, _ state.Scope) error { return adapter.Update(ctx) })
 		if err != nil {
+			stopProgress()
 			return a.fail(err, 1)
 		}
 		progress.Emit(ctx, progress.Event{Action: "Updating metadata", Done: true})
+		stopProgress()
 		a.cacheNotice(ctx, cfg, e, o)
 		return 0
+	}
+	if o.File != "" {
+		e.Config.Paths.Brewfile = o.File
 	}
 	ids, err := e.DesiredRoots(ctx)
 	if err != nil {
@@ -1032,6 +1240,9 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		}
 	}
 	upgradeIndex := 0
+	progressCtx, stopProgress := a.withProgress(ctx, o)
+	ctx = progressCtx
+	var upgraded []model.ID
 	err = e.WithState(ctx, func(db *state.Store, s state.Scope) error {
 		d, err := db.Load(ctx, s)
 		if err != nil {
@@ -1097,24 +1308,23 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 				}
 			}
 			progress.Emit(ctx, progress.Event{Action: "Upgrading", ID: id, Index: upgradeIndex, Total: totalUpgrades, Done: true})
-			fmt.Fprintln(a.Out, st.success("✓ Upgraded"), st.bold(id.Name))
+			upgraded = append(upgraded, id)
 		}
 		return nil
 	})
+	stopProgress()
 	if err != nil {
 		return a.fail(err, 1)
+	}
+	for _, id := range upgraded {
+		fmt.Fprintln(a.Out, st.success("✓ Upgraded"), st.bold(id.Name))
 	}
 	a.cacheNotice(ctx, cfg, e, o)
 	return 0
 }
-func (a App) cache(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
-	st := newStyles(a.Out)
-	if o.DryRun {
-		fmt.Fprintln(a.Out, st.warning("Would clean stale native cache and old versions"))
-		return 0
-	}
+func (a App) runCache(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) error {
 	if !o.Yes && !a.confirm("Clean native cache and stale package versions?") {
-		return a.fail(errors.New("cache cleanup not confirmed"), 1)
+		return errors.New("cache cleanup not confirmed")
 	}
 	progressCtx, stopProgress := a.withProgress(ctx, o)
 	defer stopProgress()
@@ -1138,12 +1348,25 @@ func (a App) cache(ctx context.Context, cfg config.Config, e reconcile.Engine, o
 		return (mutate.Adapter{Config: cfg, Runner: a.Runner}).CleanCache(ctx)
 	})
 	if err != nil {
-		return a.fail(err, 1)
+		return err
 	}
 	progress.Emit(ctx, progress.Event{Action: "Cleaning cache", Done: true})
+	return nil
+}
+
+func (a App) cache(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	st := newStyles(a.Out)
+	if o.DryRun {
+		fmt.Fprintln(a.Out, st.warning("Would clean stale native cache and old versions"))
+		return 0
+	}
+	if err := a.runCache(ctx, cfg, e, o); err != nil {
+		return a.fail(err, 1)
+	}
 	fmt.Fprintln(a.Out, st.success("✓ Cleaned stale native cache and old versions"))
 	return 0
 }
+
 func (a App) cacheNotice(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) {
 	path := filepath.Join(cfg.Malt.Prefix, "cache")
 	if cfg.Backend == model.Homebrew {
@@ -1233,10 +1456,14 @@ func (a App) resolveNativeID(ctx context.Context, cfg config.Config, id model.ID
 	if id.Kind != model.Formula && id.Kind != model.Cask || strings.Contains(id.Name, "/") {
 		return id, nil
 	}
-	if _, err := os.Stat(cfg.Brew.Executable); err != nil && cfg.Backend == model.Malt {
+	brewExecutable := cfg.Brew.Executable
+	if cfg.StoreSourceBrewExecutable != "" {
+		brewExecutable = cfg.StoreSourceBrewExecutable
+	}
+	if _, err := os.Stat(brewExecutable); err != nil && (cfg.Backend == model.Malt || cfg.StoreSourceBrewExecutable != "") {
 		return id, nil
 	}
-	r, err := a.Runner.Run(ctx, model.Command{Executable: cfg.Brew.Executable, Args: []string{"info", "--json=v2", "--" + string(id.Kind), id.Name}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_REQUIRE_TAP_TRUST": ""}})
+	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"info", "--json=v2", "--" + string(id.Kind), id.Name}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_REQUIRE_TAP_TRUST": ""}})
 	if err != nil {
 		if cfg.Backend == model.Malt {
 			return id, nil
@@ -1268,6 +1495,10 @@ func (a App) resolveNativeID(ctx context.Context, cfg config.Config, id model.ID
 }
 
 func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	// Project registration and the target manifest were already resolved by
+	// dispatch; recursive bundle aliases must not resolve the project again
+	// in the derived dedicated-store scope.
+	o.Project = false
 	verb := "install"
 	if len(o.Args) > 0 {
 		verb = o.Args[0]
@@ -1384,6 +1615,9 @@ func (a App) nativeControl(ctx context.Context, cfg config.Config, e reconcile.E
 		action = o.Args[0]
 		o.Args = o.Args[1:]
 		o.Kind = model.Formula
+		if e.Config.StoreSourceBrewExecutable != "" {
+			return a.fail(errors.New("services are not supported in the disposable frmnt store; manage services from the system store"), 1)
+		}
 	}
 	ids, err := a.packageIDs(ctx, e, o, true)
 	if err != nil {
@@ -1437,29 +1671,47 @@ func (a App) nativeControl(ctx context.Context, cfg config.Config, e reconcile.E
 }
 
 func (a App) projectFormulaRoots(ctx context.Context, cfg config.Config, s model.Snapshot, doc manifest.Document) ([]model.ID, error) {
+	roots, _, _, err := a.projectExecutionManifest(ctx, cfg, s, doc)
+	return roots, err
+}
+
+func (a App) projectExecutionManifest(ctx context.Context, cfg config.Config, s model.Snapshot, doc manifest.Document) ([]model.ID, []manifest.Entry, []model.ID, error) {
 	var roots []model.ID
+	var entries []manifest.Entry
+	var installRoots []model.ID
 	for _, entry := range doc.Entries {
-		if entry.ID.Kind != model.Formula {
-			continue
-		}
-		id := entry.ID
-		present := false
-		for _, p := range s.Packages {
-			if p.ID == id {
-				present = true
-				break
+		switch entry.ID.Kind {
+		case model.Formula:
+			id := entry.ID
+			present := false
+			for _, p := range s.Packages {
+				if p.ID == id {
+					present = true
+					break
+				}
 			}
-		}
-		if !present {
-			var err error
-			id, err = a.resolveNativeID(ctx, cfg, id)
-			if err != nil {
-				return nil, err
+			if !present {
+				var err error
+				id, err = a.resolveNativeID(ctx, cfg, id)
+				if err != nil {
+					return nil, nil, nil, err
+				}
 			}
-		}
-		if !containsID(roots, id) {
-			roots = append(roots, id)
+			if !containsID(roots, id) {
+				roots = append(roots, id)
+			}
+			if !containsID(installRoots, id) {
+				installRoots = append(installRoots, id)
+			}
+			normalized := entry
+			normalized.ID = id
+			entries = append(entries, normalized)
+		case model.Tap:
+			if !containsID(installRoots, entry.ID) {
+				installRoots = append(installRoots, entry.ID)
+			}
+			entries = append(entries, entry)
 		}
 	}
-	return roots, nil
+	return roots, entries, installRoots, nil
 }

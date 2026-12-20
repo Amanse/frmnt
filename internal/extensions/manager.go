@@ -196,6 +196,12 @@ func (c Combined) Upgrade(ctx context.Context, id model.ID, source bool) error {
 	}
 	return c.Extra.Upgrade(ctx, id)
 }
+func (c Combined) RemoveStore(ctx context.Context, id model.ID) error {
+	if core(id) {
+		return c.Native.RemoveStore(ctx, id)
+	}
+	return c.Extra.Remove(ctx, id)
+}
 func (c Combined) Service(ctx context.Context, id model.ID, action string) error {
 	return c.Native.Service(ctx, id, action)
 }

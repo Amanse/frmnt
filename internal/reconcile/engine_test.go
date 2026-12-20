@@ -12,6 +12,7 @@ import (
 
 	"frmnt/internal/backend/mutate"
 	"frmnt/internal/config"
+	"frmnt/internal/manifest"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
 	"frmnt/internal/state"
@@ -28,6 +29,7 @@ type fakeBackend struct {
 	fail            model.ID
 	withDep         map[model.ID]model.ID
 	unverifiedAfter bool
+	options         map[model.ID]mutate.Options
 }
 
 func (f *fakeBackend) observe(context.Context) (model.Snapshot, error) {
@@ -35,8 +37,12 @@ func (f *fakeBackend) observe(context.Context) (model.Snapshot, error) {
 	s.Packages = append([]model.Package(nil), s.Packages...)
 	return s, nil
 }
-func (f *fakeBackend) Install(_ context.Context, id model.ID, _ mutate.Options) error {
+func (f *fakeBackend) Install(_ context.Context, id model.ID, opts mutate.Options) error {
 	f.calls = append(f.calls, "install "+id.Name)
+	if f.options == nil {
+		f.options = map[model.ID]mutate.Options{}
+	}
+	f.options[id] = opts
 	if id == f.fail {
 		return errors.New("fixture install failure")
 	}
@@ -290,7 +296,7 @@ func TestManualAliasResolvesWithoutChangingSource(t *testing.T) {
 	}
 }
 
-func TestSystemScopeIgnoresRegisteredProjectRoots(t *testing.T) {
+func TestSystemScopeProtectsRegisteredProjectRoots(t *testing.T) {
 	ctx := context.Background()
 	e, f := fixture(t, "")
 	b := formula("project-tool")
@@ -306,14 +312,25 @@ func TestSystemScopeIgnoresRegisteredProjectRoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(r.Plan.Remove) != 0 || len(r.Plan.Install) != 0 {
+		t.Fatalf("project package changed system plan: %+v", r.Plan)
+	}
 	found := false
-	for _, a := range r.Plan.Drift {
-		if a.ID == b {
+	for _, a := range r.Plan.Retained {
+		if a.ID == b && a.Reason == "protected" {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("project package was silently treated as system desired: %+v", r.Plan)
+		t.Fatalf("project package was not protected: %+v", r.Plan)
+	}
+	// A missing project manifest preserves its last-known roots.
+	if err := os.Remove(project); err != nil {
+		t.Fatal(err)
+	}
+	r, err = e.Preview(ctx, Request{Kind: "status"})
+	if err != nil || len(r.Plan.Remove) != 0 {
+		t.Fatalf("missing project root lost protection: %+v %v", r.Plan, err)
 	}
 }
 
@@ -374,6 +391,7 @@ func TestActiveLeaseAllowsUnrelatedInstall(t *testing.T) {
 	goID, fresh := formula("go"), formula("cowsay")
 	f.snapshot.Packages = []model.Package{packageOf(goID)}
 	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	e.Dependencies = func(context.Context, model.ID) ([]model.ID, bool, error) { return nil, true, nil }
 	if _, err := e.Reserve(ctx, []model.ID{goID}, 100, "active-start"); err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +462,7 @@ func TestActiveLeaseRetainsClearedStorePackages(t *testing.T) {
 	}
 }
 
-func TestRetainedLeaseDoesNotBlockStoreClear(t *testing.T) {
+func TestRetainedLeaseProtectsStoreClear(t *testing.T) {
 	ctx := context.Background()
 	e, f := fixture(t, "")
 	leased, drift := formula("leased"), formula("drift")
@@ -460,12 +478,12 @@ func TestRetainedLeaseDoesNotBlockStoreClear(t *testing.T) {
 	if _, err = e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }}); err != nil {
 		t.Fatal(err)
 	}
-	if has(f.snapshot, leased) || has(f.snapshot, drift) {
-		t.Fatalf("store not cleared: leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
+	if !has(f.snapshot, leased) || has(f.snapshot, drift) {
+		t.Fatalf("retained lease not protected: leased=%t drift=%t calls=%v", has(f.snapshot, leased), has(f.snapshot, drift), f.calls)
 	}
 	d, err := e.ReadState(ctx)
-	if err != nil || len(d.Leases) != 0 {
-		t.Fatalf("retained lease survived clear: %+v %v", d.Leases, err)
+	if err != nil || len(d.Leases) != 1 || !d.Leases[0].Retained {
+		t.Fatalf("retained lease not preserved: %+v %v", d.Leases, err)
 	}
 }
 
@@ -506,18 +524,18 @@ func TestClearWorksWithMissingManifest(t *testing.T) {
 	}
 }
 
-func TestClearPrunesClaimsAndLeasesForRemovedPackages(t *testing.T) {
+func TestClearPrunesClaimsAndPreservesReservations(t *testing.T) {
 	ctx := context.Background()
 	e, f := fixture(t, "")
 	a, b := formula("cowsay"), formula("other")
 	f.snapshot.Packages = []model.Package{packageOf(a), packageOf(b)}
-	token, err := e.Reserve(ctx, []model.ID{a}, 4242, "old-start")
+	// A live reservation for a package not installed yet must survive clear,
+	// while claims for removed packages are cleaned up.
+	token, err := e.Reserve(ctx, []model.ID{formula("future")}, 4242, "old-start")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.RetainLease(ctx, token); err != nil {
-		t.Fatal(err)
-	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
 	if err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
 		return db.Update(ctx, s, func(d *state.Data) error {
 			d.Claims = []state.Claim{{ID: a, Expires: e.now().Add(time.Hour)}, {ID: b, Expires: e.now().Add(time.Hour)}}
@@ -530,8 +548,11 @@ func TestClearPrunesClaimsAndLeasesForRemovedPackages(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := e.ReadState(ctx)
-	if err != nil || len(d.Leases) != 0 || len(d.Claims) != 0 {
-		t.Fatalf("dangling protection: %+v %v", d, err)
+	if err != nil || len(d.Leases) != 1 || d.Leases[0].Token != token || len(d.Claims) != 0 {
+		t.Fatalf("protection state unexpected: %+v %v", d, err)
+	}
+	if has(f.snapshot, a) || has(f.snapshot, b) {
+		t.Fatalf("store not cleared: %v", f.calls)
 	}
 }
 
@@ -586,5 +607,130 @@ func TestActiveLeaseDefersOverlappingRemoval(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("leased removal not reported as protected: %+v", r.Plan)
+	}
+}
+
+func TestClearKeepsLiveReservationAcrossInstallAndExtend(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	future := formula("future")
+	token, err := e.Reserve(ctx, []model.ID{future}, 4242, "old-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	if _, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{future}, OwnLease: token}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ExtendLease(ctx, token, f.snapshot); err != nil {
+		t.Fatalf("reservation lease lost before extension: %v", err)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Leases) != 1 || d.Leases[0].Token != token {
+		t.Fatalf("lease state: %+v %v", d, err)
+	}
+}
+
+func TestLegacyLeaseIsConservativelyProtected(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	a, drift := formula("legacy"), formula("drift")
+	f.snapshot.Packages = []model.Package{packageOf(a), packageOf(drift)}
+	if err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
+		return db.Update(ctx, s, func(d *state.Data) error {
+			d.Leases = []state.Lease{{Token: "legacy", IDs: []model.ID{a}, PID: 4242, ProcessStart: "old", Started: e.now()}}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return false, nil }
+	if _, err := e.Run(ctx, Request{Kind: "gc", Clear: true, Prune: true, Confirm: func(plan.Plan) error { return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	if !has(f.snapshot, a) || has(f.snapshot, drift) {
+		t.Fatalf("legacy lease not protected: legacy=%t drift=%t calls=%v", has(f.snapshot, a), has(f.snapshot, drift), f.calls)
+	}
+	d, err := e.ReadState(ctx)
+	if err != nil || len(d.Leases) != 1 {
+		t.Fatalf("legacy lease reaped: %+v %v", d, err)
+	}
+}
+
+func TestDisposableStoreRejectsCasksAndServices(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		manifest string
+		contains string
+	}{
+		{"cask 'alpha'\n", "casks are not supported"},
+		{"brew 'alpha', start_service: true\n", "services are not supported"},
+	} {
+		e, _ := fixture(t, tc.manifest)
+		e.IsolatedProjectStore = true
+		e.Config.StoreSourceBrewExecutable = "/opt/homebrew/bin/brew"
+		e.Config.Brew.Prefix = e.Config.Paths.Store
+		e.Config.Brew.Executable = e.Config.Paths.Store + "/bin/brew"
+		if _, err := e.Preview(ctx, Request{Kind: "status"}); err == nil || !strings.Contains(err.Error(), tc.contains) {
+			t.Fatalf("manifest %q: %v", tc.manifest, err)
+		}
+	}
+}
+
+func TestConcurrentInstallBlocksUnknownDependencyMetadataUnderLease(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "brew 'dep'\n")
+	dep, fresh := formula("dep"), formula("fresh")
+	f.snapshot.Packages = []model.Package{packageOf(dep)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	if _, err := e.Reserve(ctx, []model.ID{dep}, 100, "active-start"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{fresh}}); err == nil || !strings.Contains(err.Error(), "dependency set") {
+		t.Fatalf("unknown dependency set was not conservatively blocked: %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("calls: %v", f.calls)
+	}
+	e.Dependencies = func(context.Context, model.ID) ([]model.ID, bool, error) { return []model.ID{dep}, true, nil }
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{fresh}}); err == nil || !strings.Contains(err.Error(), "active execution lease") {
+		t.Fatalf("leased dependency upgrade was not blocked: %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("calls: %v", f.calls)
+	}
+}
+
+func TestTemporaryEntriesCarryOptionsAndTaps(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	tapID := model.ID{Kind: model.Tap, Name: "owner/tools"}
+	tool := model.ID{Kind: model.Formula, Name: "owner/tools/tool"}
+	entries := []manifest.Entry{
+		{ID: tapID, Options: map[string]any{"url": "https://example.org/owner/tools"}},
+		{ID: tool, Options: map[string]any{"trusted": true, "link": false}},
+	}
+	r, err := e.Run(ctx, Request{Kind: "exec", Temporary: true, Add: []model.ID{tapID, tool}, TemporaryEntries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.ManifestChanged || len(r.Installed) != 2 {
+		t.Fatalf("result: %+v", r)
+	}
+	if len(f.calls) != 2 || f.calls[0] != "install owner/tools" || f.calls[1] != "install owner/tools/tool" {
+		t.Fatalf("calls: %v", f.calls)
+	}
+	if got := f.options[tapID]; got.TapURL != "https://example.org/owner/tools" {
+		t.Fatalf("tap options lost: %+v", got)
+	}
+	if got := f.options[tool]; !got.Trusted || !got.NoLink {
+		t.Fatalf("formula options lost: %+v", got)
+	}
+	content, err := os.ReadFile(e.Config.Paths.Brewfile)
+	if err != nil || string(content) != "" {
+		t.Fatalf("system Brewfile modified: %q %v", content, err)
 	}
 }

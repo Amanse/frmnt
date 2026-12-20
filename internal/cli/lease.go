@@ -18,6 +18,13 @@ func (a App) leaseActive(ctx context.Context, lease state.Lease) (bool, error) {
 	if lease.Retained {
 		return true, nil
 	}
+	return a.leaseProcessRunning(ctx, lease)
+}
+
+// leaseProcessRunning checks the actual recorded process identity regardless
+// of the Retained marker. It is used by explicit release so uncertainty is
+// still conservatively treated as running.
+func (a App) leaseProcessRunning(ctx context.Context, lease state.Lease) (bool, error) {
 	if lease.PID <= 0 || strings.TrimSpace(lease.ProcessStart) == "" {
 		return true, nil
 	}

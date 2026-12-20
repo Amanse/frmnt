@@ -260,8 +260,44 @@ func (a App) makeEngine(cfg config.Config) (reconcile.Engine, error) {
 			return s, err
 		}
 		return extra.Append(c, s)
-	}, Mutator: combined, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }, ResolveID: func(c context.Context, id model.ID) (model.ID, error) { return a.resolveNativeID(c, cfg, id) }, LeaseActive: a.leaseActive}
+	}, Mutator: combined, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }, ResolveID: func(c context.Context, id model.ID) (model.ID, error) { return a.resolveNativeID(c, cfg, id) }, LeaseActive: a.leaseActive,
+		Dependencies: func(c context.Context, id model.ID) ([]model.ID, bool, error) {
+			return a.packageDependencies(c, cfg, id)
+		},
+	}
 	return engine, nil
+}
+
+// packageDependencies reads native metadata without installing anything. Only
+// Homebrew formula metadata is currently trusted; other cases report unknown
+// so active leases block concurrent mutations conservatively.
+func (a App) packageDependencies(ctx context.Context, cfg config.Config, id model.ID) ([]model.ID, bool, error) {
+	if a.Runner == nil {
+		return nil, false, nil
+	}
+	if id.Kind == model.Tap {
+		return nil, true, nil
+	}
+	if id.Kind != model.Formula || cfg.Backend != model.Homebrew {
+		return nil, false, nil
+	}
+	brewExecutable := cfg.Brew.Executable
+	if cfg.StoreSourceBrewExecutable != "" {
+		brewExecutable = cfg.StoreSourceBrewExecutable
+	}
+	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"deps", "--formula", "--full-name", id.Name}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
+	if err != nil {
+		return nil, false, err
+	}
+	var deps []model.ID
+	for _, name := range strings.Fields(string(r.Stdout)) {
+		dep, err := model.Canonical(model.ID{Kind: model.Formula, Name: name})
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid dependency metadata for %s: %w", id.Name, err)
+		}
+		deps = append(deps, dep)
+	}
+	return deps, true, nil
 }
 
 func (a App) inventory(ctx context.Context, cfg config.Config) (model.Snapshot, error) {
@@ -356,7 +392,13 @@ func (a App) render(o options, report statusReport) int {
 	case report.ManifestMissing:
 		fmt.Fprintln(&b, st.warning("! Brewfile missing"))
 	case synced && report.Store != "":
-		fmt.Fprintln(&b, st.success("✓ frmnt store empty"))
+		if len(report.Inventory.Packages) == 0 {
+			fmt.Fprintln(&b, st.success("✓ frmnt store empty"))
+		} else if p != nil && len(p.Retained) > 0 {
+			fmt.Fprintln(&b, st.success("✓ frmnt store in sync"), st.dim("(nothing eligible to remove)"))
+		} else {
+			fmt.Fprintln(&b, st.success("✓ frmnt store in sync"))
+		}
 	case synced:
 		fmt.Fprintln(&b, st.success("✓ All in sync"))
 	case report.Plan != nil && planIsSynced(p) && !report.Inventory.Verified:

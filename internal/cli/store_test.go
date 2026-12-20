@@ -14,11 +14,13 @@ import (
 
 	"frmnt/internal/config"
 	"frmnt/internal/model"
+	"frmnt/internal/reconcile"
 )
 
 type fakeStoreRunner struct {
 	mu        sync.Mutex
 	prefixes  map[string]string
+	caches    map[string]string
 	installed map[string]map[string]string
 	calls     []model.Command
 }
@@ -37,6 +39,11 @@ func (f *fakeStoreRunner) Run(_ context.Context, spec model.Command) (model.Resu
 	switch spec.Args[0] {
 	case "--prefix":
 		return model.Result{Stdout: []byte(prefix + "\n")}, nil
+	case "--cache":
+		if cache, ok := f.caches[spec.Executable]; ok {
+			return model.Result{Stdout: []byte(cache + "\n")}, nil
+		}
+		return model.Result{}, fmt.Errorf("missing cache fixture for %s", spec.Executable)
 	case "info":
 		for _, arg := range spec.Args {
 			if arg == "--installed" {
@@ -73,7 +80,9 @@ func (f *fakeStoreRunner) Run(_ context.Context, spec model.Command) (model.Resu
 	case "tap":
 		return model.Result{}, nil
 	case "which-formula":
-		return model.Result{Stdout: []byte("cowsay\n")}, nil
+		return model.Result{}, fmt.Errorf("which-formula must not be invoked")
+	case "deps":
+		return model.Result{Stdout: []byte("")}, nil
 	case "uninstall":
 		name := spec.Args[len(spec.Args)-1]
 		delete(f.installed[prefix], name)
@@ -109,12 +118,12 @@ func (f *fakeStoreRunner) uninstalls() []model.Command {
 	return out
 }
 
-func (f *fakeStoreRunner) whichFormulaExecutables() []string {
+func (f *fakeStoreRunner) cacheQueryExecutables() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var out []string
 	for _, call := range f.calls {
-		if len(call.Args) > 0 && call.Args[0] == "which-formula" {
+		if len(call.Args) > 0 && call.Args[0] == "--cache" {
 			out = append(out, call.Executable)
 		}
 	}
@@ -184,8 +193,24 @@ paths:
 			t.Fatal(err)
 		}
 	}
+	sourceCache := filepath.Join(root, "source-cache")
+	sourceAPI := filepath.Join(sourceCache, "api", "internal")
+	if err := os.MkdirAll(sourceAPI, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceAPI, "executables.txt"), []byte("cowsay:cowsay\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	storeCache := filepath.Join(root, "store-cache")
+	if err := os.MkdirAll(filepath.Join(storeCache, "api", "internal"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeCache, "api", "internal", "executables.txt"), []byte("cowsay:cowsay\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	f.runner = &fakeStoreRunner{
 		prefixes:  map[string]string{sourceBrew: source, f.storeBrew: f.store},
+		caches:    map[string]string{sourceBrew: sourceCache, f.storeBrew: storeCache},
 		installed: map[string]map[string]string{source: {}, f.store: {}},
 	}
 	for name, version := range installed {
@@ -358,9 +383,9 @@ func TestProviderDiscoveryUsesSourceHomebrewForFrmntStore(t *testing.T) {
 	if err != nil || len(candidates) != 1 || candidates[0].ID.Name != "cowsay" || candidates[0].Installed {
 		t.Fatalf("%+v %v", candidates, err)
 	}
-	executables := f.runner.whichFormulaExecutables()
+	executables := f.runner.cacheQueryExecutables()
 	if len(executables) != 1 || executables[0] != f.sourceBrew {
-		t.Fatalf("which-formula ran against %v, want source %s", executables, f.sourceBrew)
+		t.Fatalf("metadata cache query ran against %v, want source %s", executables, f.sourceBrew)
 	}
 }
 
@@ -463,5 +488,273 @@ func TestGCProjectsClearsOnlyFrmntStore(t *testing.T) {
 	}
 	if len(f.runner.uninstalls()) != 1 {
 		t.Fatalf("uninstalls: %+v", f.runner.uninstalls())
+	}
+}
+
+func TestDryRunPreviewsDoNotInitializeAbsentStore(t *testing.T) {
+	f := newStoreFixture(t, nil, false)
+	projectDir := filepath.Join(f.root, "project")
+	if err := os.MkdirAll(projectDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	projectFile := filepath.Join(projectDir, "Brewfile")
+	if err := os.WriteFile(projectFile, []byte("brew 'cowsay'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	a := f.app(&out, &errOut)
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "project", "add", projectFile}); code != 0 {
+		t.Fatalf("project add code=%d %s", code, errOut.String())
+	}
+	for _, args := range [][]string{
+		{"--config", f.configPath, "gc", "--dry-run"},
+		{"--config", f.configPath, "gc", "--projects", "--dry-run"},
+		{"--config", f.configPath, "--project", "apply", "--dry-run", "--file", projectDir},
+		{"--config", f.configPath, "--project", "plan", "--file", projectDir},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := a.Run(context.Background(), args); code != 0 {
+			t.Fatalf("%v code=%d %s", args, code, errOut.String())
+		}
+		if _, err := os.Lstat(f.store); !os.IsNotExist(err) {
+			t.Fatalf("%v initialized store: %v", args, err)
+		}
+	}
+}
+
+func TestStoreStatusObservesFrmntStoreIndependentOfRoutingMode(t *testing.T) {
+	for _, mode := range []string{"malt", "ephemeral"} {
+		f := newStoreFixture(t, map[string]string{"cowsay": "3.8.4"}, true)
+		content, err := os.ReadFile(f.configPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated := strings.Replace(string(content), "project_store: frmnt", "project_store: "+mode, 1)
+		if err := os.WriteFile(f.configPath, []byte(updated), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		a := f.app(&out, &errOut)
+		if code := a.Run(context.Background(), []string{"--config", f.configPath, "store", "status", "--json"}); code != 0 {
+			t.Fatalf("mode %s: code=%d %s", mode, code, errOut.String())
+		}
+		var status storeStatus
+		if err := json.Unmarshal(out.Bytes(), &status); err != nil || !status.Ready || status.Inventory == nil || len(status.Inventory.Packages) != 1 {
+			t.Fatalf("mode %s: %+v %v %s", mode, status, err, out.String())
+		}
+	}
+}
+
+func TestStorePathSafetyAndForeignDirectories(t *testing.T) {
+	f := newStoreFixture(t, nil, false)
+	// Symlinked store root aliasing the source must be rejected.
+	if err := os.Symlink(f.source, f.store); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureFrmntStore(f.cfg); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlinked store root accepted: %v", err)
+	}
+	if err := os.Remove(f.store); err != nil {
+		t.Fatal(err)
+	}
+	// Symlinked ancestor mapping the store inside the source prefix.
+	alias := filepath.Join(f.root, "alias")
+	if err := os.Symlink(f.source, alias); err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.cfg
+	cfg.Paths.Store = filepath.Join(alias, "store")
+	if err := ensureFrmntStore(cfg); err == nil || !strings.Contains(err.Error(), "overlaps") {
+		t.Fatalf("symlinked ancestor alias accepted: %v", err)
+	}
+	// An unowned directory with Homebrew-like git metadata is never modified
+	// by automatic use and unrelated files survive explicit init.
+	foreign := filepath.Join(f.root, "foreign")
+	if err := os.MkdirAll(filepath.Join(foreign, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreign, ".git", "config"), []byte("url = https://github.com/Homebrew/brew\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(foreign, "user-data"), []byte("precious\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg = f.cfg
+	cfg.Paths.Store = foreign
+	if err := ensureFrmntStoreForUse(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "not owned") {
+		t.Fatalf("unowned directory accepted by automatic use: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(foreign, "user-data")); err != nil || string(data) != "precious\n" {
+		t.Fatalf("unrelated data modified: %q %v", data, err)
+	}
+}
+
+func TestAutomaticStoreUseRequiresExplicitRepair(t *testing.T) {
+	f := newStoreFixture(t, nil, false)
+	link := filepath.Join(f.store, "Library", "Homebrew")
+	if err := os.MkdirAll(filepath.Join(link, "cmd"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(link, "brew.sh"), []byte("# clone\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(f.store, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.store, ".git", "config"), []byte("url = https://github.com/Homebrew/brew\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.store, "user-data"), []byte("keep\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureFrmntStoreForUse(context.Background(), f.cfg); err == nil || !strings.Contains(err.Error(), "marker") {
+		t.Fatalf("automatic repair accepted: %v", err)
+	}
+	if err := ensureFrmntStore(f.cfg); err != nil {
+		t.Fatalf("explicit repair failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(f.store, "user-data")); err != nil || string(data) != "keep\n" {
+		t.Fatalf("unrelated data removed: %q %v", data, err)
+	}
+	if !frmntStoreReady(f.cfg) {
+		t.Fatal("store not ready after explicit repair")
+	}
+}
+
+func TestGCJSONIsOneStrictDocument(t *testing.T) {
+	f := newStoreFixture(t, map[string]string{"cowsay": "3.8.4"}, true)
+	var out, errOut bytes.Buffer
+	a := f.app(&out, &errOut)
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "gc", "--dry-run", "--json"}); code != 0 {
+		t.Fatalf("dry-run code=%d %s", code, errOut.String())
+	}
+	if !json.Valid(out.Bytes()) {
+		t.Fatalf("invalid JSON: %s", out.String())
+	}
+	var preview gcJSONReport
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil || preview.System == nil || preview.Store == nil || len(preview.Store.Plan.Remove) != 1 {
+		t.Fatalf("preview report: %+v %v %s", preview, err, out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "gc", "--yes", "--json"}); code != 0 {
+		t.Fatalf("gc code=%d %s", code, errOut.String())
+	}
+	if !json.Valid(out.Bytes()) {
+		t.Fatalf("invalid mutation JSON: %s", out.String())
+	}
+	var mutated gcJSONReport
+	if err := json.Unmarshal(out.Bytes(), &mutated); err != nil || mutated.Store == nil || len(mutated.Store.Removed) != 1 || len(f.runner.uninstalls()) != 1 {
+		t.Fatalf("mutation report: %+v %v %s", mutated, err, out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "cleanup", "--dry-run", "--json"}); code != 0 || !json.Valid(out.Bytes()) {
+		t.Fatalf("cleanup alias invalid JSON: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "autoremove", "--dry-run", "--json"}); code != 0 || !json.Valid(out.Bytes()) {
+		t.Fatalf("autoremove alias invalid JSON: code=%d out=%s err=%s", code, out.String(), errOut.String())
+	}
+}
+
+func TestLeasesListsDedicatedScopeAndReleases(t *testing.T) {
+	f := newStoreFixture(t, nil, true)
+	pc, separate, err := (App{}).projectStoreConfig(f.cfg)
+	if err != nil || !separate {
+		t.Fatalf("%v %v", separate, err)
+	}
+	eng := reconcile.Engine{Config: pc}
+	token, err := eng.ReserveRetained(context.Background(), []model.ID{{Kind: model.Formula, Name: "cowsay"}}, 2147483647, "gone-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	a := f.app(&out, &errOut)
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "leases", "--json"}); code != 0 {
+		t.Fatalf("leases code=%d %s", code, errOut.String())
+	}
+	var records []leaseView
+	if err := json.Unmarshal(out.Bytes(), &records); err != nil || len(records) != 1 || records[0].Token != token || records[0].Scope != "frmnt store" || records[0].Prefix != f.store {
+		t.Fatalf("records: %+v %v %s", records, err, out.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "leases", "release", token, "--yes"}); code != 0 {
+		t.Fatalf("release code=%d %s", code, errOut.String())
+	}
+	d, err := eng.ReadState(context.Background())
+	if err != nil || len(d.Leases) != 0 {
+		t.Fatalf("lease not released: %+v %v", d, err)
+	}
+}
+
+func TestProjectBundleGCUpgradeUseResolvedProject(t *testing.T) {
+	f := newStoreFixture(t, nil, true)
+	projectDir := filepath.Join(f.root, "project")
+	if err := os.MkdirAll(projectDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	projectFile := filepath.Join(projectDir, "Brewfile")
+	if err := os.WriteFile(projectFile, []byte("brew 'cowsay'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	a := f.app(&out, &errOut)
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "project", "add", projectFile}); code != 0 {
+		t.Fatalf("project add code=%d %s", code, errOut.String())
+	}
+	for _, tc := range []struct {
+		args     []string
+		contains string
+	}{
+		{[]string{"--config", f.configPath, "--project", "bundle", "install", "--dry-run", "--file", projectDir}, "cowsay"},
+		{[]string{"--config", f.configPath, "--project", "gc", "--dry-run", "--file", projectDir}, "frmnt store"},
+		{[]string{"--config", f.configPath, "--project", "upgrade", "--dry-run", "--file", projectDir}, "Would upgrade"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := a.Run(context.Background(), tc.args); code != 0 {
+			t.Fatalf("%v code=%d %s", tc.args, code, errOut.String())
+		}
+		if !strings.Contains(out.String(), tc.contains) {
+			t.Fatalf("%v output missing %q: %s", tc.args, tc.contains, out.String())
+		}
+	}
+}
+
+func TestProviderMetadataMissingDoesNotUpdateSource(t *testing.T) {
+	f := newStoreFixture(t, nil, true)
+	cache := filepath.Join(f.root, "source-cache", "api", "internal", "executables.txt")
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	a := f.app(&out, &errOut)
+	if code := a.Run(context.Background(), []string{"--config", f.configPath, "exec", "cowsay", "--dry-run"}); code == 0 || !strings.Contains(errOut.String(), "provider metadata unavailable") {
+		t.Fatalf("missing metadata code=%d %s", code, errOut.String())
+	}
+	f.runner.mu.Lock()
+	defer f.runner.mu.Unlock()
+	for _, call := range f.runner.calls {
+		if len(call.Args) > 0 && (call.Args[0] == "update" || call.Args[0] == "which-formula") {
+			t.Fatalf("preview invoked source mutation helper: %+v", call)
+		}
+	}
+}
+
+func TestLegacyProjectStoreDerivedConfigValidates(t *testing.T) {
+	f := newStoreFixture(t, nil, false)
+	cfg := f.cfg
+	cfg.Backend = model.Malt
+	cfg.ProjectStore = "brew"
+	pc, separate, err := (App{}).projectStoreConfig(cfg)
+	if err != nil || !separate || pc.Backend != model.Homebrew {
+		t.Fatalf("%+v %v %v", pc, separate, err)
+	}
+	if err := pc.Validate(); err != nil {
+		t.Fatalf("derived legacy config invalid: %v", err)
 	}
 }

@@ -142,13 +142,13 @@ func (d *progressDisplay) clearLocked() {
 
 func terminalWidth(w io.Writer) int {
 	if f, ok := w.(*os.File); ok {
-		if width, _, err := term.GetSize(f.Fd()); err == nil && width > 10 {
+		if width, _, err := term.GetSize(f.Fd()); err == nil && width > 0 {
 			return width
 		}
 	}
 	if raw := strings.TrimSpace(os.Getenv("COLUMNS")); raw != "" {
 		var width int
-		if _, err := fmt.Sscanf(raw, "%d", &width); err == nil && width > 10 {
+		if _, err := fmt.Sscanf(raw, "%d", &width); err == nil && width > 0 {
 			return width
 		}
 	}
@@ -191,8 +191,8 @@ func pulseValue(frame int) float64 {
 // progressFrame builds the transient progress panel. It never returns lines
 // wider than width, and includes the latest native output line beneath the bar.
 func progressFrame(action string, id model.ID, index, total, frame int, done bool, line string, width int, st styleSet) []string {
-	if width < 20 {
-		width = 20
+	if width < 1 {
+		width = 1
 	}
 	if action == "" {
 		action = "Working"
@@ -209,12 +209,19 @@ func progressFrame(action string, id model.ID, index, total, frame int, done boo
 
 	barWidth := 24
 	if width < 56 {
-		barWidth = max(width-14, 8)
+		barWidth = max(width-14, 1)
 	}
 	fraction := 0.0
 	switch {
 	case done:
-		fraction = 1
+		if total > 0 && index < total {
+			if index < 0 {
+				index = 0
+			}
+			fraction = float64(index) / float64(total)
+		} else {
+			fraction = 1
+		}
 	case total > 0:
 		base := float64(index - 1)
 		if base < 0 {
@@ -243,7 +250,12 @@ func progressFrame(action string, id model.ID, index, total, frame int, done boo
 	if detail == "" {
 		detail = "waiting for native output…"
 	}
-	detail = ansi.Truncate(detail, max(width-4, 10), "…")
-	detailLine := "  " + st.dim("↳ ") + detail
+	var detailLine string
+	if width > 4 {
+		detail = ansi.Truncate(detail, width-4, "…")
+		detailLine = "  " + st.dim("↳ ") + detail
+	} else {
+		detailLine = ansi.Truncate(detail, width, "…")
+	}
 	return []string{header, barLine, detailLine}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -469,5 +470,40 @@ func TestAdapterStreamsOnlyMutationVerbs(t *testing.T) {
 	}
 	if len(f.calls) != 2 {
 		t.Fatalf("calls: %+v", f.calls)
+	}
+}
+
+func TestDerivedStoreUsesPrivateHomebrewUserConfig(t *testing.T) {
+	a, f := fixture(t, model.Homebrew)
+	prefix := filepath.Join(t.TempDir(), "store")
+	a.Config.Brew.Prefix = prefix
+	a.Config.Brew.Executable = filepath.Join(prefix, "bin", "brew")
+	a.Config.StoreSourceBrewExecutable = "/opt/homebrew/bin/brew"
+	if err := a.Install(context.Background(), id(model.Formula, "thing"), Options{AllowSource: true}); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.calls) != 1 {
+		t.Fatalf("calls: %+v", f.calls)
+	}
+	env := f.calls[0].Env
+	if env["XDG_CONFIG_HOME"] != filepath.Join(prefix, "config") || env["HOMEBREW_XDG_CONFIG_HOME"] != "" {
+		t.Fatalf("derived store shared user config: %+v", env)
+	}
+}
+
+func TestRemoveStoreForcesOnlyDisposableStore(t *testing.T) {
+	a, f := fixture(t, model.Homebrew)
+	if err := a.RemoveStore(context.Background(), id(model.Formula, "thing")); err == nil {
+		t.Fatal("RemoveStore accepted non-disposable config")
+	}
+	a.Config.Brew.Prefix = "/tmp/frmnt-test-store"
+	a.Config.Brew.Executable = "/tmp/frmnt-test-store/bin/brew"
+	a.Config.StoreSourceBrewExecutable = "/opt/homebrew/bin/brew"
+	if err := a.RemoveStore(context.Background(), id(model.Formula, "thing")); err != nil {
+		t.Fatal(err)
+	}
+	args(t, f, 0, "uninstall", "--formula", "--force", "thing")
+	if err := a.RemoveStore(context.Background(), id(model.Cask, "thing")); err == nil {
+		t.Fatal("RemoveStore accepted cask")
 	}
 }

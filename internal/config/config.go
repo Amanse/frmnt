@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -56,6 +57,9 @@ type Config struct {
 	// used for read-only metadata queries when Brew.Executable points at the
 	// derived frmnt store. It is derived in memory and never read from YAML.
 	StoreSourceBrewExecutable string `yaml:"-"`
+	// DerivedProjectStore marks an in-memory config derived from a validated
+	// legacy project_store setting. It is never read from or written to YAML.
+	DerivedProjectStore bool `yaml:"-"`
 }
 
 // Defaults uses absolute XDG paths when supplied, and an existing absolute
@@ -116,18 +120,25 @@ func Load(path string) (Config, error) {
 	} else if !filepath.IsAbs(path) {
 		return Config{}, fmt.Errorf("config path must be absolute")
 	}
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) && !explicit {
 		return c, c.Validate()
 	}
 	if err != nil {
 		return Config{}, fmt.Errorf("open config: %w", err)
 	}
-	defer f.Close()
+	return parseConfig(path, data)
+}
+
+func parseConfig(path string, data []byte) (Config, error) {
+	c, err := Defaults()
+	if err != nil {
+		return Config{}, err
+	}
 	c.Paths.Config = path
-	d := yaml.NewDecoder(f)
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
-	if err := d.Decode(&doc); errors.Is(err, io.EOF) {
+	if err := decoder.Decode(&doc); errors.Is(err, io.EOF) {
 		return c, c.Validate()
 	} else if err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
@@ -140,7 +151,7 @@ func Load(path string) (Config, error) {
 		return Config{}, err
 	}
 	var extra yaml.Node
-	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("config must contain exactly one YAML document")
 	}
 	if err := root.Decode(&c); err != nil {
@@ -193,7 +204,7 @@ func (c Config) Validate() error {
 	switch c.ProjectStore {
 	case "", "frmnt", "ephemeral":
 	case "brew", "malt":
-		if model.Backend(c.ProjectStore) == c.Backend {
+		if !c.DerivedProjectStore && model.Backend(c.ProjectStore) == c.Backend {
 			return fmt.Errorf("project_store %q must differ from the system backend", c.ProjectStore)
 		}
 	default:

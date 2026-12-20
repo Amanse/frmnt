@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"frmnt/internal/config"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
 	"frmnt/internal/reconcile"
+	"frmnt/internal/state"
 )
 
 type storeStatus struct {
@@ -20,83 +22,277 @@ type storeStatus struct {
 	Prefix     string          `json:"prefix"`
 	Executable string          `json:"executable"`
 	Ready      bool            `json:"ready"`
+	Condition  string          `json:"condition,omitempty"`
 	Inventory  *model.Snapshot `json:"inventory,omitempty"`
 }
 
-// ensureFrmntStore creates the frmnt-owned Homebrew-based store prefix. It
-// copies the source brew entrypoint so the prefix resolves to this directory
-// and links the source Homebrew library read-only by reference.
-func ensureFrmntStore(cfg config.Config) error {
+const (
+	frmntStoreMarkerName    = ".frmnt-store"
+	frmntStoreMarkerContent = "frmnt dedicated store v1\n"
+)
+
+type storeLayout struct {
+	prefix     string // clean configured prefix
+	physical   string // symlink-resolved physical prefix
+	source     string // resolved source brew executable
+	sourceRoot string
+	library    string // resolved source Homebrew library directory
+}
+
+// resolvePhysicalPath resolves symlinks in the longest existing prefix of p,
+// then appends the remaining path components. It performs no writes.
+func resolvePhysicalPath(p string) (string, error) {
+	p = filepath.Clean(p)
+	cur := p
+	var rest []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(rest) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, rest[i])
+			}
+			return filepath.Clean(resolved), nil
+		} else if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("cannot resolve path %s", p)
+		}
+		rest = append(rest, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func pathsOverlap(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	rel, err := filepath.Rel(a, b)
+	if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return true
+	}
+	rel, err = filepath.Rel(b, a)
+	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
+}
+
+func storeLayoutFor(cfg config.Config) (storeLayout, error) {
+	var layout storeLayout
 	prefix := cfg.Paths.Store
 	if prefix == "" {
-		return errors.New("frmnt store path is empty")
+		return layout, errors.New("frmnt store path is empty")
+	}
+	if !filepath.IsAbs(prefix) || filepath.Clean(prefix) != prefix || strings.ContainsRune(prefix, '\x00') {
+		return layout, fmt.Errorf("frmnt store path must be a clean absolute path: %s", prefix)
 	}
 	if prefix == cfg.Brew.Prefix || prefix == cfg.Malt.Prefix {
-		return errors.New("frmnt store path must differ from backend prefixes")
+		return layout, errors.New("frmnt store path must differ from backend prefixes")
+	}
+	if prefix == string(filepath.Separator) {
+		return layout, errors.New("frmnt store path cannot be root")
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" && prefix == filepath.Clean(home) {
+		return layout, errors.New("frmnt store path cannot be the home directory")
 	}
 	source := cfg.Brew.Executable
 	resolved, err := filepath.EvalSymlinks(source)
 	if err != nil {
-		return fmt.Errorf("frmnt store source brew executable unavailable: %w", err)
+		return layout, fmt.Errorf("frmnt store source brew executable unavailable: %w", err)
 	}
 	st, err := os.Stat(resolved)
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return fmt.Errorf("frmnt store source brew executable is not executable: %s", source)
+		return layout, fmt.Errorf("frmnt store source brew executable is not executable: %s", source)
 	}
-	sourcePrefix := filepath.Dir(filepath.Dir(resolved))
-	if sourcePrefix == prefix {
-		return errors.New("frmnt store prefix must differ from source Homebrew prefix")
+	sourceRoot, err := filepath.EvalSymlinks(filepath.Dir(filepath.Dir(resolved)))
+	if err != nil {
+		return layout, fmt.Errorf("frmnt store source prefix unavailable: %w", err)
 	}
-	library := filepath.Join(sourcePrefix, "Library", "Homebrew")
-	if _, err := os.Stat(filepath.Join(library, "brew.sh")); err != nil {
-		return fmt.Errorf("frmnt store cannot locate Homebrew library at %s: %w", library, err)
+	library := filepath.Join(sourceRoot, "Library", "Homebrew")
+	libInfo, err := os.Stat(filepath.Join(library, "brew.sh"))
+	if err != nil || !libInfo.Mode().IsRegular() {
+		return layout, fmt.Errorf("frmnt store cannot locate Homebrew library at %s: %w", library, err)
 	}
-	for _, dir := range []string{prefix, filepath.Join(prefix, "bin"), filepath.Join(prefix, "Library", "Taps")} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
+	if sourceRoot == prefix {
+		return layout, errors.New("frmnt store prefix must differ from source Homebrew prefix")
+	}
+	if info, err := os.Lstat(prefix); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return layout, fmt.Errorf("frmnt store path must not be a symlink: %s", prefix)
+	} else if err != nil && !os.IsNotExist(err) {
+		return layout, err
+	}
+	physical, err := resolvePhysicalPath(prefix)
+	if err != nil {
+		return layout, fmt.Errorf("resolve frmnt store path: %w", err)
+	}
+	// Reject physical aliases or nesting with native prefixes and sensitive roots.
+	sensitive := []string{sourceRoot}
+	for _, candidate := range []string{cfg.Brew.Prefix, cfg.Malt.Prefix} {
+		if resolvedPrefix, err := resolvePhysicalPath(candidate); err == nil {
+			sensitive = append(sensitive, resolvedPrefix)
 		}
 	}
-	link := filepath.Join(prefix, "Library", "Homebrew")
-	if info, err := os.Lstat(link); err == nil {
-		if info.Mode()&os.ModeSymlink == 0 {
-			if info.IsDir() && storeCloneCheckout(prefix) {
-				// A store command that triggered `brew update --auto-update`
-				// can clone the full Homebrew repository into the store.
-				// Replace that accidental checkout with the intended shared
-				// library link while preserving installed Cellar packages.
-				if err := cleanupStoreClone(prefix); err != nil {
-					return err
-				}
-				if err := os.Symlink(library, link); err != nil {
-					return err
-				}
-			} else {
-				return fmt.Errorf("frmnt store library path exists and is not a symlink: %s", link)
-			}
-		} else {
-			target, err := os.Readlink(link)
-			if err != nil {
-				return err
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(link), target)
-			}
-			if filepath.Clean(target) != library {
-				return fmt.Errorf("frmnt store library link points elsewhere: %s", link)
-			}
+	for _, sensitivePath := range sensitive {
+		if pathsOverlap(physical, sensitivePath) {
+			return layout, fmt.Errorf("frmnt store path overlaps native prefix %s", sensitivePath)
 		}
-	} else if os.IsNotExist(err) {
-		if err := os.Symlink(library, link); err != nil {
-			return err
+	}
+	layout = storeLayout{prefix: prefix, physical: physical, source: resolved, sourceRoot: sourceRoot, library: library}
+	return layout, nil
+}
+
+func readStoreMarker(prefix string) (bool, error) {
+	path := filepath.Join(prefix, frmntStoreMarkerName)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, fmt.Errorf("frmnt store ownership marker is not a regular file: %s", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	if string(data) != frmntStoreMarkerContent {
+		return false, fmt.Errorf("frmnt store ownership marker is invalid: %s", path)
+	}
+	return true, nil
+}
+
+func writeStoreMarker(prefix string) error {
+	path := filepath.Join(prefix, frmntStoreMarkerName)
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("frmnt store ownership marker is not a regular file: %s", path)
 		}
-	} else {
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	script, err := os.ReadFile(resolved)
+	tmp, err := os.CreateTemp(prefix, ".frmnt-store-*")
 	if err != nil {
 		return err
 	}
-	dst := filepath.Join(prefix, "bin", "brew")
+	name := tmp.Name()
+	defer os.Remove(name)
+	if _, err = tmp.WriteString(frmntStoreMarkerContent); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err = tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(name, path)
+}
+
+func storeCloneCheckout(prefix string) bool {
+	git := filepath.Join(prefix, ".git")
+	info, err := os.Lstat(git)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	config, err := os.ReadFile(filepath.Join(git, "config"))
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(config, []byte("github.com/Homebrew/brew")) ||
+		bytes.Contains(config, []byte("github.com/homebrew/brew"))
+}
+
+func libraryLooksHomebrew(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false
+	}
+	brewSh, err := os.Stat(filepath.Join(path, "brew.sh"))
+	return err == nil && brewSh.Mode().IsRegular()
+}
+
+// cleanupStoreClone removes only checkout-owned paths from an accidental
+// Homebrew clone while preserving Cellar packages and any unrelated data.
+func cleanupStoreClone(prefix string) error {
+	if info, err := os.Lstat(prefix); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("frmnt store prefix must be a real directory for repair")
+	}
+	if !storeCloneCheckout(prefix) {
+		return errors.New("frmnt store does not contain a recognized Homebrew checkout")
+	}
+	if err := os.RemoveAll(filepath.Join(prefix, ".git")); err != nil {
+		return err
+	}
+	libraryDir := filepath.Join(prefix, "Library")
+	link := filepath.Join(libraryDir, "Homebrew")
+	if info, err := os.Lstat(link); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !libraryLooksHomebrew(link) {
+			return fmt.Errorf("frmnt store library path is not a repairable Homebrew checkout: %s", link)
+		}
+		if err := os.RemoveAll(link); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(libraryDir, "Taps"), 0700); err != nil {
+		return err
+	}
+	return nil
+}
+
+func samePhysicalTarget(link, expected string) (bool, error) {
+	target, err := os.Readlink(link)
+	if err != nil {
+		return false, err
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(link), target)
+	}
+	target = filepath.Clean(target)
+	if target == filepath.Clean(expected) {
+		return true, nil
+	}
+	resolvedTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return false, nil
+	}
+	resolvedExpected, err := filepath.EvalSymlinks(expected)
+	if err != nil {
+		return false, nil
+	}
+	return resolvedTarget == resolvedExpected, nil
+}
+
+func ensureStoreDirs(prefix string) error {
+	for _, dir := range []string{prefix, filepath.Join(prefix, "bin"), filepath.Join(prefix, "Library"), filepath.Join(prefix, "Library", "Taps")} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			if err := os.Mkdir(dir, 0700); err != nil {
+				return err
+			}
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("frmnt store path must be a real directory: %s", dir)
+		}
+	}
+	return nil
+}
+
+func writeStoreBrew(layout storeLayout) error {
+	script, err := os.ReadFile(layout.source)
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(layout.prefix, "bin", "brew")
 	if info, err := os.Lstat(dst); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("frmnt store brew entrypoint must not be a symlink: %s", dst)
@@ -130,81 +326,213 @@ func ensureFrmntStore(cfg config.Config) error {
 	return os.Rename(name, dst)
 }
 
-// cleanupStoreClone removes accidental Homebrew repository checkout files
-// from a store prefix while preserving installed packages and prefix state.
-func cleanupStoreClone(prefix string) error {
-	if err := os.RemoveAll(filepath.Join(prefix, ".git")); err != nil {
-		return err
-	}
-	libraryDir := filepath.Join(prefix, "Library")
-	if err := os.RemoveAll(filepath.Join(libraryDir, "Homebrew")); err != nil {
-		return err
-	}
-	keepRoot := map[string]bool{
-		"bin": true, "sbin": true, "Cellar": true, "Caskroom": true, "opt": true,
-		"etc": true, "var": true, "share": true, "include": true, "lib": true,
-		"libexec": true, "Frameworks": true, "Library": true,
-	}
-	entries, err := os.ReadDir(prefix)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if keepRoot[entry.Name()] {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(prefix, entry.Name())); err != nil {
-			return err
-		}
-	}
-	// Library/Homebrew was just removed; keep only the store's Taps directory.
-	libraryEntries, err := os.ReadDir(libraryDir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range libraryEntries {
-		if entry.Name() == "Taps" {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(libraryDir, entry.Name())); err != nil {
-			return err
-		}
-	}
-	return os.MkdirAll(filepath.Join(libraryDir, "Taps"), 0700)
+// ensureFrmntStore creates or explicitly repairs the frmnt-owned store prefix.
+// Existing unowned directories and accidental clones are never modified unless
+// the caller selected the explicit store-init path.
+func ensureFrmntStore(cfg config.Config) error {
+	return ensureFrmntStoreMode(context.Background(), cfg, true)
 }
 
-// storeCloneCheckout reports whether the store root contains the Homebrew
-// repository checkout created by an accidental `brew update`, rather than the
-// intended shared-library store layout.
-func storeCloneCheckout(prefix string) bool {
-	git := filepath.Join(prefix, ".git")
-	if info, err := os.Stat(git); err != nil || !info.IsDir() {
-		return false
-	}
-	config, err := os.ReadFile(filepath.Join(git, "config"))
+// ensureFrmntStoreForUse provisions a previously absent store before an
+// authorized mutation. Existing unowned or damaged stores require explicit
+// `frmnt store init` repair instead of implicit destructive changes.
+func ensureFrmntStoreForUse(ctx context.Context, cfg config.Config) error {
+	return ensureFrmntStoreMode(ctx, cfg, false)
+}
+
+func ensureFrmntStoreMode(ctx context.Context, cfg config.Config, explicit bool) error {
+	layout, err := storeLayoutFor(cfg)
 	if err != nil {
-		return false
+		return err
 	}
-	return bytes.Contains(config, []byte("github.com/Homebrew/brew")) ||
-		bytes.Contains(config, []byte("github.com/homebrew/brew"))
+	lock, err := state.Acquire(ctx, filepath.Join(cfg.Paths.State, "store.lock"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	rootInfo, rootErr := os.Lstat(layout.prefix)
+	if rootErr != nil && !os.IsNotExist(rootErr) {
+		return rootErr
+	}
+	if rootErr != nil {
+		if err := os.MkdirAll(filepath.Dir(layout.prefix), 0700); err != nil {
+			return err
+		}
+		if err := os.Mkdir(layout.prefix, 0700); err != nil {
+			return err
+		}
+		if err := writeStoreMarker(layout.prefix); err != nil {
+			return err
+		}
+	} else {
+		if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
+			return fmt.Errorf("frmnt store path must be a real directory: %s", layout.prefix)
+		}
+		marked, err := readStoreMarker(layout.prefix)
+		if err != nil {
+			return err
+		}
+		if !marked {
+			if !explicit {
+				return fmt.Errorf("frmnt store path exists but is not owned by frmnt (missing marker): %s; run frmnt store init", layout.prefix)
+			}
+			entries, err := os.ReadDir(layout.prefix)
+			if err != nil {
+				return err
+			}
+			recognized := len(entries) == 0
+			link := filepath.Join(layout.prefix, "Library", "Homebrew")
+			if info, err := os.Lstat(link); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					if same, _ := samePhysicalTarget(link, layout.library); same {
+						recognized = true
+					} else {
+						return fmt.Errorf("frmnt store library link points elsewhere: %s", link)
+					}
+				} else if info.IsDir() && storeCloneCheckout(layout.prefix) && libraryLooksHomebrew(link) {
+					recognized = true
+				} else if !info.IsDir() || !storeCloneCheckout(layout.prefix) {
+					return fmt.Errorf("frmnt store library path exists and is not a symlink: %s", link)
+				}
+			}
+			brew := filepath.Join(layout.prefix, "bin", "brew")
+			if info, err := os.Lstat(brew); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("frmnt store brew entrypoint must not be a symlink: %s", brew)
+				}
+				if !info.Mode().IsRegular() {
+					return fmt.Errorf("frmnt store brew entrypoint is not a regular file: %s", brew)
+				}
+			}
+			if !recognized {
+				return fmt.Errorf("frmnt store path is not empty or a recognized frmnt store layout: %s", layout.prefix)
+			}
+			if err := writeStoreMarker(layout.prefix); err != nil {
+				return err
+			}
+		}
+	}
+	// Validate owned/recognized layout structure before any mutation.
+	if err := ensureStoreDirs(layout.prefix); err != nil {
+		return err
+	}
+	if _, err := readStoreMarker(layout.prefix); err != nil {
+		return err
+	}
+	link := filepath.Join(layout.prefix, "Library", "Homebrew")
+	if info, err := os.Lstat(link); err == nil {
+		if info.Mode()&os.ModeSymlink == 0 {
+			if info.IsDir() && storeCloneCheckout(layout.prefix) {
+				if !explicit {
+					return fmt.Errorf("frmnt store contains an accidental Homebrew checkout at %s; run frmnt store init to repair it", link)
+				}
+				if err := cleanupStoreClone(layout.prefix); err != nil {
+					return err
+				}
+				if err := os.Symlink(layout.library, link); err != nil {
+					return err
+				}
+			} else {
+				return fmt.Errorf("frmnt store library path exists and is not a symlink: %s", link)
+			}
+		} else {
+			same, err := samePhysicalTarget(link, layout.library)
+			if err != nil {
+				return err
+			}
+			if !same {
+				return fmt.Errorf("frmnt store library link points elsewhere: %s", link)
+			}
+		}
+	} else if os.IsNotExist(err) {
+		if err := os.Symlink(layout.library, link); err != nil {
+			return err
+		}
+	} else {
+		return err
+	}
+	if err := writeStoreBrew(layout); err != nil {
+		return err
+	}
+	configDir := filepath.Join(layout.prefix, "config")
+	info, err := os.Lstat(configDir)
+	if os.IsNotExist(err) {
+		if err := os.Mkdir(configDir, 0700); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("frmnt store config path must be a real directory: %s", configDir)
+	}
+	return nil
+}
+
+// inspectFrmntStore reports whether the configured store is ready without
+// creating or repairing anything. An absent store is reported separately from
+// a damaged store.
+func inspectFrmntStore(cfg config.Config) (bool, string, error) {
+	layout, err := storeLayoutFor(cfg)
+	if err != nil {
+		return false, "", err
+	}
+	info, err := os.Lstat(layout.prefix)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, "not initialized", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return false, "damaged", fmt.Errorf("frmnt store path must be a real directory: %s", layout.prefix)
+	}
+	marked, err := readStoreMarker(layout.prefix)
+	if err != nil {
+		return false, "damaged", err
+	}
+	if !marked {
+		return false, "unowned", fmt.Errorf("frmnt store path exists but is not owned by frmnt (missing marker): %s; run frmnt store init", layout.prefix)
+	}
+	for _, dir := range []string{filepath.Join(layout.prefix, "bin"), filepath.Join(layout.prefix, "Library"), filepath.Join(layout.prefix, "Library", "Taps")} {
+		st, err := os.Lstat(dir)
+		if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return false, "damaged", fmt.Errorf("frmnt store layout is incomplete: %s", dir)
+		}
+	}
+	link := filepath.Join(layout.prefix, "Library", "Homebrew")
+	linkInfo, err := os.Lstat(link)
+	if err != nil {
+		return false, "damaged", fmt.Errorf("frmnt store library link is missing: %s", link)
+	}
+	if linkInfo.Mode()&os.ModeSymlink == 0 {
+		if storeCloneCheckout(layout.prefix) && libraryLooksHomebrew(link) {
+			return false, "needs repair", fmt.Errorf("frmnt store contains an accidental Homebrew checkout; run frmnt store init to repair it")
+		}
+		return false, "damaged", fmt.Errorf("frmnt store library path is not a symlink: %s", link)
+	}
+	same, err := samePhysicalTarget(link, layout.library)
+	if err != nil || !same {
+		return false, "damaged", fmt.Errorf("frmnt store library link points elsewhere: %s", link)
+	}
+	brew := filepath.Join(layout.prefix, "bin", "brew")
+	brewInfo, err := os.Lstat(brew)
+	if err != nil || brewInfo.Mode()&os.ModeSymlink != 0 || !brewInfo.Mode().IsRegular() || brewInfo.Mode().Perm()&0111 == 0 {
+		return false, "damaged", fmt.Errorf("frmnt store brew entrypoint is not an executable regular file: %s", brew)
+	}
+	sourceScript, err := os.ReadFile(layout.source)
+	if err != nil {
+		return false, "damaged", fmt.Errorf("frmnt store source brew executable unavailable: %w", err)
+	}
+	storeScript, err := os.ReadFile(brew)
+	if err != nil || !bytes.Equal(storeScript, sourceScript) {
+		return false, "needs repair", fmt.Errorf("frmnt store brew entrypoint differs from the configured source; run frmnt store init to refresh it")
+	}
+	return true, "ready", nil
 }
 
 func frmntStoreReady(cfg config.Config) bool {
-	prefix := cfg.Paths.Store
-	if prefix == "" {
-		return false
-	}
-	brew := filepath.Join(prefix, "bin", "brew")
-	info, err := os.Lstat(brew)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return false
-	}
-	link, err := os.Lstat(filepath.Join(prefix, "Library", "Homebrew"))
-	if err != nil || link.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	taps, err := os.Stat(filepath.Join(prefix, "Library", "Taps"))
-	return err == nil && taps.IsDir()
+	ready, _, err := inspectFrmntStore(cfg)
+	return err == nil && ready
 }
 
 func (a App) store(ctx context.Context, cfg config.Config, o options) int {
@@ -230,23 +558,20 @@ func (a App) store(ctx context.Context, cfg config.Config, o options) int {
 			return 0
 		}
 	}
-	status := storeStatus{Store: "frmnt", Prefix: cfg.Paths.Store, Executable: filepath.Join(cfg.Paths.Store, "bin", "brew"), Ready: frmntStoreReady(cfg)}
-	if status.Ready {
-		pc, separate, err := a.projectStoreConfig(cfg)
+	status := storeStatus{Store: "frmnt", Prefix: cfg.Paths.Store, Executable: filepath.Join(cfg.Paths.Store, "bin", "brew")}
+	ready, condition, inspectErr := inspectFrmntStore(cfg)
+	status.Ready = ready
+	status.Condition = condition
+	if ready {
+		e, err := a.makeEngine(frmntStoreConfig(cfg))
 		if err != nil {
 			return a.fail(err, 1)
 		}
-		if separate {
-			e, err := a.makeEngine(pc)
-			if err != nil {
-				return a.fail(err, 1)
-			}
-			snapshot, err := e.Observe(ctx)
-			if err != nil {
-				return a.fail(err, 1)
-			}
-			status.Inventory = &snapshot
+		snapshot, err := e.Observe(ctx)
+		if err != nil {
+			return a.fail(err, 1)
 		}
+		status.Inventory = &snapshot
 	}
 	if o.JSON {
 		enc := json.NewEncoder(a.Out)
@@ -254,12 +579,19 @@ func (a App) store(ctx context.Context, cfg config.Config, o options) int {
 		if err := enc.Encode(status); err != nil {
 			return a.fail(err, 1)
 		}
+		if inspectErr != nil {
+			return a.fail(inspectErr, 1)
+		}
 		return 0
 	}
 	st := newStyles(a.Out)
 	fmt.Fprintf(a.Out, "  %s %s %s\n", st.bold("frmnt store"), st.dim("•"), st.accent(status.Prefix))
 	fmt.Fprintf(a.Out, "  %s %s\n", st.bold("Executable"), st.accent(status.Executable))
 	if !status.Ready {
+		if inspectErr != nil {
+			fmt.Fprintln(a.Out, "  "+st.warning(condition)+" "+st.dim("— "+inspectErr.Error()))
+			return 1
+		}
 		fmt.Fprintln(a.Out, "  "+st.warning("not initialized")+" "+st.dim("— run frmnt store init; project and exec will initialize it on first use"))
 		return 0
 	}
@@ -271,25 +603,34 @@ func (a App) store(ctx context.Context, cfg config.Config, o options) int {
 	return 0
 }
 
-// gcStore clears the configured dedicated project/exec store. The frmnt
-// store is disposable: project declarations, claims, pins and retained
-// leases do not keep packages there across an explicit gc.
-func (a App) gcStore(ctx context.Context, cfg config.Config, o options) int {
+func projectStoreRequest(pc config.Config, o options) reconcile.Request {
+	if pc.StoreSourceBrewExecutable != "" {
+		return reconcile.Request{Kind: "gc", Clear: true, Prune: true}
+	}
+	// Legacy native alternate stores are not disposable: only scoped managed
+	// packages may be collected, never every package in an arbitrary prefix.
+	return reconcile.Request{Kind: "gc", Prune: o.Prune}
+}
+
+// projectStorePreview previews collecting the configured dedicated project
+// store.
+func (a App) projectStorePreview(ctx context.Context, cfg config.Config, o options) (config.Config, reconcile.Result, bool, error) {
 	pc, pe, separate, err := a.makeProjectEngine(cfg)
-	if err != nil {
-		return a.fail(err, 1)
+	if err != nil || !separate {
+		return pc, reconcile.Result{}, separate, err
 	}
-	if !separate {
-		return 0
+	r, err := pe.Preview(ctx, projectStoreRequest(pc, o))
+	return pc, r, true, err
+}
+
+// projectStoreRun collects the configured dedicated project store with
+// progress and confirmation.
+func (a App) projectStoreRun(ctx context.Context, cfg config.Config, o options) (config.Config, reconcile.Result, bool, error) {
+	pc, pe, separate, err := a.makeProjectEngine(cfg)
+	if err != nil || !separate {
+		return pc, reconcile.Result{}, separate, err
 	}
-	req := reconcile.Request{Kind: "gc", Clear: true, Prune: true}
-	if o.DryRun {
-		r, err := pe.Preview(ctx, req)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		return a.renderStoreResult(o, pc, r)
-	}
+	req := projectStoreRequest(pc, o)
 	req.Confirm = func(p plan.Plan) error {
 		st := newStyles(a.Err)
 		for _, v := range p.Remove {
@@ -299,7 +640,11 @@ func (a App) gcStore(ctx context.Context, cfg config.Config, o options) int {
 		if pc.ProjectStore != "frmnt" && pc.ProjectStore != "" {
 			label = "project store"
 		}
-		if o.Yes || a.confirm("Empty the "+label+" and remove these packages?") {
+		prompt := "Empty the " + label + " and remove these packages?"
+		if pc.StoreSourceBrewExecutable == "" {
+			prompt = "Remove these managed project-store packages?"
+		}
+		if o.Yes || a.confirm(prompt) {
 			return nil
 		}
 		return errors.New(label + " cleanup declined")
@@ -307,7 +652,30 @@ func (a App) gcStore(ctx context.Context, cfg config.Config, o options) int {
 	runCtx, stopProgress := a.withProgress(ctx, o)
 	r, err := pe.Run(runCtx, req)
 	stopProgress()
-	a.renderStoreResult(o, pc, r)
+	return pc, r, true, err
+}
+
+// gcStore clears the configured dedicated project/exec store. The frmnt
+// store is disposable: project declarations, claims, pins and retained
+// leases do not keep packages there across an explicit gc.
+func (a App) gcStore(ctx context.Context, cfg config.Config, o options) int {
+	if o.DryRun {
+		pc, r, separate, err := a.projectStorePreview(ctx, cfg, o)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if !separate {
+			return 0
+		}
+		return a.renderStoreResult(o, pc, r)
+	}
+	pc, r, separate, err := a.projectStoreRun(ctx, cfg, o)
+	if !separate && err == nil {
+		return 0
+	}
+	if separate {
+		a.renderStoreResult(o, pc, r)
+	}
 	if err != nil {
 		return a.fail(err, 1)
 	}

@@ -122,10 +122,21 @@ func (e Engine) Project(ctx context.Context, dir string) (state.Project, error) 
 	return state.Project{}, errors.New("no registered project in this directory")
 }
 func (e Engine) Reserve(ctx context.Context, ids []model.ID, pid int, start string) (string, error) {
+	return e.reserve(ctx, ids, pid, start, false)
+}
+
+// ReserveRetained records an execution reservation that is protected from the
+// moment it is created, so a wrapper crash before child completion cannot make
+// its package closure look stale.
+func (e Engine) ReserveRetained(ctx context.Context, ids []model.ID, pid int, start string) (string, error) {
+	return e.reserve(ctx, ids, pid, start, true)
+}
+
+func (e Engine) reserve(ctx context.Context, ids []model.ID, pid int, start string, retained bool) (string, error) {
 	token := newID()
 	err := e.WithState(ctx, func(db *state.Store, s state.Scope) error {
 		return db.Update(ctx, s, func(d *state.Data) error {
-			d.Leases = append(d.Leases, state.Lease{Token: token, IDs: union(nil, ids), PID: pid, ProcessStart: start, Started: e.now()})
+			d.Leases = append(d.Leases, state.Lease{Token: token, IDs: union(nil, ids), PID: pid, ProcessStart: start, Started: e.now(), Retained: retained, FormatVersion: 1})
 			return nil
 		})
 	})
