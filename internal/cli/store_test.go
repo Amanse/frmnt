@@ -430,6 +430,14 @@ func TestProjectAndShellRouteToFrmntStore(t *testing.T) {
 			t.Fatalf("%s did not target frmnt store: %s", command, text)
 		}
 	}
+	for _, args := range [][]string{{"exec", "cowsay", "Hello"}, {"sh"}, {"cleanup"}} {
+		out.Reset()
+		errOut.Reset()
+		prefix := []string{"--config", f.configPath, "--project", "--dry-run", "--file", projectDir, "bundle"}
+		if code := a.Run(context.Background(), append(prefix, args...)); code != 0 {
+			t.Fatalf("project bundle %v: code=%d %s", args, code, errOut.String())
+		}
+	}
 }
 
 func TestGCAlwaysClearsFrmntStore(t *testing.T) {
@@ -590,6 +598,63 @@ func TestStorePathSafetyAndForeignDirectories(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsNativeCaseAliases(t *testing.T) {
+	f := newStoreFixture(t, nil, false)
+	alias := filepath.Join(f.root, "SOURCE")
+	if _, err := os.Stat(alias); os.IsNotExist(err) {
+		t.Skip("filesystem is case sensitive")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	gitConfig := filepath.Join(f.source, ".git", "config")
+	if err := os.MkdirAll(filepath.Dir(gitConfig), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gitConfig, []byte("url = https://github.com/Homebrew/brew\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{alias, filepath.Join(alias, "new-store")} {
+		cfg := f.cfg
+		cfg.Paths.Store = path
+		if err := ensureFrmntStore(cfg); err == nil || !strings.Contains(err.Error(), "overlaps") {
+			t.Fatalf("native case alias accepted: %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(gitConfig); err != nil {
+		t.Fatalf("source checkout modified: %v", err)
+	}
+}
+
+func TestStoreRejectsSymlinkedWriteDirectories(t *testing.T) {
+	f := newStoreFixture(t, nil, true)
+	for _, name := range []string{"opt", "Cellar", "config/homebrew"} {
+		path := filepath.Join(f.store, name)
+		if err := os.Symlink(f.source, path); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureFrmntStoreForUse(context.Background(), f.cfg); err == nil {
+			t.Fatalf("store accepted external write directory %s", name)
+		}
+		if ready, _, err := inspectFrmntStore(f.cfg); err == nil || ready {
+			t.Fatalf("store status accepted external write directory %s", name)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLegacyStoreCasksBlockSystemCaskMutations(t *testing.T) {
+	f := newStoreFixture(t, nil, true)
+	if err := os.MkdirAll(filepath.Join(f.store, "Caskroom", "firefox"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := f.app(&bytes.Buffer{}, &bytes.Buffer{})
+	if err := a.checkCask(context.Background(), f.cfg, model.ID{Kind: model.Cask, Name: "firefox"}); err == nil || !strings.Contains(err.Error(), "legacy casks") {
+		t.Fatalf("legacy cask collision allowed: %v", err)
+	}
+}
+
 func TestAutomaticStoreUseRequiresExplicitRepair(t *testing.T) {
 	f := newStoreFixture(t, nil, false)
 	link := filepath.Join(f.store, "Library", "Homebrew")
@@ -597,6 +662,9 @@ func TestAutomaticStoreUseRequiresExplicitRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(link, "brew.sh"), []byte("# clone\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(link, "untracked"), []byte("keep me\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(f.store, ".git"), 0700); err != nil {
@@ -619,6 +687,13 @@ func TestAutomaticStoreUseRequiresExplicitRepair(t *testing.T) {
 	}
 	if !frmntStoreReady(f.cfg) {
 		t.Fatal("store not ready after explicit repair")
+	}
+	backups, err := filepath.Glob(filepath.Join(f.store, ".frmnt-repair-*"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("repair backup: %v %v", backups, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(backups[0], "Homebrew", "untracked")); err != nil || string(data) != "keep me\n" {
+		t.Fatalf("repair lost untracked file: %q %v", data, err)
 	}
 }
 

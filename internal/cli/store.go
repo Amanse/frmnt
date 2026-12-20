@@ -67,14 +67,40 @@ func resolvePhysicalPath(p string) (string, error) {
 	}
 }
 
-func pathsOverlap(a, b string) bool {
-	a, b = filepath.Clean(a), filepath.Clean(b)
-	rel, err := filepath.Rel(a, b)
+// pathContains also compares existing ancestors by file identity. EvalSymlinks
+// alone does not normalize case or Unicode aliases on macOS volumes.
+func pathContains(root, path string) (bool, error) {
+	rel, err := filepath.Rel(root, path)
 	if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
-		return true
+		return true, nil
 	}
-	rel, err = filepath.Rel(b, a)
-	return err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))))
+	rootInfo, err := os.Stat(root)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for current := path; ; current = filepath.Dir(current) {
+		info, err := os.Stat(current)
+		if err == nil && os.SameFile(rootInfo, info) {
+			return true, nil
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		if filepath.Dir(current) == current {
+			return false, nil
+		}
+	}
+}
+
+func pathsOverlap(a, b string) (bool, error) {
+	contains, err := pathContains(a, b)
+	if contains || err != nil {
+		return contains, err
+	}
+	return pathContains(b, a)
 }
 
 func storeLayoutFor(cfg config.Config) (storeLayout, error) {
@@ -126,15 +152,26 @@ func storeLayoutFor(cfg config.Config) (storeLayout, error) {
 		return layout, fmt.Errorf("resolve frmnt store path: %w", err)
 	}
 	// Reject physical aliases or nesting with native prefixes and sensitive roots.
-	sensitive := []string{sourceRoot}
-	for _, candidate := range []string{cfg.Brew.Prefix, cfg.Malt.Prefix} {
-		if resolvedPrefix, err := resolvePhysicalPath(candidate); err == nil {
-			sensitive = append(sensitive, resolvedPrefix)
+	for _, candidate := range []string{sourceRoot, library, cfg.Brew.Prefix, cfg.Malt.Prefix, cfg.Paths.Brewfile, cfg.Paths.State, cfg.Paths.Config} {
+		sensitivePath, err := resolvePhysicalPath(candidate)
+		if err != nil {
+			return layout, fmt.Errorf("resolve protected path %s: %w", candidate, err)
+		}
+		overlap, err := pathsOverlap(physical, sensitivePath)
+		if err != nil {
+			return layout, err
+		}
+		if overlap {
+			return layout, fmt.Errorf("frmnt store path overlaps protected path %s", sensitivePath)
 		}
 	}
-	for _, sensitivePath := range sensitive {
-		if pathsOverlap(physical, sensitivePath) {
-			return layout, fmt.Errorf("frmnt store path overlaps native prefix %s", sensitivePath)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		contains, err := pathContains(physical, home)
+		if err != nil {
+			return layout, err
+		}
+		if contains {
+			return layout, errors.New("frmnt store path cannot contain the home directory")
 		}
 	}
 	layout = storeLayout{prefix: prefix, physical: physical, source: resolved, sourceRoot: sourceRoot, library: library}
@@ -215,8 +252,8 @@ func libraryLooksHomebrew(path string) bool {
 	return err == nil && brewSh.Mode().IsRegular()
 }
 
-// cleanupStoreClone removes only checkout-owned paths from an accidental
-// Homebrew clone while preserving Cellar packages and any unrelated data.
+// cleanupStoreClone moves an accidental checkout into a recoverable backup,
+// preserving even untracked files and leaving installed Cellar packages alone.
 func cleanupStoreClone(prefix string) error {
 	if info, err := os.Lstat(prefix); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return errors.New("frmnt store prefix must be a real directory for repair")
@@ -224,23 +261,21 @@ func cleanupStoreClone(prefix string) error {
 	if !storeCloneCheckout(prefix) {
 		return errors.New("frmnt store does not contain a recognized Homebrew checkout")
 	}
-	if err := os.RemoveAll(filepath.Join(prefix, ".git")); err != nil {
-		return err
-	}
 	libraryDir := filepath.Join(prefix, "Library")
 	link := filepath.Join(libraryDir, "Homebrew")
-	if info, err := os.Lstat(link); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !libraryLooksHomebrew(link) {
-			return fmt.Errorf("frmnt store library path is not a repairable Homebrew checkout: %s", link)
-		}
-		if err := os.RemoveAll(link); err != nil {
-			return err
-		}
-	} else if !os.IsNotExist(err) {
+	if !libraryLooksHomebrew(link) {
+		return fmt.Errorf("frmnt store library path is not a repairable Homebrew checkout: %s", link)
+	}
+	backup, err := os.MkdirTemp(prefix, ".frmnt-repair-")
+	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(libraryDir, "Taps"), 0700); err != nil {
+	savedLibrary := filepath.Join(backup, "Homebrew")
+	if err := os.Rename(link, savedLibrary); err != nil {
 		return err
+	}
+	if err := os.Rename(filepath.Join(prefix, ".git"), filepath.Join(backup, ".git")); err != nil {
+		return errors.Join(err, os.Rename(savedLibrary, link))
 	}
 	return nil
 }
@@ -282,6 +317,25 @@ func ensureStoreDirs(prefix string) error {
 		}
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return fmt.Errorf("frmnt store path must be a real directory: %s", dir)
+		}
+	}
+	return nil
+}
+
+// These are native write destinations. A symlink at one of these roots could
+// redirect a brew mutation into a system installation or user configuration.
+func validateStoreWritableDirs(prefix string) error {
+	for _, name := range []string{"bin", "sbin", "Cellar", "Caskroom", "opt", "etc", "var", "share", "include", "lib", "libexec", "Frameworks", "Library", "Library/Taps", "config", "config/homebrew"} {
+		path := filepath.Join(prefix, name)
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("frmnt store write directory must be a real directory: %s", path)
 		}
 	}
 	return nil
@@ -350,6 +404,10 @@ func ensureFrmntStoreMode(ctx context.Context, cfg config.Config, explicit bool)
 		return err
 	}
 	defer lock.Close()
+	layout, err = storeLayoutFor(cfg)
+	if err != nil {
+		return err
+	}
 	rootInfo, rootErr := os.Lstat(layout.prefix)
 	if rootErr != nil && !os.IsNotExist(rootErr) {
 		return rootErr
@@ -367,6 +425,9 @@ func ensureFrmntStoreMode(ctx context.Context, cfg config.Config, explicit bool)
 	} else {
 		if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 			return fmt.Errorf("frmnt store path must be a real directory: %s", layout.prefix)
+		}
+		if err := validateStoreWritableDirs(layout.prefix); err != nil {
+			return err
 		}
 		marked, err := readStoreMarker(layout.prefix)
 		if err != nil {
@@ -485,6 +546,9 @@ func inspectFrmntStore(cfg config.Config) (bool, string, error) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return false, "damaged", fmt.Errorf("frmnt store path must be a real directory: %s", layout.prefix)
+	}
+	if err := validateStoreWritableDirs(layout.prefix); err != nil {
+		return false, "damaged", err
 	}
 	marked, err := readStoreMarker(layout.prefix)
 	if err != nil {

@@ -20,7 +20,7 @@ import (
 	"frmnt/internal/verify"
 )
 
-const Version = "0.1.1-dev"
+const Version = "0.1.1"
 
 type App struct {
 	Runner model.Runner
@@ -285,7 +285,7 @@ func (a App) packageDependencies(ctx context.Context, cfg config.Config, id mode
 	if cfg.StoreSourceBrewExecutable != "" {
 		brewExecutable = cfg.StoreSourceBrewExecutable
 	}
-	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"deps", "--formula", "--full-name", id.Name}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
+	r, err := a.Runner.Run(ctx, model.Command{Executable: brewExecutable, Args: []string{"deps", "--formula", "--full-name", "--include-build", "--include-implicit", id.Name}, Env: map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1"}})
 	if err != nil {
 		return nil, false, err
 	}

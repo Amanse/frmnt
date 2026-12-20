@@ -1,118 +1,188 @@
 # frmnt
 
-Declarative package management for Apple Silicon macOS. frmnt is a Go CLI with a Charm Bubble Tea v2 drift-review interface. It uses the installed Malt or Homebrew backend and a standard literal Brewfile for desired package membership.
+**Declarative packages, project development environments, and one-off tools for macOS.**
 
-## Start with read-only inspection
+frmnt wraps your installed Homebrew or Malt with a Brewfile-driven workflow. Keep the tools you use every day in a version-controlled manifest, give each project its own requirements, and run a command you only need once without adding it to your permanent setup.
+
+- **Declarative system packages.** Install and uninstall update your Brewfile. Reconciliation installs missing declarations and removes eligible dependencies that frmnt manages and no longer needs.
+- **Project development environments.** Commit a Brewfile with your project and enter an environment containing its tools. The default project store lives separately from your everyday packages.
+- **One-time execution.** Run a formula-provided command on demand. Cache it, explicitly collect it after use, or promote it into your permanent Brewfile.
+- **Homebrew and Malt.** Choose either native backend for permanent packages. frmnt tracks ownership separately for each prefix and leaves Malt's existing shim intact.
+
+frmnt is written in Go, with an interactive Charm Bubble Tea interface for choosing providers and reviewing package drift. The currently supported platform is Apple Silicon macOS.
+
+## Getting started
+
+Download the Apple Silicon archive and SHA-256 checksums from the [GitHub releases](https://github.com/Amanse/frmnt/releases) page, or build from source with Go 1.26.8 and the macOS Command Line Tools (SQLite uses CGO).
 
 ```sh
-# Build from source with Go 1.26.8.
 go build -trimpath -o bin/frmnt ./cmd/frmnt
 ./bin/frmnt version
-./bin/frmnt status
-./bin/frmnt --backend brew status --json
 ```
 
-Malt is the default backend. Its independent store uses `MALT_PREFIX` when set, otherwise `/opt/malt`. The Homebrew backend uses `/opt/homebrew` by default. Each backend has its own inventory and managed ownership; the default permanent file is `~/.local/share/frmnt/Brewfile`. The optional shim has its own directory. The project does not automatically activate aliases, replace the user’s existing Malt shim, or migrate packages between stores.
+Place the `frmnt` executable on your PATH using your preferred installation method. A Homebrew tap is [planned](docs/HOMEBREW-PACKAGING.md).
 
-For importing packages already installed, run `frmnt adopt --dry-run` and then `frmnt adopt`. It records the installed direct roots and otherwise unclaimed installed packages in the global Brewfile and records verified ownership of their dependencies, without invoking native package mutations. If the selected store is empty and the other store is populated, adoption selects the populated backend. A successful adoption saves that default backend. Use `frmnt --backend brew adopt` to explicitly adopt Homebrew or `frmnt --backend malt adopt` for Malt. `frmnt status` shows both stores and the selected store's managed count.
+### Adopt your existing installation
 
-For using an existing Brewfile such as `~/Brewfile`, set `paths.brewfile` in YAML configuration. `--file` selects an alternate manifest for a preview or registered project; it does not silently switch the global ownership root. The underlying symlink target is preserved when an explicitly managed manifest is edited.
+If your Mac already has packages installed through Homebrew, start with a preview.
+
+```sh
+frmnt --backend brew adopt --dry-run
+frmnt --backend brew adopt
+frmnt status
+```
+
+For Malt, replace `brew` with `malt`. Adoption imports installed roots into the configured Brewfile, records ownership of their verified dependencies, and saves the selected backend. Packages are imported in place, so adoption does not reinstall them. Without an explicit backend, frmnt can select a populated alternate backend if the configured one is absent or verified empty.
+
+The default system manifest is `~/.local/share/frmnt/Brewfile`. To use an existing dotfiles Brewfile, set `paths.brewfile` in [your configuration](#configuration) to its absolute path. Preview adoption first so you can review which declarations will be added.
+
+## 1. Your system, declared in a Brewfile
+
+A Brewfile describes the packages that should be present. For example, you could commit the following to your dotfiles repository.
+
+```ruby
+brew "git"
+brew "jq"
+brew "ripgrep"
+cask "firefox"
+```
+
+```sh
+frmnt plan                  # Review missing packages, drift and eligible removals
+frmnt apply                 # Reconcile the system with the Brewfile
+frmnt install fd            # Add a declaration and install it
+frmnt uninstall jq          # Remove the declaration and eligible unused dependencies
+frmnt status                # See installed inventory and reconciliation state
+```
+
+Edit the Brewfile directly or use `frmnt edit`, then apply it. This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
+
+```sh
+frmnt apply --select        # Interactively choose drift to adopt or remove
+frmnt gc --dry-run          # Review eligible system orphans and cached project tools
+```
+
+Keep your Brewfile in Git to reproduce package membership on another Mac or review changes over time. Native package versions are rolling releases. Exact dependency version locking and environment-level rollback are outside the current scope.
+
+## 2. Development environments per project
+
+A project can contain a Brewfile alongside its source code. A Go project might declare the following.
+
+```ruby
+brew "go"
+brew "jq"
+brew "ripgrep"
+```
+
+From the project directory, register its Brewfile once and run your usual commands.
+
+```sh
+frmnt project add .         # Register the project's Brewfile
+frmnt --project plan        # Preview the project's required tools
+frmnt run -- go test ./...  # Install missing tools and run the test command
+frmnt shell                 # Open a shell with the project's formula paths
+frmnt --project install shellcheck  # Add a project-only declaration
+```
+
+By default, project formulae and temporary tools live in an frmnt-owned Homebrew-based prefix at `~/.local/share/frmnt/store`. A project session receives the relevant installed formula paths. Multiple projects can reuse installed tools, while the global Brewfile and the system backend's package inventory stay separate. The store is a shared package cache, so it does not offer a sandbox or exact per-project version isolation.
+
+```sh
+frmnt store status          # Inspect the separate store
+frmnt gc --projects --dry-run
+frmnt gc --projects         # Confirm collection of disposable project tools
+```
+
+Tools needed again are installed when a project runs. Packages in use by live or conservatively retained execution leases are protected from collection. Project casks and launchd service declarations are rejected because their native artifacts can be shared with the host.
+
+## 3. Run something once
+
+Use `frmnt x` (alias `exec`) when you want a tool without declaring it permanently.
+
+```sh
+frmnt x cowsay Hello
+frmnt x --formulae=jq -- jq --version
+frmnt x --formulae=jq,yq -- ./script.sh
+```
+
+If an executable has multiple known formula providers, an interactive picker lets you choose one. Specify `--formulae` for an unambiguous provider or in scripts. Provider discovery reads the source Homebrew's existing metadata cache. If it is unavailable, specify a formula explicitly.
+
+The default execution lifetime caches tools in the project store for reuse. To request collection after execution or to promote a tool, choose the corresponding flag before the command.
+
+```sh
+frmnt x --ephemeral --formulae=cowsay -- cowsay "Just this once"
+frmnt x --keep --formulae=jq -- jq --version
+```
+
+`--ephemeral` attempts to collect the now-unneeded tool when process completion is established. `--keep` declares the formula in the system Brewfile. Interactive or uncertain background execution keeps a protective lease until it can be safely released.
+
+```sh
+frmnt leases
+# After verifying the associated processes have exited:
+frmnt leases release TOKEN --yes
+```
 
 ## Configuration
 
-Default config path `~/.config/frmnt/config.yml` (XDG overrides supported). Keys are optional and defaults are merged. See [config.example.yml](docs/config.example.yml).
+The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and omitted keys use defaults. See the complete [example configuration](docs/config.example.yml).
 
 ```yaml
-backend: malt
-# frmnt: dedicated Homebrew-based store for projects, exec, and non-system tools (default).
-# ephemeral: old temporary-in-system-store mode.
-project_store: frmnt
-# paths:
-#   store: /Users/you/.local/share/frmnt/store
-MANAGE_FORMULAE: true
-MANAGE_CASKS: true
-MANAGE_TAPS: true
-MANAGE_APP_STORE: false
-MANAGE_VSCODE: false
-MANAGE_GO: false
-MANAGE_CARGO: false
-MANAGE_NPM: false
-MANAGE_UV: false
-MANAGE_KREW: false
-cache:
-  warn_gib: 5
-  prompt_gib: 10
+backend: brew             # brew or malt (default: malt)
+project_store: frmnt      # dedicated project/exec store (default)
+paths:
+  brewfile: /Users/you/dotfiles/homebrew/Brewfile
+  store: /Users/you/.local/share/frmnt/store
 ```
 
-Optional ecosystem management requires its external tool (`mas`, `code`, `go`, `cargo`, `npm`, `uv`, `kubectl-krew`) available on PATH. Inventory failures block reconciliation. These tools share their own stores independently of the selected native prefix. frmnt protects identifiable native package-manager providers and optional ownership retained by either backend's project state.
+| | Homebrew | Malt |
+|---|---|---|
+| Select for a command | `frmnt --backend brew status` | `frmnt --backend malt status` |
+| Default prefix | `/opt/homebrew` | `$MALT_PREFIX` or `/opt/malt` |
+| System ownership | Separate Homebrew scope | Separate Malt scope |
 
-## Common commands
+The default dedicated project store uses a separately configured Homebrew executable and its library, even when Malt manages system packages. It requires an available Homebrew source installation. Set `project_store: ephemeral` to use the selected system backend for temporary project execution instead. The legacy `brew` and `malt` project-store choices are supported when distinct from the system backend, with cleanup limited to managed packages.
 
-These commands may change package state when actually invoked. Begin with `--dry-run` or `status` / `plan` and inspect reported blockers.
+Formulae, casks and taps are enabled by default. Optional management of App Store apps, VS Code extensions, Go tools, Cargo crates, npm packages, uv tools and Krew plugins can be enabled in the configuration. These integrations require their respective external tools and share the native ecosystems' package stores.
 
-| Command | Behavior |
+### Using frmnt alongside existing shims
+
+The `frmnt` executable works directly after installation. It does not replace Homebrew or Malt's existing shim or edit shell startup files. An optional, separate frmnt-owned shim can be created explicitly with `frmnt shim install --name brew`; `frmnt shim env` prints the PATH opt-in for that directory. A pre-existing shell alias or function still takes precedence. The original Malt shim is preserved.
+
+## Command reference
+
+| Command | Purpose |
 |---|---|
-| `frmnt init` | Create the default managed Brewfile if absent |
-| `frmnt adopt --dry-run` / `frmnt adopt` | Import installed packages in place and record the default backend |
-| `frmnt install jq` | Declare and install a formula |
-| `frmnt install --cask firefox` | Declare and install a GUI cask if cross-backend artifact checks permit |
-| `frmnt uninstall jq` | Drop its declaration and remove eligible owned orphan dependencies |
-| `frmnt plan --json` | Read-only structured reconciliation plan |
-| `frmnt apply` | Reconcile desired state and verified managed orphans |
-| `frmnt apply --adopt-all` | Declare eligible drift roots |
-| `frmnt apply --prune` | Preview and explicitly confirm removal of eligible drift |
-| `frmnt apply --select` | Open Bubble Tea fuzzy multi-select drift review |
-| `frmnt edit` | Edit the Brewfile, then apply explicitly |
-| `frmnt exec jq -- --version` | Run a cached temporary formula-provided command |
-| `frmnt exec --formulae=jq,yq -- ./script.sh` | Run a command with selected installed keg paths |
-| `frmnt exec --ephemeral cowsay Hello` | Release the temporary claim and collect its verified unneeded closure when the session is proven inactive |
-| `frmnt exec --keep jq -- --version` | Promote the tool to the permanent Brewfile |
-| `frmnt gc` | Collect system managed orphans and always clear the frmnt project/exec store |
-| `frmnt gc --cache` | Clear the frmnt store and explicitly confirm native stale cache/version cleanup |
-| `frmnt project add /path/to/project` | Register its Brewfile and protect shared project roots |
-| `frmnt run -- command` / `frmnt shell` | Registered project execution environment |
-| `frmnt project move OLD NEW` / `frmnt project remove PATH` | Relocate or unregister project claims |
-| `frmnt gc --projects` | Empty only the frmnt project/exec store |
-| `frmnt store status` / `frmnt store init` | Inspect or initialize the frmnt project/exec store |
-| `frmnt history` / `frmnt restore ID --dry-run` | Inspect journal and preview restoring previous desired bytes |
-| `frmnt leases` | Inspect active, retained, stale, or unknown execution protection |
-| `frmnt upgrade [NAME]`, `frmnt update` | Explicit package and metadata updates |
-| `frmnt pin NAME`, `frmnt unpin NAME` | Native explicit pin operations |
-| `frmnt services start FORMULA` | Explicit native service controls |
+| `frmnt init` | Create the global Brewfile if absent |
+| `frmnt adopt --dry-run` / `frmnt adopt` | Preview or import existing packages |
+| `frmnt status` / `frmnt plan --json` | Inspect inventory, drift and reconciliation |
+| `frmnt apply --adopt-all` | Declare eligible unmanaged roots |
+| `frmnt apply --prune` | Explicitly approve removal of eligible drift |
+| `frmnt install --cask firefox` | Declare a system cask, subject to collision checks |
+| `frmnt project list` / `frmnt project remove PATH` | Manage project registrations |
+| `frmnt project move OLD NEW` | Relocate a registered project |
+| `frmnt store init` | Explicitly initialize or repair the dedicated store |
+| `frmnt gc` | Collect managed system orphans and eligible disposable-store packages |
+| `frmnt gc --cache` | Also confirm stale native cache and older-version cleanup |
+| `frmnt history` / `frmnt restore ID --dry-run` | Inspect operation history and preview restoring declarations |
+| `frmnt update` / `frmnt upgrade [NAME]` | Explicit metadata or package updates |
+| `frmnt pin NAME` / `frmnt unpin NAME` | Control native pins |
+| `frmnt services start FORMULA` | Control native system services |
 
-When a bare `exec`/`x` command has multiple provider formulae (for example `go`), an interactive terminal shows a comma-style fuzzy picker; use `--formulae=NAME` for noninteractive selection. Plan output keeps `Retained` summarized to a count; pass `--verbose`/`-v` or `--json` for the full retained list and all inventory warnings. Read-only native-compatible prefix queries and selected `bundle` aliases are supported. Unknown commands are rejected rather than forwarded to another package manager. Use native Homebrew or Malt independently when needed.
-
-## Terminal output
-
-Human output is styled only on an interactive terminal (respect `NO_COLOR` and `TERM=dumb`; `FORCE_COLOR=1`/`CLICOLOR_FORCE=1` force ANSI). The most important state is highlighted first: `frmnt status`/`plan` prints a bold green `All in sync` headline when nothing needs action, or a highlighted `Out of sync` / attention headline with counts and colored `Install`, `Remove`, `Drift`, and `Blocked` groups. Warnings and errors use amber/red labels; package names, paths, and verification state are emphasized. `--json` remains unstyled machine output.
-
-While a native mutation runs on a terminal (install, remove, upgrade, update, cache cleanup), frmnt shows a transient two-part progress panel on stderr: `[1/N] Installing formula NAME`, an animated progress bar tied to package index/total, and the latest line of native backend output below it. The panel is cleared before any final success, error, or prompt output and is omitted on noninteractive/redirected output, `--json`, and dry runs. It respects the actual terminal width, including narrow terminals. Forced colors follow `NO_COLOR` and `TERM=dumb` precedence (they still disable ANSI); tests set `TERM` explicitly.
-
-## Optional shim
-
-```sh
-./bin/frmnt shim install --name brew
-./bin/frmnt shim env
-```
-
-The first command creates only a frmnt-owned file in its dedicated data-directory `shims/`. The second prints a shell command for a deliberate PATH opt-in. An existing `brew` alias or function in Zsh still takes precedence unless the user explicitly changes their own shell configuration. `frmnt shim uninstall --name brew` only removes an exact verified frmnt-owned shim. The original Malt shim is untouched.
+Use `--dry-run` on mutations to inspect the proposed action. `--json` produces structured output, and `--verbose` displays detailed retained packages and inventory warnings. Selected Homebrew `bundle` aliases and read-only prefix queries are supported.
 
 ## Safety and current limitations
 
-- Homebrew and Malt inventories are independently verified against installed receipts or Malt's local database/physical artifacts before destructive reconciliation. Unverified or incomplete dependencies block unsafe removal. Native Brewfile dynamic Ruby and unsupported options are preserved as errors rather than executed by the wrapper.
-- Malt 0.25.9 does not persist cask dependency edges in its schema. Such uncertainty can block automatic removal until dependable evidence is available. Homebrew casks use recorded receipt dependencies when present.
-- If the other backend currently manages casks, frmnt conservatively blocks a cask install/removal/upgrade whose artifact disjointness cannot be established. This prevents deleting or replacing another backend's application. A single cask-management backend is the current reliable workflow. The disposable frmnt store rejects cask declarations and service controls entirely.
-- Homebrew formula bottle availability is checked for the target and dependency recipes. An explicit `--allow-source` permits source builds. Native dependency fallback behavior and metadata races remain controlled by Homebrew.
-- The default `project_store: frmnt` is a dedicated Homebrew-based store at `paths.store` (default `~/.local/share/frmnt/store`). frmnt initializes it with a private `bin/brew` entrypoint linked to the configured Homebrew library, an ownership marker (`.frmnt-store`), and store-private Homebrew user configuration for trust/services env, so `frmnt run`/`shell`, `--project apply/install`, and non-`--keep` `exec`/`x` install project and temporary tools there without touching `/opt/homebrew` or the system Brewfile. Read-only previews (`status`, `plan`, `--dry-run`) never create, initialize, or repair the store; an absent store previews as empty and a damaged/unowned store reports its condition. Provisioning happens only on an authorized mutation; an existing unowned or clone-damaged store requires explicit `frmnt store init` repair, which preserves unrelated files and installed packages. Provider discovery reads the source Homebrew metadata cache (`api/internal/executables.txt`) directly instead of `brew which-formula`, so previews never trigger `brew update` or clone metadata. Casks and service-bearing project declarations are rejected in the disposable store because their shared `/Applications`/launchd artifacts cannot be isolated; legacy casks in the store are retained and reported rather than removed. `frmnt store status` observes the frmnt store independently of the configured routing mode and verifies the source/library/entrypoint layout. `frmnt gc` clears the disposable frmnt store (ignoring project declarations, claims, pins, and disabled kinds) while preserving packages protected by live, retained, or legacy-ambiguous execution leases; `frmnt gc --projects` clears only the frmnt store. Store clearing forces removal of all versions/pins only inside this disposable store. Store clearing asks for confirmation on a terminal; use `frmnt gc --yes` noninteractively. `frmnt gc --json` emits one structured document with `system`, `store`, optional `cache`, and `errors` fields. Packages needed again are reinstalled per project or exec. Ordinary exec/temporary tools cache in the frmnt store until `gc`. A live execution lease from a still-running process protects its package closure; interactive terminal commands are conservatively treated as uncertain because the child shares the terminal foreground group, so frmnt reports `lease retained` and retains its protection until explicit release. `--keep` remains the explicit promotion path into the system store. `project_store: ephemeral` preserves the old temporary-in-system-store behavior for compatibility, carrying project options and prerequisite taps into the temporary request without editing the system Brewfile. Legacy `project_store: brew|malt` GC is scoped to managed packages rather than clearing an arbitrary native prefix. Detached children can escape process groups; after confirming an uncertain process is inactive, release its lease with `frmnt leases release TOKEN --yes` (leases are listed across system and project scopes with explicit scope identity). Ordinary executions with a proven completed process group cache tools for seven days.
-- Manifest history restores declarations and reconciles available versions. Homebrew does not provide exact version rollback as a general capability. Native application data is preserved by ordinary uninstall when supported by the cask; `frmnt zap --cask NAME` is an explicit, confirmed Homebrew-only request.
-- Optional ecosystems use their own native package manager semantics. The fixture-tested adapters need real integration coverage on an isolated machine with each enabled external tool. Some cask scripts, advanced Bundle options, dynamic Ruby, exact lockfiles, and broad version rollback are outside this release’s supported behavior.
+- Destructive reconciliation requires independently verified native inventory. Incomplete dependency information blocks uncertain removals. Package ownership is tracked by backend and prefix. Cask collisions across native backends and legacy project-store casks are blocked conservatively.
+- The dedicated store requires a physical, nonoverlapping owned prefix and a verified layout. Read-only commands do not provision or repair it. Explicit clone repair moves the old checkout into a recoverable `.frmnt-repair-*` directory, preserving unrelated files.
+- Execution reservations protect tools during installation and execution. Unknown or retained leases require deliberate release. GC clears eligible disposable-store packages, including unused pinned packages and older versions there, after confirmation.
+- Native Homebrew formula bottle availability is checked before installation. `--allow-source` permits builds from source. Native dependency fallback behavior and metadata races remain controlled by Homebrew.
+- Brewfiles use a supported literal subset. Dynamic Ruby and unsupported options fail closed. History can restore declarations, but exact binary versions and application data are governed by the native backend.
+- Malt's current database does not provide complete cask dependency information. Optional ecosystem adapters and native mutation paths are tested with fixtures. Real integration coverage on a disposable Mac is still needed before considering this project production-ready.
 
 ## Development
 
 ```sh
-go test ./...
-go test -race ./...
-go vet ./...
+go test -race -count=1 -mod=readonly ./...
+go vet -mod=readonly ./...
 ```
 
-Implementation is organized into `internal/model`, `config`, read-only and mutation backend adapters, `verify`, `manifest`, `plan`, `state`, `reconcile`, `execenv`, `extensions`, `tui`, `shim`, and the CLI. See [the execution plan](docs/EXECUTION-PLAN.md), the [original decisions](docs/DECISIONS-ORIGINAL.md), and the [implementation status](docs/IMPLEMENTATION-STATUS.md).
+The code is organized around verified native inventory, a literal Brewfile parser, a dependency planner, scoped SQLite state, a reconciliation engine, and execution leases. See the [implementation plan](docs/EXECUTION-PLAN.md), [original design decisions](docs/DECISIONS-ORIGINAL.md), and [Homebrew packaging plan](docs/HOMEBREW-PACKAGING.md).

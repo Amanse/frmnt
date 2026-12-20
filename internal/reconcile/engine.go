@@ -591,6 +591,9 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	}
 	var installDeps map[model.ID][]model.ID
 	if len(otherLeases) > 0 && len(p.Install) > 0 {
+		if req.AllowSource {
+			return result, fmt.Errorf("active execution lease %s prevents source builds; build-time dependency mutations cannot be established safely", otherLeases[0].Token)
+		}
 		installDeps = map[model.ID][]model.ID{}
 		for _, a := range p.Install {
 			if e.Dependencies == nil {

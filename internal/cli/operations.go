@@ -37,6 +37,21 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 	if o.Projects {
 		return a.gcProjects(ctx, cfg, o)
 	}
+	// Normalize project aliases that require the system registration scope
+	// before routing to the dedicated store.
+	if o.Project && o.Command == "bundle" && len(o.Args) > 0 {
+		switch o.Args[0] {
+		case "exec":
+			o.Command = "run"
+		case "sh":
+			o.Command = "shell"
+		case "cleanup":
+			o.Command, o.Prune = "gc", true
+		}
+		if o.Command != "bundle" {
+			o.Args = o.Args[1:]
+		}
+	}
 	systemCfg := cfg
 	if o.Project && o.Command != "project" {
 		cwd, err := os.Getwd()
@@ -538,6 +553,15 @@ func (a App) query(ctx context.Context, cfg config.Config, e reconcile.Engine, o
 	return 0
 }
 func (a App) checkCask(ctx context.Context, cfg config.Config, id model.ID) error {
+	if cfg.Paths.Store != "" {
+		entries, err := os.ReadDir(filepath.Join(cfg.Paths.Store, "Caskroom"))
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("frmnt store cask collision check: %w", err)
+		}
+		if len(entries) > 0 {
+			return fmt.Errorf("cannot establish disjoint app artifacts for %s while the frmnt store contains legacy casks", id.Name)
+		}
+	}
 	other := cfg
 	other.Backend = model.Homebrew
 	if cfg.Backend == model.Homebrew {

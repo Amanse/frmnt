@@ -405,6 +405,24 @@ func TestActiveLeaseAllowsUnrelatedInstall(t *testing.T) {
 	}
 }
 
+func TestActiveLeaseBlocksSourceBuild(t *testing.T) {
+	ctx := context.Background()
+	e, f := fixture(t, "")
+	goID, fresh := formula("go"), formula("cowsay")
+	f.snapshot.Packages = []model.Package{packageOf(goID)}
+	e.LeaseActive = func(context.Context, state.Lease) (bool, error) { return true, nil }
+	e.Dependencies = func(context.Context, model.ID) ([]model.ID, bool, error) { return nil, true, nil }
+	if _, err := e.Reserve(ctx, []model.ID{goID}, 100, "active-start"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Run(ctx, Request{Kind: "install", Add: []model.ID{fresh}, AllowSource: true}); err == nil || !strings.Contains(err.Error(), "source builds") {
+		t.Fatalf("source build under another lease was accepted: %v", err)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("native calls: %v", f.calls)
+	}
+}
+
 func TestActiveLeaseBlocksOverlappingPromotion(t *testing.T) {
 	ctx := context.Background()
 	e, f := fixture(t, "")
