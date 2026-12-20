@@ -19,6 +19,7 @@ This file tracks every implementation change made on this branch so the work can
 - `2cf7c4e` — Prevent and repair accidental Homebrew clones in the frmnt store and use source Homebrew metadata for provider discovery.
 
 - `f7e4611` — Expand test coverage for frmnt store, gc clearing, clone repair, styling/progress, lease reaping, and streaming; fix symlink check order and serialize stream callbacks.
+- `091d3bf` — Fix review findings for store safety, leases, adoption, routing, and output.
 
 ## Implemented details
 
