@@ -1,0 +1,242 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"frmnt/internal/config"
+	"frmnt/internal/model"
+	"frmnt/internal/reconcile"
+	"frmnt/internal/tui"
+)
+
+// browse runs the interactive package browser. It only returns a selection to
+// the caller; navigation and search never modify manifests or native state.
+func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
+	if o.JSON {
+		return a.fail(errors.New("package browser is interactive and does not support --json"), 2)
+	}
+	if o.Prune || o.Select || o.AdoptAll || o.Cache || o.Ephemeral || o.Keep || o.AllowSource || o.Name != "" || o.Formulae != "" {
+		return a.fail(errors.New("browse accepts an optional query, --kind, --project, --file, --dry-run and --backend"), 2)
+	}
+	var initialQuery string
+	switch o.Command {
+	case "browse":
+		if len(o.Args) > 1 {
+			return a.fail(errors.New("browse accepts at most one search query"), 2)
+		}
+		if len(o.Args) == 1 {
+			if strings.HasPrefix(o.Args[0], "-") {
+				return a.fail(errors.New("browse query must not start with -"), 2)
+			}
+			initialQuery = o.Args[0]
+		}
+	case "search", "install", "uninstall", "remove", "rm":
+		if len(o.Args) != 0 {
+			return a.fail(errors.New("package browser accepts no positional package arguments"), 2)
+		}
+	}
+	if !isTTY(a.In) || !isTTY(a.Out) {
+		return a.fail(errors.New("package browser requires a terminal; use frmnt search QUERY or frmnt install/uninstall PACKAGE"), 2)
+	}
+	snapshot, err := e.Observe(ctx)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	title := "Browse packages"
+	if o.Command == "uninstall" || o.Command == "remove" || o.Command == "rm" {
+		title = "Uninstall packages"
+	} else if o.Command == "install" {
+		title = "Install packages"
+	} else if o.Command == "search" {
+		title = "Search packages"
+	}
+	opts := tui.PackageOptions{
+		Title:     title,
+		Backend:   cfg.Backend,
+		Prefix:    snapshot.Prefix,
+		Verified:  snapshot.Verified,
+		Query:     initialQuery,
+		Kind:      o.Kind,
+		Installed: installedPackageChoices(cfg, snapshot),
+		Search: func(searchCtx context.Context, query string, kind model.Kind) ([]tui.PackageChoice, error) {
+			return a.searchPackages(searchCtx, cfg, query, kind)
+		},
+	}
+	if !snapshot.Verified {
+		opts.Notice = "Install/remove mutations will be blocked until inventory verification succeeds."
+	}
+	selection, err := tui.SelectPackages(ctx, opts, a.In, a.Out)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if selection.Cancelled {
+		return 0
+	}
+	if len(selection.Install) == 0 && len(selection.Remove) == 0 {
+		fmt.Fprintln(a.Out, newStyles(a.Out).dim("No package changes selected"))
+		return 0
+	}
+	return a.applyPackageSelection(ctx, cfg, e, o, selection)
+}
+
+func installedPackageChoices(cfg config.Config, snapshot model.Snapshot) []tui.PackageChoice {
+	enabled := enabledKinds(cfg)
+	choices := make([]tui.PackageChoice, 0, len(snapshot.Packages))
+	for _, pkg := range snapshot.Packages {
+		if !enabled[pkg.ID.Kind] {
+			continue
+		}
+		choices = append(choices, tui.PackageChoice{
+			ID:        pkg.ID,
+			Installed: true,
+			Version:   strings.Join(pkg.Versions, ", "),
+		})
+	}
+	return choices
+}
+
+// searchPackages performs read-only native package searches. Homebrew/Malt
+// output is parsed per kind so formula and cask results retain typed IDs.
+func (a App) searchPackages(ctx context.Context, cfg config.Config, query string, kind model.Kind) ([]tui.PackageChoice, error) {
+	query = strings.TrimSpace(query)
+	if query == "" || strings.HasPrefix(query, "-") {
+		return nil, nil
+	}
+	enabled := enabledKinds(cfg)
+	var kinds []model.Kind
+	switch kind {
+	case model.Formula:
+		if enabled[model.Formula] {
+			kinds = append(kinds, model.Formula)
+		}
+	case model.Cask:
+		if enabled[model.Cask] {
+			kinds = append(kinds, model.Cask)
+		}
+	case model.Tap:
+		// Native search lists formulae/casks; installed taps remain locally
+		// filterable without inventing remote tap search results.
+		return nil, nil
+	case "":
+		if enabled[model.Formula] {
+			kinds = append(kinds, model.Formula)
+		}
+		if enabled[model.Cask] {
+			kinds = append(kinds, model.Cask)
+		}
+	default:
+		// Extension kinds are not searched through native formula/cask search.
+		return nil, nil
+	}
+	executable, env := native(cfg)
+	if cfg.StoreSourceBrewExecutable != "" {
+		executable = cfg.StoreSourceBrewExecutable
+	}
+	var out []tui.PackageChoice
+	seen := map[model.ID]bool{}
+	for _, searchKind := range kinds {
+		args := []string{"search", query, "--" + string(searchKind)}
+		r, err := a.Runner.Run(ctx, model.Command{Executable: executable, Args: args, Env: env})
+		if err != nil {
+			if searchNoMatches(r) {
+				continue
+			}
+			return nil, fmt.Errorf("%s search %q: %w", searchKind, query, err)
+		}
+		for _, choice := range parseNativeSearch(r.Stdout, searchKind) {
+			if !seen[choice.ID] {
+				seen[choice.ID] = true
+				out = append(out, choice)
+			}
+		}
+	}
+	return out, nil
+}
+
+func searchNoMatches(result model.Result) bool {
+	text := strings.ToLower(string(result.Stderr) + "\n" + string(result.Stdout))
+	return strings.Contains(text, "no formulae or casks found") ||
+		strings.Contains(text, "no formula or cask found") ||
+		strings.Contains(text, "no formulae found") ||
+		strings.Contains(text, "no formula found") ||
+		strings.Contains(text, "no casks found") ||
+		strings.Contains(text, "no cask found") ||
+		strings.Contains(text, "no packages found")
+}
+
+func parseNativeSearch(stdout []byte, kind model.Kind) []tui.PackageChoice {
+	var out []tui.PackageChoice
+	seen := map[model.ID]bool{}
+	for _, raw := range strings.Split(string(stdout), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "==>") || strings.HasPrefix(strings.ToLower(line), "error:") || strings.HasPrefix(strings.ToLower(line), "warning:") {
+			continue
+		}
+		if strings.ContainsAny(line, " \t") {
+			continue
+		}
+		id, err := model.Canonical(model.ID{Kind: kind, Name: line})
+		if err != nil {
+			continue
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, tui.PackageChoice{ID: id})
+	}
+	return out
+}
+
+// applyPackageSelection commits TUI-selected changes using the same
+// reconciliation semantics as the corresponding install/uninstall commands.
+// Install runs before uninstall when both are selected.
+func (a App) applyPackageSelection(ctx context.Context, cfg config.Config, e reconcile.Engine, o options, selection tui.PackageSelection) int {
+	for _, op := range []struct {
+		add     bool
+		ids     []model.ID
+		command string
+	}{
+		{add: true, ids: selection.Install, command: "install"},
+		{add: false, ids: selection.Remove, command: "uninstall"},
+	} {
+		if len(op.ids) == 0 {
+			continue
+		}
+		kind := "install"
+		if !op.add {
+			kind = "uninstall"
+		} else if e.IsolatedProjectStore && o.Project {
+			kind = "project"
+		}
+		req := reconcile.Request{Kind: kind, File: o.File, AllowSource: o.AllowSource}
+		if op.add {
+			req.Add = op.ids
+		} else {
+			req.Remove = op.ids
+		}
+		if o.DryRun {
+			r, err := e.Preview(ctx, req)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			if code := a.renderResult(o, cfg, r); code != 0 {
+				return code
+			}
+			continue
+		}
+		runCtx, stopProgress := a.withProgress(ctx, o)
+		r, err := e.Run(runCtx, req)
+		stopProgress()
+		if code := a.renderResult(o, cfg, r); code != 0 {
+			return code
+		}
+		if err != nil {
+			return a.fail(err, 1)
+		}
+	}
+	return 0
+}

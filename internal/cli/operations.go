@@ -89,6 +89,8 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 		req.Kind = "project"
 	}
 	switch o.Command {
+	case "browse":
+		return a.browse(ctx, cfg, e, o)
 	case "bundle":
 		return a.bundle(ctx, cfg, e, o)
 	case "edit":
@@ -152,6 +154,10 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			req.Confirm = nil
 		}
 	case "install", "uninstall", "remove", "rm", "tap", "untap", "zap":
+		if (o.Command == "install" || o.Command == "uninstall" || o.Command == "remove" || o.Command == "rm") &&
+			len(o.Args) == 0 && o.Formulae == "" && isTTY(a.In) && isTTY(a.Out) {
+			return a.browse(ctx, cfg, e, o)
+		}
 		add := o.Command == "install" || o.Command == "tap"
 		if add {
 			req.Kind = "install"
@@ -493,8 +499,11 @@ func native(c config.Config) (string, map[string]string) {
 }
 func (a App) query(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
 	if o.Command == "search" {
+		if len(o.Args) == 0 && !o.JSON && isTTY(a.In) && isTTY(a.Out) {
+			return a.browse(ctx, cfg, e, o)
+		}
 		if len(o.Args) != 1 || strings.HasPrefix(o.Args[0], "-") {
-			return a.fail(errors.New("search requires one query"), 2)
+			return a.fail(errors.New("search requires one query, or run on a terminal without a query to open the package browser"), 2)
 		}
 		path, env := native(cfg)
 		args := []string{"search", o.Args[0]}
@@ -833,7 +842,7 @@ func (a App) leases(ctx context.Context, base config.Config, o options) int {
 }
 func projectMutation(command string) bool {
 	switch command {
-	case "apply", "install", "uninstall", "remove", "rm", "tap", "untap", "zap", "gc", "cleanup", "autoremove", "upgrade", "update", "restore", "edit", "pin", "unpin", "services", "bundle":
+	case "apply", "install", "uninstall", "remove", "rm", "tap", "untap", "zap", "gc", "cleanup", "autoremove", "upgrade", "update", "restore", "edit", "pin", "unpin", "services", "bundle", "browse":
 		return true
 	}
 	return false

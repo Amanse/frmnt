@@ -349,6 +349,7 @@ func (a App) help() {
 		{"status [--json]", "Installed state and drift"},
 		{"plan / diff", "Preview reconciliation"},
 		{"apply", "Apply the Brewfile"},
+		{"browse [QUERY]", "Interactively search, install, and uninstall packages"},
 		{"install / uninstall", "Declare or remove packages"},
 		{"exec / x", "Run formula tools temporarily"},
 		{"run / shell", "Registered project environment"},

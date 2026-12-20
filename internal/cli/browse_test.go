@@ -1,0 +1,285 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"frmnt/internal/backend/mutate"
+	"frmnt/internal/config"
+	"frmnt/internal/model"
+	"frmnt/internal/reconcile"
+	"frmnt/internal/tui"
+)
+
+type browseRunner struct {
+	calls []model.Command
+	reply func(model.Command) (model.Result, error)
+}
+
+func (r *browseRunner) Run(_ context.Context, spec model.Command) (model.Result, error) {
+	r.calls = append(r.calls, spec)
+	if r.reply == nil {
+		return model.Result{}, nil
+	}
+	return r.reply(spec)
+}
+
+func TestParseNativeSearchFiltersHeadersAndInvalidLines(t *testing.T) {
+	stdout := []byte("==> Formulae\nripgrep\nripgrep-all\nripgrep\nError: ignored\nWarning: ignored\nnot valid\n")
+	got := parseNativeSearch(stdout, model.Formula)
+	if len(got) != 2 || got[0].ID.Name != "ripgrep" || got[0].ID.Kind != model.Formula || got[1].ID.Name != "ripgrep-all" {
+		t.Fatalf("parsed: %+v", got)
+	}
+	if got := parseNativeSearch([]byte(""), model.Cask); len(got) != 0 {
+		t.Fatalf("empty parse: %+v", got)
+	}
+}
+
+func TestSearchPackagesQueriesKindsAndSourceExecutable(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	cfg.Brew.Prefix = "/opt/homebrew"
+	cfg.Brew.Executable = "/opt/homebrew/bin/brew"
+	runner := &browseRunner{}
+	runner.reply = func(spec model.Command) (model.Result, error) {
+		if len(spec.Args) == 3 && spec.Args[0] == "search" && spec.Args[1] == "ripgrep" && spec.Args[2] == "--formula" {
+			return model.Result{Stdout: []byte("ripgrep\nripgrep-all\n")}, nil
+		}
+		if len(spec.Args) == 3 && spec.Args[2] == "--cask" {
+			return model.Result{Stderr: []byte("Error: No formulae or casks found for \"ripgrep\".")}, errors.New("exit status 1")
+		}
+		return model.Result{}, errors.New("unexpected command")
+	}
+	a := App{Runner: runner}
+	choices, err := a.searchPackages(context.Background(), cfg, "ripgrep", "")
+	if err != nil || len(choices) != 2 || choices[0].ID.Kind != model.Formula {
+		t.Fatalf("choices=%+v err=%v", choices, err)
+	}
+	if len(runner.calls) != 2 || runner.calls[0].Executable != cfg.Brew.Executable || runner.calls[0].Env["HOMEBREW_NO_AUTO_UPDATE"] != "1" {
+		t.Fatalf("calls: %+v", runner.calls)
+	}
+	// Derived frmnt store metadata search must use the source Homebrew.
+	runner.calls = nil
+	cfg.StoreSourceBrewExecutable = "/source/bin/brew"
+	cfg.Brew.Executable = "/store/bin/brew"
+	cfg.Manage.Casks = false
+	choices, err = a.searchPackages(context.Background(), cfg, "ripgrep", "")
+	if err != nil || len(choices) != 2 {
+		t.Fatalf("derived choices=%+v err=%v", choices, err)
+	}
+	if len(runner.calls) != 1 || runner.calls[0].Executable != "/source/bin/brew" || runner.calls[0].Args[2] != "--formula" {
+		t.Fatalf("derived store search calls: %+v", runner.calls)
+	}
+	// Tap and extension kinds have no remote search; blank or dash queries do
+	// not invoke native.
+	runner.calls = nil
+	if choices, err = a.searchPackages(context.Background(), cfg, "ripgrep", model.Tap); err != nil || len(choices) != 0 || len(runner.calls) != 0 {
+		t.Fatalf("tap choices=%+v err=%v calls=%+v", choices, err, runner.calls)
+	}
+	if choices, err = a.searchPackages(context.Background(), cfg, "ripgrep", "npm"); err != nil || len(choices) != 0 || len(runner.calls) != 0 {
+		t.Fatalf("extension kind choices=%+v err=%v calls=%+v", choices, err, runner.calls)
+	}
+	if choices, err = a.searchPackages(context.Background(), cfg, "--bad", model.Formula); err != nil || len(choices) != 0 || len(runner.calls) != 0 {
+		t.Fatalf("dash query choices=%+v err=%v calls=%+v", choices, err, runner.calls)
+	}
+}
+
+func TestSearchPackagesErrorsAndDisabledKinds(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	cfg.Brew.Prefix = "/opt/homebrew"
+	cfg.Brew.Executable = "/opt/homebrew/bin/brew"
+	runner := &browseRunner{reply: func(model.Command) (model.Result, error) {
+		return model.Result{Stderr: []byte("fatal backend error")}, errors.New("exit status 1")
+	}}
+	a := App{Runner: runner}
+	if _, err := a.searchPackages(context.Background(), cfg, "jq", model.Formula); err == nil || !strings.Contains(err.Error(), "formula search") {
+		t.Fatalf("expected search error: %v", err)
+	}
+	cfg.Manage.Formulae = false
+	cfg.Manage.Casks = false
+	runner.calls = nil
+	choices, err := a.searchPackages(context.Background(), cfg, "jq", "")
+	if err != nil || len(choices) != 0 || len(runner.calls) != 0 {
+		t.Fatalf("disabled search: %+v %v %+v", choices, err, runner.calls)
+	}
+}
+
+func TestInstalledPackageChoicesRespectsEnabledKinds(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Manage.Casks = false
+	snapshot := model.Snapshot{Packages: []model.Package{
+		{ID: model.ID{Kind: model.Formula, Name: "jq"}, Versions: []string{"1.7"}},
+		{ID: model.ID{Kind: model.Cask, Name: "firefox"}},
+		{ID: model.ID{Kind: model.Tap, Name: "owner/tools"}},
+	}}
+	choices := installedPackageChoices(cfg, snapshot)
+	if len(choices) != 2 || choices[0].ID.Name != "jq" || choices[0].Version != "1.7" || !choices[0].Installed || choices[1].ID.Kind != model.Tap {
+		t.Fatalf("choices: %+v", choices)
+	}
+}
+
+type browseBackend struct {
+	snapshot model.Snapshot
+	calls    []string
+	fail     model.ID
+}
+
+func (b *browseBackend) packageFor(id model.ID) model.Package {
+	pinned := false
+	return model.Package{ID: id, Versions: []string{"1"}, DependenciesComplete: true, Pinned: &pinned}
+}
+func (b *browseBackend) observe(context.Context) (model.Snapshot, error) { return b.snapshot, nil }
+func (b *browseBackend) Install(_ context.Context, id model.ID, _ mutate.Options) error {
+	b.calls = append(b.calls, "install "+id.Name)
+	if id == b.fail {
+		return errors.New("fixture install failure")
+	}
+	b.snapshot.Packages = append(b.snapshot.Packages, b.packageFor(id))
+	return nil
+}
+func (b *browseBackend) Remove(_ context.Context, id model.ID) error {
+	b.calls = append(b.calls, "remove "+id.Name)
+	for i, pkg := range b.snapshot.Packages {
+		if pkg.ID == id {
+			b.snapshot.Packages = append(b.snapshot.Packages[:i], b.snapshot.Packages[i+1:]...)
+			break
+		}
+	}
+	return nil
+}
+
+func browseEngineFixture(t *testing.T, manifest string, installed []model.ID) (config.Config, reconcile.Engine, *browseBackend, *bytes.Buffer) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	cfg.Brew.Prefix = filepath.Join(dir, "brew")
+	cfg.Brew.Executable = filepath.Join(cfg.Brew.Prefix, "bin", "brew")
+	cfg.Malt.Prefix = filepath.Join(dir, "malt")
+	cfg.Malt.Executable = filepath.Join(dir, "bin", "malt")
+	cfg.Paths.Data = filepath.Join(dir, "data")
+	cfg.Paths.Brewfile = filepath.Join(cfg.Paths.Data, "Brewfile")
+	cfg.Paths.Store = filepath.Join(cfg.Paths.Data, "store")
+	cfg.Paths.State = filepath.Join(dir, "state")
+	cfg.Paths.Config = filepath.Join(dir, "config.yml")
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cfg.Paths.Data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Paths.Brewfile, []byte(manifest), 0600); err != nil {
+		t.Fatal(err)
+	}
+	backend := &browseBackend{snapshot: model.Snapshot{Backend: model.Homebrew, Prefix: cfg.Brew.Prefix, Verified: true}}
+	for _, id := range installed {
+		backend.snapshot.Packages = append(backend.snapshot.Packages, backend.packageFor(id))
+	}
+	engine := reconcile.Engine{
+		Config: cfg, Inventory: backend.observe, Mutator: backend,
+		CheckCask: func(context.Context, model.ID) error { return nil },
+		Now:       func() time.Time { return time.Unix(1700000000, 0) },
+	}
+	var out bytes.Buffer
+	return cfg, engine, backend, &out
+}
+
+func TestApplyPackageSelectionInstallThenUninstall(t *testing.T) {
+	cfg, engine, backend, out := browseEngineFixture(t, "brew 'jq'\n", []model.ID{{Kind: model.Formula, Name: "jq"}})
+	a := App{Out: out, Err: out}
+	selection := tui.PackageSelection{
+		Install: []model.ID{{Kind: model.Formula, Name: "ripgrep"}},
+		Remove:  []model.ID{{Kind: model.Formula, Name: "jq"}},
+	}
+	if code := a.applyPackageSelection(context.Background(), cfg, engine, options{}, selection); code != 0 {
+		t.Fatalf("apply code=%d output=%s", code, out.String())
+	}
+	if len(backend.calls) != 2 || backend.calls[0] != "install ripgrep" || backend.calls[1] != "remove jq" {
+		t.Fatalf("calls: %v", backend.calls)
+	}
+	content, err := os.ReadFile(cfg.Paths.Brewfile)
+	if err != nil || !strings.Contains(string(content), `brew 'ripgrep'`) || strings.Contains(string(content), `brew 'jq'`) {
+		t.Fatalf("manifest: %q err=%v", content, err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "Installed 1 package") || !strings.Contains(text, "Removed 1 package") {
+		t.Fatalf("output: %s", text)
+	}
+}
+
+func TestApplyPackageSelectionDryRunAndFailure(t *testing.T) {
+	cfg, engine, backend, out := browseEngineFixture(t, "brew 'jq'\n", []model.ID{{Kind: model.Formula, Name: "jq"}})
+	a := App{Out: out, Err: out}
+	selection := tui.PackageSelection{
+		Install: []model.ID{{Kind: model.Formula, Name: "ripgrep"}},
+		Remove:  []model.ID{{Kind: model.Formula, Name: "jq"}},
+	}
+	if code := a.applyPackageSelection(context.Background(), cfg, engine, options{DryRun: true}, selection); code != 0 {
+		t.Fatalf("dry-run code=%d output=%s", code, out.String())
+	}
+	if len(backend.calls) != 0 {
+		t.Fatalf("dry-run mutated: %v", backend.calls)
+	}
+	content, _ := os.ReadFile(cfg.Paths.Brewfile)
+	if string(content) != "brew 'jq'\n" {
+		t.Fatalf("dry-run changed manifest: %q", content)
+	}
+	text := out.String()
+	if !strings.Contains(text, "ripgrep") || !strings.Contains(text, "jq") {
+		t.Fatalf("dry-run output: %s", text)
+	}
+	// A failed install must not run the selected removal.
+	_, engine, backend, out = browseEngineFixture(t, "brew 'jq'\n", []model.ID{{Kind: model.Formula, Name: "jq"}})
+	backend.fail = model.ID{Kind: model.Formula, Name: "ripgrep"}
+	a = App{Out: out, Err: out}
+	if code := a.applyPackageSelection(context.Background(), cfg, engine, options{}, selection); code == 0 {
+		t.Fatal("failed install returned success")
+	}
+	if len(backend.calls) != 1 || backend.calls[0] != "install ripgrep" {
+		t.Fatalf("failed install also ran removal: %v", backend.calls)
+	}
+}
+
+func TestBrowseRejectsNoninteractiveAndUnsupportedFlags(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("MALT_PREFIX", filepath.Join(dir, "malt"))
+	for _, tc := range []struct {
+		args     []string
+		contains string
+	}{
+		{[]string{"browse", "--json"}, "interactive"},
+		{[]string{"browse", "one", "two"}, "at most one"},
+		{[]string{"browse", "--prune"}, "browse accepts"},
+		{[]string{"browse"}, "requires a terminal"},
+		{[]string{"search"}, "requires one query"},
+	} {
+		var out, errOut bytes.Buffer
+		a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+		if code := a.Run(context.Background(), tc.args); code != 2 || !strings.Contains(errOut.String(), tc.contains) {
+			t.Fatalf("%v: code=%d err=%s", tc.args, code, errOut.String())
+		}
+	}
+}
