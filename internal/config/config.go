@@ -33,11 +33,13 @@ type Kinds struct {
 }
 
 type Paths struct {
-	Data     string `yaml:"data"`
-	Brewfile string `yaml:"brewfile"`
-	Store    string `yaml:"store"`
-	State    string `yaml:"state"`
-	Config   string `yaml:"config"`
+	Data           string `yaml:"data"`
+	Brewfile       string `yaml:"brewfile"`
+	Store          string `yaml:"store"`
+	Releases       string `yaml:"releases"`
+	GithubManifest string `yaml:"github_manifest,omitempty"`
+	State          string `yaml:"state"`
+	Config         string `yaml:"config"`
 }
 
 type Cache struct {
@@ -101,7 +103,7 @@ func Defaults() (Config, error) {
 	c := Config{Backend: model.Malt,
 		Brew:   BackendConfig{Prefix: "/opt/homebrew", Executable: "/opt/homebrew/bin/brew"},
 		Malt:   BackendConfig{Prefix: prefix, Executable: "/opt/homebrew/bin/malt"},
-		Paths:  Paths{Data: data, Brewfile: filepath.Join(data, "Brewfile"), Store: filepath.Join(data, "store"), State: filepath.Join(state, "frmnt"), Config: filepath.Join(conf, "frmnt", "config.yml")},
+		Paths:  Paths{Data: data, Brewfile: filepath.Join(data, "Brewfile"), Store: filepath.Join(data, "store"), Releases: filepath.Join(data, "releases"), State: filepath.Join(state, "frmnt"), Config: filepath.Join(conf, "frmnt", "config.yml")},
 		Manage: Kinds{Formulae: true, Casks: true, Taps: true}, Cache: Cache{WarnGiB: 5, PromptGiB: 10},
 		ProjectStore: "frmnt"}
 	return c, nil
@@ -163,10 +165,19 @@ func parseConfig(path string, data []byte) (Config, error) {
 	if !hasMappingKey(root, "paths", "store") {
 		c.Paths.Store = filepath.Join(c.Paths.Data, "store")
 	}
+	if !hasMappingKey(root, "paths", "releases") {
+		c.Paths.Releases = filepath.Join(c.Paths.Data, "releases")
+	}
 	if c.Paths.Config != path {
 		return Config{}, fmt.Errorf("paths.config must match loaded config path")
 	}
-	return c, c.Validate()
+	if err := c.Validate(); err != nil {
+		return c, err
+	}
+	if hasMappingKey(root, "paths", "releases") || hasMappingKey(root, "paths", "github_manifest") {
+		return c, c.ValidateReleasePaths()
+	}
+	return c, nil
 }
 
 // Validate checks paths and supported feature flags without consulting the filesystem.
@@ -174,7 +185,10 @@ func (c Config) Validate() error {
 	if c.Backend != model.Malt && c.Backend != model.Homebrew {
 		return fmt.Errorf("unsupported backend %q", c.Backend)
 	}
-	paths := map[string]string{"brew.prefix": c.Brew.Prefix, "brew.executable": c.Brew.Executable, "malt.prefix": c.Malt.Prefix, "malt.executable": c.Malt.Executable, "paths.data": c.Paths.Data, "paths.brewfile": c.Paths.Brewfile, "paths.store": c.Paths.Store, "paths.state": c.Paths.State, "paths.config": c.Paths.Config}
+	paths := map[string]string{"brew.prefix": c.Brew.Prefix, "brew.executable": c.Brew.Executable, "malt.prefix": c.Malt.Prefix, "malt.executable": c.Malt.Executable, "paths.data": c.Paths.Data, "paths.brewfile": c.Paths.Brewfile, "paths.store": c.Paths.Store, "paths.releases": c.Paths.Releases, "paths.state": c.Paths.State, "paths.config": c.Paths.Config}
+	if c.Paths.GithubManifest != "" {
+		paths["paths.github_manifest"] = c.Paths.GithubManifest
+	}
 	for key, p := range paths {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || strings.ContainsRune(p, '\x00') {
 			return fmt.Errorf("%s must be a clean absolute path", key)
@@ -213,6 +227,28 @@ func (c Config) Validate() error {
 	return nil
 }
 
+// ValidateReleasePaths is required when constructing the release scope. An
+// older native-only configuration can have its data directory in a native
+// prefix, so its derived release path must not invalidate native operations.
+func (c Config) ValidateReleasePaths() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	contains := func(root, path string) bool {
+		rel, err := filepath.Rel(root, path)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	if contains(c.Paths.Releases, c.Paths.Data) {
+		return fmt.Errorf("paths.releases cannot contain paths.data")
+	}
+	for _, protected := range []string{c.Brew.Prefix, c.Malt.Prefix, c.Paths.Store, c.Paths.State, c.Paths.Config, c.Paths.Brewfile, c.Paths.GithubManifest} {
+		if protected != "" && (contains(c.Paths.Releases, protected) || contains(protected, c.Paths.Releases)) {
+			return fmt.Errorf("paths.releases overlaps protected path %s", protected)
+		}
+	}
+	return nil
+}
+
 // The accepted YAML subset contains mappings and explicitly typed scalars.
 // Reject aliases, merge keys, nulls and implicit numeric conversions before
 // decoding into defaults.
@@ -228,7 +264,7 @@ var configSchema = schema{
 	"backend":         stringType,
 	"brew":            schema{"prefix": stringType, "executable": stringType},
 	"malt":            schema{"prefix": stringType, "executable": stringType},
-	"paths":           schema{"data": stringType, "brewfile": stringType, "store": stringType, "state": stringType, "config": stringType},
+	"paths":           schema{"data": stringType, "brewfile": stringType, "store": stringType, "releases": stringType, "github_manifest": stringType, "state": stringType, "config": stringType},
 	"cache":           schema{"warn_gib": intType, "prompt_gib": intType},
 	"project_store":   stringType,
 	"MANAGE_FORMULAE": boolType, "MANAGE_CASKS": boolType, "MANAGE_TAPS": boolType,

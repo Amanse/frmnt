@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
 	"frmnt/internal/model"
@@ -306,6 +307,16 @@ func (p *parser) key() (string, error) {
 	return k, p.err
 }
 func Parse(source []byte) (Document, error) {
+	return parse(source, false)
+}
+
+// ParseGitHub parses the literal companion manifest. It intentionally does not
+// accept native Bundle directives, and ordinary Parse does not accept github.
+func ParseGitHub(source []byte) (Document, error) {
+	return parse(source, true)
+}
+
+func parse(source []byte, github bool) (Document, error) {
 	if len(source) > 16<<20 {
 		return Document{}, fmt.Errorf("manifest exceeds 16 MiB")
 	}
@@ -330,6 +341,11 @@ func Parse(source []byte) (Document, error) {
 		}
 		name := p.t.val
 		kind, ok := kinds[name]
+		allowedOptions := options[name]
+		if github {
+			kind, ok = "github", name == "github"
+			allowedOptions = keys("version,asset,bin,sha256,checksums")
+		}
 		if !ok {
 			return Document{}, p.fail("unsupported directive " + name)
 		}
@@ -350,7 +366,11 @@ func Parse(source []byte) (Document, error) {
 		} else if !validName(id.Name) {
 			return Document{}, p.fail("invalid package name")
 		}
-		id = normalize(id)
+		if github {
+			id.Name = strings.ToLower(id.Name)
+		} else {
+			id = normalize(id)
+		}
 		if id.Name == "" {
 			return Document{}, p.fail("invalid normalized package name")
 		}
@@ -376,7 +396,7 @@ func Parse(source []byte) (Document, error) {
 			if e != nil {
 				return Document{}, e
 			}
-			if !options[name][k] {
+			if !allowedOptions[k] {
 				return Document{}, p.fail("unsupported option " + k + " for " + name)
 			}
 			if _, ok := opts[k]; ok {
@@ -413,17 +433,19 @@ func Parse(source []byte) (Document, error) {
 			}
 			id.Name = strconv.FormatInt(n, 10)
 		}
-		canonical, canonicalErr := model.Canonical(id)
-		if canonicalErr != nil {
-			return Document{}, fmt.Errorf("line %d: %w", line, canonicalErr)
+		if !github {
+			canonical, canonicalErr := model.Canonical(id)
+			if canonicalErr != nil {
+				return Document{}, fmt.Errorf("line %d: %w", line, canonicalErr)
+			}
+			id = canonical
 		}
-		id = canonical
 		if trusted, ok := opts["trusted"]; ok {
 			if _, valid := trusted.(bool); !valid {
 				return Document{}, fmt.Errorf("line %d: trusted must be a boolean", line)
 			}
 		}
-		if old, ok := seen[id]; ok && !reflect.DeepEqual(old, opts) {
+		if old, ok := seen[id]; ok && (github || !reflect.DeepEqual(old, opts)) {
 			return Document{}, fmt.Errorf("line %d: conflicting declarations for %s %s", line, kind, id.Name)
 		}
 		seen[id] = opts
@@ -445,8 +467,12 @@ func validName(s string) bool {
 	}
 	return true
 }
-func Load(path string) (Document, error) {
-	f, e := os.Open(path)
+func Load(path string) (Document, error) { return load(path, false) }
+
+func LoadGitHub(path string) (Document, error) { return load(path, true) }
+
+func load(path string, github bool) (Document, error) {
+	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if e != nil {
 		return Document{}, e
 	}
@@ -465,7 +491,7 @@ func Load(path string) (Document, error) {
 	if e != nil {
 		return Document{}, e
 	}
-	return Parse(b)
+	return parse(b, github)
 }
 
 // normalize mirrors Bundle's case and tap-prefix normalization while retaining
@@ -532,6 +558,16 @@ func (d Document) Remove(id model.ID) ([]byte, error) {
 	if _, ok := directive(id.Kind); !ok || !validName(id.Name) || !model.IsCanonical(id) {
 		return nil, fmt.Errorf("invalid manifest ID %v", id)
 	}
+	return d.remove(id)
+}
+
+// RemoveGitHub removes a companion declaration without rewriting unrelated
+// source text. The typed recipe layer validates repository identity.
+func (d Document) RemoveGitHub(repo string) ([]byte, error) {
+	return d.remove(model.ID{Kind: "github", Name: strings.ToLower(repo)})
+}
+
+func (d Document) remove(id model.ID) ([]byte, error) {
 	out := bytes.Clone(d.Source)
 	// Work backwards so source offsets remain valid.
 	for i := len(d.Entries) - 1; i >= 0; i-- {

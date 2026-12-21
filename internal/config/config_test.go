@@ -207,3 +207,41 @@ func TestSaveBackendValidatesCompleteConfigurationBeforeWriting(t *testing.T) {
 		t.Fatalf("%+v %v", c, err)
 	}
 }
+
+func TestReleasePaths(t *testing.T) {
+	cleanEnv(t)
+	path := filepath.Join(t.TempDir(), "config.yml")
+	write := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("paths:\n  data: /custom/data\n")
+	c, err := Load(path)
+	if err != nil || c.Paths.Releases != "/custom/data/releases" || c.Paths.GithubManifest != "" {
+		t.Fatalf("%+v %v", c.Paths, err)
+	}
+	write("paths:\n  data: /opt/homebrew/var/frmnt\n")
+	c, err = Load(path)
+	if err != nil || c.ValidateReleasePaths() == nil {
+		t.Fatalf("existing native-only config must load but release scope must reject overlap: %+v %v", c.Paths, err)
+	}
+	write("paths:\n  releases: /custom/releases\n  github_manifest: /custom/Brewfile.frmnt\n")
+	c, err = Load(path)
+	if err != nil || c.Paths.Releases != "/custom/releases" || c.Paths.GithubManifest != "/custom/Brewfile.frmnt" {
+		t.Fatalf("%+v %v", c.Paths, err)
+	}
+	for _, yaml := range []string{
+		"paths:\n  releases: /opt/homebrew/releases\n",
+		"paths:\n  releases: /\n",
+		"paths:\n  releases: relative\n",
+		"paths:\n  github_manifest: relative\n",
+		"paths:\n  releases: /custom/releases\n  github_manifest: /custom/releases/Brewfile.frmnt\n",
+	} {
+		write(yaml)
+		if _, err := Load(path); err == nil {
+			t.Errorf("accepted unsafe path configuration %s", yaml)
+		}
+	}
+}
