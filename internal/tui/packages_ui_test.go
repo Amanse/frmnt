@@ -170,6 +170,93 @@ func TestPackageBrowserKeyboardAndPasteTabSwitching(t *testing.T) {
 	}
 }
 
+func TestPackageBrowserLazyDescriptionsCacheAndDebounce(t *testing.T) {
+	var calls []model.ID
+	m := NewPackages(PackageOptions{
+		Backend:   model.Homebrew,
+		Verified:  true,
+		Installed: installedFixture(),
+		Describe: func(_ context.Context, id model.ID) (string, error) {
+			calls = append(calls, id)
+			if id.Name == "firefox" {
+				return "Fast, private web browser", nil
+			}
+			return "", nil
+		},
+	})
+	if cmd := m.Init(); cmd == nil {
+		t.Fatal("Init did not schedule description for initial focus")
+	}
+	m.width, m.height = 86, 24
+	// Sorted rows are tap, formula, cask. Move past the tap and formula so the
+	// cask is focused; stale ticks for earlier rows must be ignored.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	_, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if cmd == nil {
+		t.Fatal("moving focus did not schedule a description tick")
+	}
+	msg := cmd()
+	var tickMsg tea.Msg
+	switch value := msg.(type) {
+	case packageDescribeTickMsg:
+		tickMsg = value
+	case tea.BatchMsg:
+		for _, c := range value {
+			if c == nil {
+				continue
+			}
+			if tick, ok := c().(packageDescribeTickMsg); ok {
+				tickMsg = tick
+			}
+		}
+	}
+	if tickMsg == nil {
+		t.Fatalf("description tick missing in %T", msg)
+	}
+	_, cmd = m.Update(tickMsg)
+	if cmd == nil {
+		t.Fatal("description tick did not start describe command")
+	}
+	resultMsg := cmd().(packageDescribeResultMsg)
+	m.Update(resultMsg)
+	if len(calls) != 1 || calls[0].Name != "firefox" {
+		t.Fatalf("describe calls = %+v, want firefox", calls)
+	}
+	plain := ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
+	if !strings.Contains(plain, "💬  Fast, private web browser") {
+		t.Fatalf("description not rendered:\n%s", plain)
+	}
+	// Moving away and back must use the cache instead of calling Describe again.
+	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	if len(calls) != 1 {
+		t.Fatalf("description was not cached: %d calls", len(calls))
+	}
+}
+
+func TestPackageBrowserLayoutAddsSpacingAndKeepsRowsInsideWidth(t *testing.T) {
+	m := NewPackages(PackageOptions{Backend: model.Homebrew, Verified: true, Installed: installedFixture()})
+	m.width, m.height = 80, 24
+	render := m.renderPackage()
+	if render.tabsY < 0 || render.listStartY <= render.tabsY+1 {
+		t.Fatalf("tabs and list are not separated by vertical padding: tabs=%d list=%d", render.tabsY, render.listStartY)
+	}
+	if render.tabsY > 0 && strings.TrimSpace(ansi.Strip(render.lines[render.tabsY-1])) != "" {
+		t.Fatalf("expected blank line before tabs, got %q", ansi.Strip(render.lines[render.tabsY-1]))
+	}
+	if strings.TrimSpace(ansi.Strip(render.lines[render.listStartY-1])) != "" {
+		t.Fatalf("expected blank line after tabs, got %q", ansi.Strip(render.lines[render.listStartY-1]))
+	}
+	if !strings.HasPrefix(ansi.Strip(render.lines[render.listStartY]), "   ") {
+		t.Fatalf("package rows lack extra left padding: %q", ansi.Strip(render.lines[render.listStartY]))
+	}
+	for _, line := range render.lines {
+		if width := ansi.StringWidth(line); width > 80 {
+			t.Fatalf("line width %d exceeds 80: %q", width, line)
+		}
+	}
+}
+
 func TestPackageBrowserReviewUsesThemedView(t *testing.T) {
 	m := NewPackages(PackageOptions{Backend: model.Homebrew, Prefix: "/opt/homebrew", Verified: true, Installed: installedFixture()})
 	m.width, m.height = 40, 10

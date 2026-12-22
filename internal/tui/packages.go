@@ -21,9 +21,10 @@ const packageSearchDebounce = 200 * time.Millisecond
 // PackageChoice describes one package that can be installed or removed from
 // the package browser.
 type PackageChoice struct {
-	ID        model.ID
-	Installed bool
-	Version   string
+	ID          model.ID
+	Installed   bool
+	Version     string
+	Description string
 }
 
 // PackageAction is a pending package change selected in the TUI.
@@ -56,6 +57,23 @@ type PackageOptions struct {
 	// Search returns native search results for query. It must be read-only.
 	// Nil disables remote search and keeps the browser on installed packages.
 	Search func(context.Context, string, model.Kind) ([]PackageChoice, error)
+	// Describe returns an optional short package description. It is called
+	// lazily for the focused package and must be read-only. Nil disables
+	// descriptions.
+	Describe func(context.Context, model.ID) (string, error)
+}
+
+const packageDescribeDebounce = 140 * time.Millisecond
+
+type packageDescribeTickMsg struct {
+	seq int
+	id  model.ID
+}
+
+type packageDescribeResultMsg struct {
+	id          model.ID
+	description string
+	err         error
 }
 
 type packageSearchTickMsg struct {
@@ -97,6 +115,12 @@ type PackageModel struct {
 	searchCancel    context.CancelFunc
 	searchLock      sync.Mutex
 	ctx             context.Context
+	describe        func(context.Context, model.ID) (string, error)
+	descriptions    map[model.ID]string
+	describeMiss    map[model.ID]bool
+	describeLoading map[model.ID]bool
+	describePending model.ID
+	describeSeq     int
 	review          bool
 	reviewCursor    int
 	focused         bool
@@ -177,20 +201,24 @@ func prevPackageKind(current model.Kind) model.Kind {
 // normalized, deduplicated, and sorted for stable rendering.
 func NewPackages(opts PackageOptions) *PackageModel {
 	m := &PackageModel{
-		title:         opts.Title,
-		backend:       opts.Backend,
-		prefix:        opts.Prefix,
-		verified:      opts.Verified,
-		notice:        opts.Notice,
-		query:         opts.Query,
-		kind:          opts.Kind,
-		width:         80,
-		height:        24,
-		pending:       make(map[model.ID]PackageAction),
-		installedByID: make(map[model.ID]PackageChoice),
-		search:        opts.Search,
-		ctx:           context.Background(),
-		focused:       true,
+		title:           opts.Title,
+		backend:         opts.Backend,
+		prefix:          opts.Prefix,
+		verified:        opts.Verified,
+		notice:          opts.Notice,
+		query:           opts.Query,
+		kind:            opts.Kind,
+		width:           80,
+		height:          24,
+		pending:         make(map[model.ID]PackageAction),
+		installedByID:   make(map[model.ID]PackageChoice),
+		search:          opts.Search,
+		describe:        opts.Describe,
+		descriptions:    make(map[model.ID]string),
+		describeMiss:    make(map[model.ID]bool),
+		describeLoading: make(map[model.ID]bool),
+		ctx:             context.Background(),
+		focused:         true,
 	}
 	seen := map[model.ID]bool{}
 	for _, choice := range opts.Installed {
@@ -201,16 +229,23 @@ func NewPackages(opts PackageOptions) *PackageModel {
 		choice.Installed = true
 		m.installed = append(m.installed, choice)
 		m.installedByID[choice.ID] = choice
+		if choice.Description != "" {
+			m.descriptions[choice.ID] = choice.Description
+		}
 	}
 	sortPackageChoices(m.installed)
 	return m
 }
 
 func (m *PackageModel) Init() tea.Cmd {
-	if strings.TrimSpace(m.query) == "" || m.search == nil {
-		return nil
+	var cmds []tea.Cmd
+	if strings.TrimSpace(m.query) != "" && m.search != nil {
+		cmds = append(cmds, m.scheduleSearch())
 	}
-	return m.scheduleSearch()
+	if cmd := m.scheduleDescribe(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -219,11 +254,51 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.clampCursor()
 	case tea.KeyPressMsg:
+		before := m.selectedID()
 		quit, cmd := m.key(msg.String())
 		if quit {
+			m.describeSeq++
 			return m, tea.Quit
 		}
+		if m.selectedID() != before {
+			cmd = tea.Batch(cmd, m.scheduleDescribe())
+		}
 		return m, cmd
+	case packageDescribeTickMsg:
+		if msg.seq != m.describeSeq || msg.id != m.describePending || m.describe == nil {
+			return m, nil
+		}
+		m.describePending = model.ID{}
+		if m.describeMiss[msg.id] || m.descriptions[msg.id] != "" || m.describeLoading[msg.id] {
+			return m, nil
+		}
+		m.describeLoading[msg.id] = true
+		id := msg.id
+		describe := m.describe
+		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return m, func() tea.Msg {
+			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			desc, err := describe(cctx, id)
+			return packageDescribeResultMsg{id: id, description: desc, err: err}
+		}
+	case packageDescribeResultMsg:
+		// Descriptions are keyed by immutable package ID, so a result that
+		// arrives after focus moved is still useful and must clear its loading
+		// marker to avoid a permanently pending entry.
+		if !m.describeLoading[msg.id] {
+			return m, nil
+		}
+		delete(m.describeLoading, msg.id)
+		if msg.err == nil && strings.TrimSpace(msg.description) != "" {
+			m.descriptions[msg.id] = strings.TrimSpace(msg.description)
+		} else {
+			m.describeMiss[msg.id] = true
+		}
+		return m, nil
 	case packageSearchTickMsg:
 		if msg.seq != m.searchSeq || msg.query != m.query || msg.kind != m.kind || m.search == nil {
 			return m, nil
@@ -255,6 +330,7 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.searchSeq || msg.query != m.query || msg.kind != m.kind {
 			return m, nil
 		}
+		before := m.selectedID()
 		m.cancelSearch()
 		m.loading = false
 		if msg.err != nil {
@@ -265,6 +341,9 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.remote = m.normalizeRemote(msg.choices)
 		}
 		m.clampCursor()
+		if m.selectedID() != before {
+			return m, m.scheduleDescribe()
+		}
 	case tea.PasteMsg:
 		if m.done || m.review {
 			return m, nil
@@ -279,11 +358,54 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.BlurMsg:
 		m.focused = false
 	case tea.MouseWheelMsg:
-		return m, m.scrollMouse(msg)
+		before := m.selectedID()
+		cmd := m.scrollMouse(msg)
+		if m.selectedID() != before {
+			cmd = tea.Batch(cmd, m.scheduleDescribe())
+		}
+		return m, cmd
 	case tea.MouseClickMsg:
-		return m, m.clickMouse(msg)
+		before := m.selectedID()
+		cmd := m.clickMouse(msg)
+		if m.selectedID() != before {
+			cmd = tea.Batch(cmd, m.scheduleDescribe())
+		}
+		return m, cmd
 	}
 	return m, nil
+}
+
+func (m *PackageModel) selectedID() model.ID {
+	rows := m.visible()
+	if m.cursor < 0 || m.cursor >= len(rows) {
+		return model.ID{}
+	}
+	return rows[m.cursor].ID
+}
+
+// scheduleDescribe queues a lazily fetched description for the focused row.
+// Descriptions are optional metadata, so failures are cached as misses and
+// never interrupt browsing.
+func (m *PackageModel) scheduleDescribe() tea.Cmd {
+	if m.describe == nil {
+		return nil
+	}
+	id := m.selectedID()
+	if id.Name == "" || m.descriptions[id] != "" || m.describeMiss[id] || m.describeLoading[id] || m.describePending == id {
+		return nil
+	}
+	m.describeSeq++
+	m.describePending = id
+	seq := m.describeSeq
+	return tea.Tick(packageDescribeDebounce, func(time.Time) tea.Msg {
+		return packageDescribeTickMsg{seq: seq, id: id}
+	})
+}
+
+// cancelDescribe invalidates any queued or in-flight description request.
+func (m *PackageModel) cancelDescribe() {
+	m.describeSeq++
+	m.describePending = model.ID{}
 }
 
 func sanitizePaste(s string) string {
@@ -735,18 +857,41 @@ func (m *PackageModel) headerRight(width int) string {
 	return strings.Join(parts, dim.Render("  ·  "))
 }
 
+// iconCell pads an icon to a fixed number of terminal cells so the following
+// gap is identical even when an icon is one cell wide (for example ✦).
+func iconCell(icon string, cells int) string {
+	if width := ansi.StringWidth(icon); width < cells {
+		return icon + strings.Repeat(" ", cells-width)
+	}
+	return icon
+}
+
 func (m *PackageModel) renderTabs(width int) (string, []packageTabHit) {
-	const margin = "  "
+	const margin = "   "
 	contentWidth := max(width-ansi.StringWidth(margin), 1)
 	type tabFormat struct {
 		sep   string
 		label func(packageTab, int) string
 	}
+	tabLabel := func(t packageTab, count int, showCount, showEmoji bool) string {
+		icon := iconCell(t.emoji, 2)
+		switch {
+		case showEmoji && showCount:
+			return fmt.Sprintf("%s %s %d", icon, t.label, count)
+		case showEmoji:
+			return fmt.Sprintf("%s %s", icon, t.label)
+		case showCount:
+			return fmt.Sprintf("%s %d", t.label, count)
+		default:
+			return t.label
+		}
+	}
 	formats := []tabFormat{
-		{"   ", func(t packageTab, count int) string { return fmt.Sprintf("%s %s %d", t.emoji, t.label, count) }},
-		{"  ", func(t packageTab, count int) string { return fmt.Sprintf("%s %s %d", t.emoji, t.label, count) }},
-		{"   ", func(t packageTab, count int) string { return fmt.Sprintf("%s %d", t.label, count) }},
-		{"  ", func(t packageTab, count int) string { return fmt.Sprintf("%s %d", t.label, count) }},
+		{"    ", func(t packageTab, count int) string { return tabLabel(t, count, true, true) }},
+		{"   ", func(t packageTab, count int) string { return tabLabel(t, count, true, true) }},
+		{"   ", func(t packageTab, count int) string { return tabLabel(t, count, true, false) }},
+		{"  ", func(t packageTab, count int) string { return tabLabel(t, count, true, true) }},
+		{"  ", func(t packageTab, count int) string { return tabLabel(t, count, true, false) }},
 		{"  ", func(t packageTab, _ int) string { return t.label }},
 		{" ", func(t packageTab, _ int) string { return t.short }},
 	}
@@ -788,7 +933,7 @@ func (m *PackageModel) renderTabs(width int) (string, []packageTabHit) {
 }
 
 func (m *PackageModel) searchLine(width int) (string, int) {
-	prefix := "  " + lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("🔍") + "  "
+	prefix := "   " + lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("🔍") + "  "
 	prefixWidth := ansi.StringWidth(prefix)
 	available := max(width-prefixWidth-1, 1)
 	if m.query == "" {
@@ -802,7 +947,7 @@ func (m *PackageModel) searchLine(width int) (string, int) {
 }
 
 func (m *PackageModel) renderRow(choice PackageChoice, selected bool, width int) string {
-	margin := "  "
+	margin := "   "
 	bar := " "
 	if selected {
 		bar = lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("▌")
@@ -827,15 +972,15 @@ func (m *PackageModel) renderRow(choice PackageChoice, selected bool, width int)
 	if selected {
 		nameStyle = nameStyle.Bold(true).Foreground(catRosewater)
 	}
-	main := margin + bar + " " +
-		lipgloss.NewStyle().Foreground(markColor).Render(mark) + " " +
-		packageKindEmoji(choice.ID.Kind) + " " +
+	main := margin + bar + "  " +
+		lipgloss.NewStyle().Foreground(markColor).Render(mark) + "  " +
+		iconCell(packageKindEmoji(choice.ID.Kind), 2) + " " +
 		nameStyle.Render(choice.ID.Name)
 	if choice.Version != "" {
-		main += " " + lipgloss.NewStyle().Foreground(catOverlay1).Render(choice.Version)
+		main += "  " + lipgloss.NewStyle().Foreground(catOverlay1).Render(choice.Version)
 	}
 	tagRendered := lipgloss.NewStyle().Foreground(tagColor).Render(tag)
-	if ansi.StringWidth(main)+2+ansi.StringWidth(tagRendered) <= width {
+	if ansi.StringWidth(main)+3+ansi.StringWidth(tagRendered) <= width-2 {
 		return spreadStyled(main, tagRendered, width)
 	}
 	return main + "  " + tagRendered
@@ -843,6 +988,7 @@ func (m *PackageModel) renderRow(choice PackageChoice, selected bool, width int)
 
 func (m *PackageModel) renderPackage() packageRender {
 	width := max(m.width, 1)
+	spacious := m.height >= 16
 	render := packageRender{tabsY: -1, searchY: -1, listStartY: -1}
 	var lines []string
 	logo := "  " + packageLogo()
@@ -860,15 +1006,21 @@ func (m *PackageModel) renderPackage() packageRender {
 	render.searchY = len(lines)
 	render.searchX = searchX
 	lines = append(lines, searchLine)
+	if spacious {
+		lines = append(lines, "")
+	}
 	render.tabsY = len(lines)
 	tabsLine, tabs := m.renderTabs(width)
 	render.tabs = tabs
 	lines = append(lines, tabsLine)
+	if spacious {
+		lines = append(lines, "")
+	}
 	if !m.verified {
-		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render("⚠️ Inventory is not independently verified; destructive changes are blocked"))
+		lines = append(lines, "   "+lipgloss.NewStyle().Foreground(catYellow).Render("⚠️ Inventory is not independently verified; destructive changes are blocked"))
 	}
 	if m.notice != "" {
-		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catPeach).Render("! "+m.notice))
+		lines = append(lines, "   "+lipgloss.NewStyle().Foreground(catPeach).Render("! "+m.notice))
 	}
 
 	rows := m.visible()
@@ -877,17 +1029,31 @@ func (m *PackageModel) renderPackage() packageRender {
 	if m.loading {
 		status = "⏳ Searching… · " + status
 	}
-	statusLine := spreadStyled("  "+dim.Render(status), dim.Render("Tab tabs · Space toggle · Enter review · Esc quit"), width)
+	statusLine := spreadStyled("   "+dim.Render(status), dim.Render("Tab tabs · Space toggle · Enter review · Esc quit"), width)
 	footer := []string{statusLine}
 	if len(m.pending) > 0 {
 		pendingText := "✨ " + strings.Join(m.pendingLines(), " ")
-		footer = append(footer, "  "+lipgloss.NewStyle().Bold(true).Foreground(catMauve).Render(pendingText))
+		footer = append(footer, "   "+lipgloss.NewStyle().Bold(true).Foreground(catMauve).Render(pendingText))
 	}
 	if m.searchErr != "" {
-		footer = append(footer, "  "+lipgloss.NewStyle().Foreground(catRed).Render("✕ Search failed: "+m.searchErr))
+		footer = append(footer, "   "+lipgloss.NewStyle().Foreground(catRed).Render("✕ Search failed: "+m.searchErr))
 	}
 
-	available := max(m.height-len(lines)-len(footer), 1)
+	selected := m.selectedID()
+	description := m.descriptions[selected]
+	var descriptionLine string
+	if description != "" {
+		descriptionLine = "   " + lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("💬") + "  " +
+			lipgloss.NewStyle().Foreground(catSubtext1).Italic(true).Render(description)
+	}
+	afterList := 0
+	if descriptionLine != "" {
+		afterList++
+	}
+	if spacious {
+		afterList++
+	}
+	available := max(m.height-len(lines)-len(footer)-afterList, 1)
 	start := 0
 	if m.cursor >= available {
 		start = m.cursor - available + 1
@@ -904,13 +1070,19 @@ func (m *PackageModel) renderPackage() packageRender {
 		default:
 			empty = lipgloss.NewStyle().Foreground(catPeach).Render("✨ No matching packages")
 		}
-		lines = append(lines, "  "+empty)
+		lines = append(lines, "   "+empty)
 	} else {
 		render.listOffset = start
 		render.listCount = end - start
 		for i := start; i < end; i++ {
 			lines = append(lines, m.renderRow(rows[i], i == m.cursor, width))
 		}
+	}
+	if descriptionLine != "" {
+		lines = append(lines, descriptionLine)
+	}
+	if spacious {
+		lines = append(lines, "")
 	}
 	lines = append(lines, footer...)
 	for i, line := range lines {

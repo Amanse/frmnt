@@ -93,6 +93,53 @@ func TestSearchPackagesQueriesKindsAndSourceExecutable(t *testing.T) {
 	}
 }
 
+func TestDescribePackageUsesHomebrewMetadata(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	cfg.Brew.Prefix = "/opt/homebrew"
+	cfg.Brew.Executable = "/opt/homebrew/bin/brew"
+	runner := &browseRunner{reply: func(spec model.Command) (model.Result, error) {
+		switch strings.Join(spec.Args, " ") {
+		case "info --json=v2 --formula jq":
+			return model.Result{Stdout: []byte(`{"formulae":[{"name":"jq","full_name":"jq","desc":"Lightweight JSON processor"}],"casks":[]}`)}, nil
+		case "info --json=v2 --cask firefox":
+			return model.Result{Stdout: []byte(`{"formulae":[],"casks":[{"token":"firefox","full_token":"firefox","desc":"Web browser"}]}`)}, nil
+		default:
+			return model.Result{}, errors.New("unexpected command")
+		}
+	}}
+	a := App{Runner: runner}
+	desc, err := a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "jq"})
+	if err != nil || desc != "Lightweight JSON processor" {
+		t.Fatalf("formula desc = %q err=%v", desc, err)
+	}
+	desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Cask, Name: "firefox"})
+	if err != nil || desc != "Web browser" {
+		t.Fatalf("cask desc = %q err=%v", desc, err)
+	}
+	if len(runner.calls) != 2 || runner.calls[0].Env["HOMEBREW_NO_AUTO_UPDATE"] != "1" {
+		t.Fatalf("describe calls: %+v", runner.calls)
+	}
+	// Derived store metadata uses its source Homebrew executable.
+	runner.calls = nil
+	cfg.StoreSourceBrewExecutable = "/source/bin/brew"
+	cfg.Brew.Executable = "/store/bin/brew"
+	_, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "jq"})
+	if err != nil || len(runner.calls) != 1 || runner.calls[0].Executable != "/source/bin/brew" {
+		t.Fatalf("derived describe calls: %+v err=%v", runner.calls, err)
+	}
+	// Taps and non-Homebrew backends have no metadata description.
+	runner.calls = nil
+	cfg.Backend = model.Malt
+	cfg.StoreSourceBrewExecutable = ""
+	if desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "jq"}); err != nil || desc != "" || len(runner.calls) != 0 {
+		t.Fatalf("malt describe = %q err=%v calls=%+v", desc, err, runner.calls)
+	}
+}
+
 func TestSearchPackagesErrorsAndDisabledKinds(t *testing.T) {
 	cfg, err := config.Defaults()
 	if err != nil {

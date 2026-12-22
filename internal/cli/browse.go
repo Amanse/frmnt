@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -69,6 +70,9 @@ func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		Installed: installedPackageChoices(cfg, snapshot),
 		Search: func(searchCtx context.Context, query string, kind model.Kind) ([]tui.PackageChoice, error) {
 			return a.searchPackages(searchCtx, cfg, query, kind)
+		},
+		Describe: func(describeCtx context.Context, id model.ID) (string, error) {
+			return a.describePackage(describeCtx, cfg, id)
 		},
 	}
 	if !snapshot.Verified {
@@ -171,6 +175,59 @@ func searchNoMatches(result model.Result) bool {
 		strings.Contains(text, "no casks found") ||
 		strings.Contains(text, "no cask found") ||
 		strings.Contains(text, "no packages found")
+}
+
+// describePackage reads an optional short description from Homebrew's local
+// metadata. Descriptions are best-effort UI hints and never block browsing.
+func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID) (string, error) {
+	if a.Runner == nil || (id.Kind != model.Formula && id.Kind != model.Cask) {
+		return "", nil
+	}
+	if cfg.Backend != model.Homebrew && cfg.StoreSourceBrewExecutable == "" {
+		return "", nil
+	}
+	executable := cfg.Brew.Executable
+	if cfg.StoreSourceBrewExecutable != "" {
+		executable = cfg.StoreSourceBrewExecutable
+	}
+	env := map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_REQUIRE_TAP_TRUST": ""}
+	r, err := a.Runner.Run(ctx, model.Command{
+		Executable: executable,
+		Args:       []string{"info", "--json=v2", "--" + string(id.Kind), id.Name},
+		Env:        env,
+	})
+	if err != nil {
+		return "", err
+	}
+	var data struct {
+		Formulae []struct {
+			FullName string `json:"full_name"`
+			Name     string `json:"name"`
+			Desc     string `json:"desc"`
+		} `json:"formulae"`
+		Casks []struct {
+			FullToken string `json:"full_token"`
+			Token     string `json:"token"`
+			Desc      string `json:"desc"`
+		} `json:"casks"`
+	}
+	if err = json.Unmarshal(r.Stdout, &data); err != nil {
+		return "", err
+	}
+	if id.Kind == model.Formula {
+		for _, formula := range data.Formulae {
+			if formula.FullName == id.Name || formula.Name == id.Name {
+				return strings.TrimSpace(formula.Desc), nil
+			}
+		}
+		return "", nil
+	}
+	for _, cask := range data.Casks {
+		if cask.FullToken == id.Name || cask.Token == id.Name {
+			return strings.TrimSpace(cask.Desc), nil
+		}
+	}
+	return "", nil
 }
 
 func parseNativeSearch(stdout []byte, kind model.Kind) []tui.PackageChoice {
