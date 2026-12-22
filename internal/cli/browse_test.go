@@ -146,6 +146,111 @@ func TestDescribePackageUsesHomebrewMetadata(t *testing.T) {
 	}
 }
 
+func TestPrefetchInstalledCaskDetailsBatchesCasksOnly(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	cfg.Brew.Prefix = "/opt/homebrew"
+	cfg.Brew.Executable = "/opt/homebrew/bin/brew"
+	runner := &browseRunner{reply: func(spec model.Command) (model.Result, error) {
+		if strings.Join(spec.Args[:3], " ") != "info --json=v2 --cask" || len(spec.Args) != 5 || spec.Args[3] != "firefox" || spec.Args[4] != "google-chrome" {
+			return model.Result{}, errors.New("unexpected batch command: " + strings.Join(spec.Args, " "))
+		}
+		return model.Result{Stdout: []byte(`{"formulae":[],"casks":[` +
+			`{"token":"firefox","full_token":"firefox","desc":"Web browser","homepage":"https://www.mozilla.org/firefox/","tap":"homebrew/cask","name":["Mozilla Firefox"]},` +
+			`{"token":"google-chrome","full_token":"google-chrome","desc":"Web browser","homepage":"https://www.google.com/chrome/","tap":"homebrew/cask","name":["Google Chrome"]}` +
+			`]}`)}, nil
+	}}
+	a := App{Runner: runner}
+	choices := []tui.PackageChoice{
+		{ID: model.ID{Kind: model.Formula, Name: "jq"}, Installed: true},
+		{ID: model.ID{Kind: model.Cask, Name: "firefox"}, Installed: true},
+		{ID: model.ID{Kind: model.Cask, Name: "google-chrome"}, Installed: true},
+		{ID: model.ID{Kind: model.Tap, Name: "owner/tools"}, Installed: true},
+	}
+	got := a.prefetchInstalledCaskDetails(context.Background(), cfg, choices)
+	if len(runner.calls) != 1 {
+		t.Fatalf("prefetch made %d calls, want 1 batch: %+v", len(runner.calls), runner.calls)
+	}
+	if runner.calls[0].Executable != cfg.Brew.Executable || runner.calls[0].Env["HOMEBREW_NO_AUTO_UPDATE"] != "1" {
+		t.Fatalf("prefetch call: %+v", runner.calls[0])
+	}
+	for _, call := range runner.calls {
+		for _, arg := range call.Args {
+			if arg == "jq" {
+				t.Fatalf("formula was included in cask prefetch: %+v", call.Args)
+			}
+		}
+	}
+	if got[0].Description != "" || got[0].Developer != "" {
+		t.Fatalf("formula was populated by cask prefetch: %+v", got[0])
+	}
+	if got[1].Description != "Web browser" || got[1].Developer != "mozilla" {
+		t.Fatalf("firefox detail: %+v", got[1])
+	}
+	if got[2].Description != "Web browser" || got[2].Developer != "google" {
+		t.Fatalf("google-chrome detail: %+v", got[2])
+	}
+	// Derived store metadata uses its source Homebrew executable.
+	runner.calls = nil
+	cfg.StoreSourceBrewExecutable = "/source/bin/brew"
+	cfg.Brew.Executable = "/store/bin/brew"
+	fresh := []tui.PackageChoice{
+		{ID: model.ID{Kind: model.Cask, Name: "firefox"}, Installed: true},
+		{ID: model.ID{Kind: model.Cask, Name: "google-chrome"}, Installed: true},
+	}
+	a.prefetchInstalledCaskDetails(context.Background(), cfg, fresh)
+	if len(runner.calls) != 1 || runner.calls[0].Executable != "/source/bin/brew" {
+		t.Fatalf("derived prefetch calls: %+v", runner.calls)
+	}
+	// Non-Homebrew backends and empty cask sets do not invoke native commands.
+	runner.calls = nil
+	cfg.Backend = model.Malt
+	cfg.StoreSourceBrewExecutable = ""
+	a.prefetchInstalledCaskDetails(context.Background(), cfg, choices)
+	if len(runner.calls) != 0 {
+		t.Fatalf("malt prefetch calls: %+v", runner.calls)
+	}
+	runner.calls = nil
+	cfg.Backend = model.Homebrew
+	a.prefetchInstalledCaskDetails(context.Background(), cfg, []tui.PackageChoice{choices[0], choices[3]})
+	if len(runner.calls) != 0 {
+		t.Fatalf("formula/tap prefetch calls: %+v", runner.calls)
+	}
+}
+
+func TestPrefetchCaskDetailsHandlesErrorsAndQualifiedNames(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	cfg.Brew.Prefix = "/opt/homebrew"
+	cfg.Brew.Executable = "/opt/homebrew/bin/brew"
+	runner := &browseRunner{reply: func(spec model.Command) (model.Result, error) {
+		return model.Result{Stdout: []byte(`{"formulae":[],"casks":[{"token":"custom","full_token":"owner/tap/custom","desc":"Custom app","homepage":"https://example.test/custom","tap":"owner/tap","name":["Custom App"]}]}`)}, nil
+	}}
+	a := App{Runner: runner}
+	got := a.prefetchCasks(context.Background(), cfg, []string{"owner/tap/custom"})
+	if detail := got[model.ID{Kind: model.Cask, Name: "owner/tap/custom"}]; detail.Description != "Custom app" || detail.Developer != "owner" {
+		t.Fatalf("qualified cask detail: %+v", got)
+	}
+	runner.reply = func(model.Command) (model.Result, error) {
+		return model.Result{}, errors.New("metadata unavailable")
+	}
+	if got = a.prefetchCasks(context.Background(), cfg, []string{"firefox"}); len(got) != 0 {
+		t.Fatalf("failed prefetch returned details: %+v", got)
+	}
+	runner.reply = func(model.Command) (model.Result, error) {
+		return model.Result{Stdout: []byte("not json")}, nil
+	}
+	if got = a.prefetchCasks(context.Background(), cfg, []string{"firefox"}); len(got) != 0 {
+		t.Fatalf("malformed prefetch returned details: %+v", got)
+	}
+}
+
 func TestSearchPackagesErrorsAndDisabledKinds(t *testing.T) {
 	cfg, err := config.Defaults()
 	if err != nil {

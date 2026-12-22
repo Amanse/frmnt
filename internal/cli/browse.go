@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
+	"time"
 
 	"frmnt/internal/config"
 	"frmnt/internal/model"
@@ -61,6 +63,8 @@ func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 	} else if o.Command == "search" {
 		title = "Search packages"
 	}
+	installed := installedPackageChoices(cfg, snapshot)
+	installed = a.prefetchInstalledCaskDetails(ctx, cfg, installed)
 	opts := tui.PackageOptions{
 		Title:     title,
 		Backend:   cfg.Backend,
@@ -68,7 +72,7 @@ func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		Verified:  snapshot.Verified,
 		Query:     initialQuery,
 		Kind:      o.Kind,
-		Installed: installedPackageChoices(cfg, snapshot),
+		Installed: installed,
 		Search: func(searchCtx context.Context, query string, kind model.Kind) ([]tui.PackageChoice, error) {
 			return a.searchPackages(searchCtx, cfg, query, kind)
 		},
@@ -107,6 +111,94 @@ func installedPackageChoices(cfg config.Config, snapshot model.Snapshot) []tui.P
 		})
 	}
 	return choices
+}
+
+const caskPrefetchBatchSize = 64
+
+// prefetchInstalledCaskDetails fills metadata for installed casks with a
+// single batched brew info call. Installed formulae and remote search results
+// stay lazy and are described only when focused.
+func (a App) prefetchInstalledCaskDetails(ctx context.Context, cfg config.Config, choices []tui.PackageChoice) []tui.PackageChoice {
+	if a.Runner == nil || (cfg.Backend != model.Homebrew && cfg.StoreSourceBrewExecutable == "") {
+		return choices
+	}
+	seen := map[model.ID]bool{}
+	var ids []string
+	for _, choice := range choices {
+		if choice.ID.Kind != model.Cask || choice.ID.Name == "" || seen[choice.ID] {
+			continue
+		}
+		// Preserve metadata already supplied by the caller.
+		if choice.Description != "" || choice.Developer != "" {
+			continue
+		}
+		seen[choice.ID] = true
+		ids = append(ids, choice.ID.Name)
+	}
+	if len(ids) == 0 {
+		return choices
+	}
+	sort.Strings(ids)
+	details := map[model.ID]tui.PackageDetail{}
+	for start := 0; start < len(ids); start += caskPrefetchBatchSize {
+		end := min(start+caskPrefetchBatchSize, len(ids))
+		batchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		found := a.prefetchCasks(batchCtx, cfg, ids[start:end])
+		cancel()
+		for id, detail := range found {
+			details[id] = detail
+		}
+	}
+	for i := range choices {
+		if choice := &choices[i]; choice.ID.Kind == model.Cask {
+			if detail, ok := details[choice.ID]; ok {
+				if choice.Description == "" {
+					choice.Description = detail.Description
+				}
+				if choice.Developer == "" {
+					choice.Developer = detail.Developer
+				}
+			}
+		}
+	}
+	return choices
+}
+
+func (a App) prefetchCasks(ctx context.Context, cfg config.Config, names []string) map[model.ID]tui.PackageDetail {
+	out := map[model.ID]tui.PackageDetail{}
+	if a.Runner == nil || len(names) == 0 {
+		return out
+	}
+	executable := cfg.Brew.Executable
+	if cfg.StoreSourceBrewExecutable != "" {
+		executable = cfg.StoreSourceBrewExecutable
+	}
+	env := map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_REQUIRE_TAP_TRUST": ""}
+	args := append([]string{"info", "--json=v2", "--cask"}, names...)
+	r, err := a.Runner.Run(ctx, model.Command{Executable: executable, Args: args, Env: env})
+	if err != nil {
+		return out
+	}
+	var data homebrewInfoPayload
+	if err = json.Unmarshal(r.Stdout, &data); err != nil {
+		return out
+	}
+	for _, cask := range data.Casks {
+		detail := caskDetail(cask)
+		if detail.Description == "" && detail.Developer == "" {
+			continue
+		}
+		for _, name := range []string{cask.Token, cask.FullToken} {
+			if name == "" {
+				continue
+			}
+			id, err := model.Canonical(model.ID{Kind: model.Cask, Name: name})
+			if err == nil {
+				out[id] = detail
+			}
+		}
+	}
+	return out
 }
 
 // searchPackages performs read-only native package searches. Homebrew/Malt
@@ -200,23 +292,7 @@ func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID
 	if err != nil {
 		return tui.PackageDetail{}, err
 	}
-	var data struct {
-		Formulae []struct {
-			FullName string `json:"full_name"`
-			Name     string `json:"name"`
-			Desc     string `json:"desc"`
-			Homepage string `json:"homepage"`
-			Tap      string `json:"tap"`
-		} `json:"formulae"`
-		Casks []struct {
-			FullToken string   `json:"full_token"`
-			Token     string   `json:"token"`
-			Desc      string   `json:"desc"`
-			Homepage  string   `json:"homepage"`
-			Tap       string   `json:"tap"`
-			Name      []string `json:"name"`
-		} `json:"casks"`
-	}
+	var data homebrewInfoPayload
 	if err = json.Unmarshal(r.Stdout, &data); err != nil {
 		return tui.PackageDetail{}, err
 	}
@@ -233,17 +309,41 @@ func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID
 	}
 	for _, cask := range data.Casks {
 		if cask.FullToken == id.Name || cask.Token == id.Name {
-			developer := homebrewDeveloper(cask.Tap, cask.Homepage)
-			if developer == "" && len(cask.Name) > 0 {
-				developer = strings.TrimSpace(cask.Name[0])
-			}
-			return tui.PackageDetail{
-				Description: strings.TrimSpace(cask.Desc),
-				Developer:   developer,
-			}, nil
+			return caskDetail(cask), nil
 		}
 	}
 	return tui.PackageDetail{}, nil
+}
+
+type homebrewInfoPayload struct {
+	Formulae []struct {
+		FullName string `json:"full_name"`
+		Name     string `json:"name"`
+		Desc     string `json:"desc"`
+		Homepage string `json:"homepage"`
+		Tap      string `json:"tap"`
+	} `json:"formulae"`
+	Casks []homebrewCaskInfo `json:"casks"`
+}
+
+type homebrewCaskInfo struct {
+	FullToken string   `json:"full_token"`
+	Token     string   `json:"token"`
+	Desc      string   `json:"desc"`
+	Homepage  string   `json:"homepage"`
+	Tap       string   `json:"tap"`
+	Name      []string `json:"name"`
+}
+
+func caskDetail(cask homebrewCaskInfo) tui.PackageDetail {
+	developer := homebrewDeveloper(cask.Tap, cask.Homepage)
+	if developer == "" && len(cask.Name) > 0 {
+		developer = strings.TrimSpace(cask.Name[0])
+	}
+	return tui.PackageDetail{
+		Description: strings.TrimSpace(cask.Desc),
+		Developer:   developer,
+	}
 }
 
 // homebrewDeveloper derives a concise publisher label. Homebrew metadata has

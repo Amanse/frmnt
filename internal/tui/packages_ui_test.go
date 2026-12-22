@@ -237,6 +237,32 @@ func TestPackageBrowserLazyDescriptionsCacheAndDebounce(t *testing.T) {
 	}
 }
 
+func TestPackageBrowserPrefetchedCaskSkipsDescribe(t *testing.T) {
+	var calls int
+	m := NewPackages(PackageOptions{
+		Backend:  model.Homebrew,
+		Verified: true,
+		Installed: []PackageChoice{
+			{ID: fid(model.Cask, "firefox"), Installed: true, Version: "140.0", Description: "Web browser", Developer: "mozilla"},
+		},
+		Describe: func(context.Context, model.ID) (PackageDetail, error) {
+			calls++
+			return PackageDetail{}, nil
+		},
+	})
+	if cmd := m.Init(); cmd != nil {
+		t.Fatalf("prefetched cask scheduled describe: %v", cmd)
+	}
+	m.width, m.height = 90, 20
+	plain := ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
+	if !strings.Contains(plain, "Web browser  ·  mozilla") {
+		t.Fatalf("prefetched metadata not rendered:\n%s", plain)
+	}
+	if calls != 0 {
+		t.Fatalf("Describe called %d times for prefetched cask", calls)
+	}
+}
+
 func TestPackageBrowserMetadataLayoutInlineAndIndented(t *testing.T) {
 	m := NewPackages(PackageOptions{
 		Backend:  model.Homebrew,
