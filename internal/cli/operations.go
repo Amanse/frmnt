@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -1680,7 +1681,7 @@ func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		return 0
 	case "edit":
 		o.Command = "edit"
-		return a.edit(ctx, e, o)
+		return a.editManifest(ctx, e, o)
 	case "exec", "sh":
 		if verb == "sh" {
 			o.Command = "shell"
@@ -1693,6 +1694,83 @@ func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 	}
 }
 func (a App) edit(ctx context.Context, e reconcile.Engine, o options) int {
+	if o.File != "" {
+		return a.editManifest(ctx, e, o)
+	}
+	if len(o.Args) != 0 {
+		return a.fail(errors.New("edit accepts no positional arguments"), 2)
+	}
+	dir := filepath.Dir(e.Config.Paths.Config)
+	if o.DryRun {
+		fmt.Fprintln(a.Out, newStyles(a.Out).warning("Would open"), newStyles(a.Out).accent(dir))
+		return 0
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return a.fail(err, 1)
+	}
+	if err := a.openEditor(ctx, dir); err != nil {
+		return a.fail(err, 1)
+	}
+	return 0
+}
+
+// openEditor opens path in $EDITOR (or $VISUAL). If no configured editor is
+// available, the directory is handed to the operating system default opener.
+func (a App) openEditor(ctx context.Context, path string) error {
+	editor := strings.TrimSpace(os.Getenv("EDITOR"))
+	if editor == "" {
+		editor = strings.TrimSpace(os.Getenv("VISUAL"))
+	}
+	if editor != "" {
+		parts := strings.Fields(editor)
+		if len(parts) > 0 {
+			if exe, err := exec.LookPath(parts[0]); err == nil {
+				if !filepath.IsAbs(exe) {
+					if exe, err = filepath.Abs(exe); err != nil {
+						return err
+					}
+				}
+				cmd := exec.CommandContext(ctx, exe, append(parts[1:], path)...)
+				cmd.Stdin = a.In
+				cmd.Stdout = a.Out
+				cmd.Stderr = a.Err
+				return cmd.Run()
+			}
+		}
+	}
+	return a.openWithOS(ctx, path)
+}
+
+func (a App) openWithOS(ctx context.Context, path string) error {
+	var candidates [][]string
+	switch runtime.GOOS {
+	case "darwin":
+		candidates = [][]string{{"open", path}, {"start", path}}
+	case "windows":
+		candidates = [][]string{{"cmd", "/c", "start", "", path}}
+	default:
+		candidates = [][]string{{"xdg-open", path}, {"start", path}}
+	}
+	errs := []error{fmt.Errorf("open %s with the OS opener", path)}
+	for _, candidate := range candidates {
+		exe, err := exec.LookPath(candidate[0])
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", candidate[0], err))
+			continue
+		}
+		cmd := exec.CommandContext(ctx, exe, candidate[1:]...)
+		cmd.Stdin = a.In
+		cmd.Stdout = a.Out
+		cmd.Stderr = a.Err
+		if err = cmd.Run(); err == nil {
+			return nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", candidate[0], err))
+	}
+	return errors.Join(errs...)
+}
+
+func (a App) editManifest(ctx context.Context, e reconcile.Engine, o options) int {
 	path := o.File
 	if path == "" {
 		path = e.Config.Paths.Brewfile

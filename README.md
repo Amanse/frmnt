@@ -79,7 +79,7 @@ On a terminal, `frmnt browse [QUERY]` opens a package browser. `frmnt search` wi
 
 Use `Space` to toggle a pending install (available package) or uninstall (installed package), `Tab` to cycle the kind filter (all, formulae, casks, taps), and `↑`/`↓` to navigate. `Enter` opens a scrollable review of all selected packages. Press `Enter` again to apply or `Esc` to edit the selection. `Esc` from the browser or `Ctrl+C` cancels the session without changing anything. `Backspace` edits the query and `Ctrl+U` clears it. Pending selections survive new searches and are shown in the footer. Navigation and search never edit the Brewfile or run native mutations. Confirming returns an immutable selection to the CLI, which applies installs before uninstalls through the normal reconciliation engine. Use `frmnt browse --dry-run` to preview the resulting plan instead of applying it. `--project` scopes the browser to the registered project store (unsupported casks/services are rejected consistently with that store).
 
-Edit the Brewfile directly or use `frmnt edit`, then apply it. This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
+Edit the Brewfile directly or use `frmnt edit --file PATH`, then apply it. Run `frmnt edit` to open the config directory (`~/.config/frmnt` by default) in `$EDITOR`; if no configured editor is available it falls back to the operating system opener (`open` on macOS, `start` on Windows). This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
 
 ```sh
 frmnt apply --select        # Interactively choose drift to adopt or remove
@@ -199,7 +199,7 @@ Explicit self uninstall deactivates frmnt and its verified owned shims, preservi
 
 ## Configuration
 
-The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and omitted keys use defaults. See the complete [example configuration](docs/config.example.yml).
+The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and omitted keys use defaults. Run `frmnt edit` to open the config directory in `$EDITOR`, or fall back to the OS opener when no editor is configured. See the complete [example configuration](docs/config.example.yml).
 
 ```yaml
 backend: brew             # brew or malt (default: malt)
@@ -230,6 +230,8 @@ The `frmnt` executable works directly after installation. It does not replace Ho
 | Command | Purpose |
 |---|---|
 | `frmnt init` | Create the global Brewfile if absent |
+| `frmnt edit` | Open the config directory in `$EDITOR` or the OS opener |
+| `frmnt edit --file PATH` | Open a Brewfile in the configured editor |
 | `frmnt adopt --dry-run` / `frmnt adopt` | Preview or import existing packages |
 | `frmnt status` / `frmnt plan --json` | Inspect inventory, drift and reconciliation |
 | `frmnt browse [QUERY]` | Interactively search and toggle install/uninstall selections |
