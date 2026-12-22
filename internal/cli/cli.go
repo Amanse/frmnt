@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -14,19 +16,21 @@ import (
 	"frmnt/internal/backend/mutate"
 	"frmnt/internal/config"
 	"frmnt/internal/extensions"
+	"frmnt/internal/githubrelease"
 	"frmnt/internal/model"
 	"frmnt/internal/plan"
 	"frmnt/internal/reconcile"
 	"frmnt/internal/verify"
 )
 
-const Version = "0.1.1"
+var Version = "0.2.0-dev"
 
 type App struct {
-	Runner model.Runner
-	In     io.Reader
-	Out    io.Writer
-	Err    io.Writer
+	Runner      model.Runner
+	In          io.Reader
+	Out         io.Writer
+	Err         io.Writer
+	ReleaseHTTP *http.Client
 }
 
 type options struct {
@@ -40,6 +44,9 @@ type options struct {
 	Args                                                                                   []string
 	Kind                                                                                   model.Kind
 	Formulae, Name                                                                         string
+	GitHubTag, GitHubAsset, GitHubSHA256, GitHubChecksums, GitHubAuth, SelfFrom            string
+	GitHubBins                                                                             []string
+	Latest, KeepPackages                                                                   bool
 	Yes, AllowSource, AdoptAll, Select, Cache, Ephemeral, Keep, Project, Verbose, Projects bool
 }
 
@@ -57,7 +64,7 @@ func parse(args []string) (options, error) {
 		}
 		key, value, inline := strings.Cut(arg, "=")
 		switch key {
-		case "--backend", "--config", "--file", "--formulae", "--name":
+		case "--backend", "--config", "--file", "--formulae", "--name", "--tag", "--asset", "--bin", "--sha256", "--checksums", "--github-auth", "--from":
 			if !inline {
 				i++
 				if i == len(args) {
@@ -79,12 +86,26 @@ func parse(args []string) (options, error) {
 				o.Formulae = value
 			case "--name":
 				o.Name = value
+			case "--tag":
+				o.GitHubTag = value
+			case "--asset":
+				o.GitHubAsset = value
+			case "--bin":
+				o.GitHubBins = append(o.GitHubBins, value)
+			case "--sha256":
+				o.GitHubSHA256 = value
+			case "--checksums":
+				o.GitHubChecksums = value
+			case "--github-auth":
+				o.GitHubAuth = value
+			case "--from":
+				o.SelfFrom = value
 			}
 		case "--no-upgrade":
 			if inline {
 				return o, errors.New("--no-upgrade takes no value")
 			}
-		case "--json", "--dry-run", "--prune", "--yes", "--allow-source", "--adopt-all", "--select", "--cache", "--ephemeral", "--keep", "--project", "--projects", "--verbose", "-v", "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
+		case "--json", "--dry-run", "--prune", "--yes", "--allow-source", "--adopt-all", "--select", "--cache", "--ephemeral", "--keep", "--project", "--projects", "--verbose", "-v", "--latest", "--keep-packages", "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew", "--github":
 			if inline {
 				return o, fmt.Errorf("%s does not take a value", key)
 			}
@@ -119,7 +140,11 @@ func parse(args []string) (options, error) {
 				o.Projects = true
 			case "--verbose", "-v":
 				o.Verbose = true
-			case "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew":
+			case "--latest":
+				o.Latest = true
+			case "--keep-packages":
+				o.KeepPackages = true
+			case "--formula", "--cask", "--tap", "--mas", "--vscode", "--go", "--cargo", "--npm", "--uv", "--krew", "--github":
 				k := model.Kind(strings.TrimPrefix(key, "--"))
 				if o.Kind != "" && o.Kind != k {
 					return o, errors.New("package kind flags conflict")
@@ -144,6 +169,12 @@ func parse(args []string) (options, error) {
 	if o.Command == "" {
 		o.Command = "help"
 	}
+	if o.GitHubTag != "" && o.Latest {
+		return o, errors.New("--tag and --latest conflict")
+	}
+	if o.Kind != "github" && o.Command != "self" && (o.GitHubTag != "" || o.GitHubAsset != "" || len(o.GitHubBins) > 0 || o.GitHubSHA256 != "" || o.GitHubChecksums != "" || o.Latest || o.KeepPackages || o.SelfFrom != "") {
+		return o, errors.New("GitHub release flags require --github or self")
+	}
 	return o, nil
 }
 
@@ -160,12 +191,14 @@ func (a App) Run(ctx context.Context, args []string) int {
 		st := newStyles(a.Out)
 		fmt.Fprintln(a.Out, st.dim("frmnt"), st.title(Version))
 		return 0
+	case "__self-check":
+		return a.writeJSON(selfCheck{Version: Version, PublicKey: githubrelease.OfficialPublicKeyHex, LauncherProtocol: 1, StateSchema: 1})
 	}
 	cfg, err := config.Load(o.Config)
 	if err != nil {
 		return a.fail(err, 1)
 	}
-	if o.Backend != "" {
+	if o.Backend != "" && !(o.Kind == "github" && !o.Project && !o.Projects || o.Command == "self" || o.Command == "env") {
 		cfg.Backend = o.Backend
 	}
 	if o.File != "" {
@@ -176,6 +209,9 @@ func (a App) Run(ctx context.Context, args []string) int {
 	}
 	if err = cfg.Validate(); err != nil {
 		return a.fail(err, 2)
+	}
+	if o.Command == "self" || o.Command == "env" || o.Kind == "github" {
+		return a.releaseCommand(ctx, cfg, o)
 	}
 	if o.Command == "--version" {
 		return a.nativeVersion(ctx, cfg)
@@ -245,6 +281,9 @@ func (a App) Run(ctx context.Context, args []string) int {
 	if err != nil {
 		return a.fail(err, 1)
 	}
+	if a.shouldCombineReleases(cfg, o) {
+		return a.combinedReleaseCommand(ctx, cfg, engine, o)
+	}
 	return a.dispatch(ctx, cfg, engine, o)
 }
 
@@ -258,6 +297,14 @@ func (a App) makeEngine(cfg config.Config) (reconcile.Engine, error) {
 		s, err := a.inventory(c, cfg)
 		if err != nil {
 			return s, err
+		}
+		if executable, err := os.Executable(); err == nil {
+			if root, uncertain := nativeSelfOwner(s, executable); uncertain {
+				s.Verified = false
+				s.Warnings = append(s.Warnings, "cannot establish ownership of the running frmnt executable inside this prefix")
+			} else if root != nil {
+				s.ImplicitRoots = append(s.ImplicitRoots, *root)
+			}
 		}
 		return extra.Append(c, s)
 	}, Mutator: combined, CheckCask: func(c context.Context, id model.ID) error { return a.checkCask(c, cfg, id) }, ResolveID: func(c context.Context, id model.ID) (model.ID, error) { return a.resolveNativeID(c, cfg, id) }, LeaseActive: a.leaseActive,
@@ -350,6 +397,9 @@ func (a App) help() {
 		{"plan / diff", "Preview reconciliation"},
 		{"apply", "Apply the Brewfile"},
 		{"install / uninstall", "Declare or remove packages"},
+		{"install --github", "Declare a verified GitHub release package"},
+		{"self", "Install, upgrade, rollback or remove frmnt itself"},
+		{"env", "Print the release-package PATH setup"},
 		{"exec / x", "Run formula tools temporarily"},
 		{"run / shell", "Registered project environment"},
 		{"project", "Register/list/remove projects"},

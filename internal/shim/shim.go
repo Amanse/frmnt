@@ -139,6 +139,43 @@ func Remove(dir, name, executable string, backend model.Backend) error {
 	return os.Remove(path)
 }
 
+// Owned performs a read-only exact-content check. Foreign shims, including
+// existing Malt shims, are never treated as frmnt-owned.
+func Owned(dir, name, executable string, backend model.Backend) (bool, error) {
+	expected, err := content(name, executable, backend)
+	if err != nil {
+		return false, err
+	}
+	if err = directory(dir); err != nil {
+		return false, err
+	}
+	path := filepath.Join(dir, name)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0755 {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !os.SameFile(info, actual) {
+		return false, fmt.Errorf("shim changed during inspection: %s", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+	if err != nil {
+		return false, err
+	}
+	return bytes.Equal(data, expected), nil
+}
+
 // Env returns a shell command to prepend the shim directory to PATH for this shell.
 func Env(dir string) (string, error) {
 	if strings.Contains(dir, ":") {

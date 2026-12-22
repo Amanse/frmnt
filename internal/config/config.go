@@ -55,6 +55,7 @@ type Config struct {
 	Manage       Kinds         `yaml:",inline"`
 	Cache        Cache         `yaml:"cache"`
 	ProjectStore string        `yaml:"project_store"`
+	GitHubAuth   string        `yaml:"github_auth,omitempty"`
 	// StoreSourceBrewExecutable is the configured source Homebrew executable
 	// used for read-only metadata queries when Brew.Executable points at the
 	// derived frmnt store. It is derived in memory and never read from YAML.
@@ -215,6 +216,9 @@ func (c Config) Validate() error {
 	if c.Cache.WarnGiB < 0 || c.Cache.PromptGiB < 0 || c.Cache.PromptGiB < c.Cache.WarnGiB {
 		return fmt.Errorf("cache thresholds must be nonnegative and prompt_gib must be at least warn_gib")
 	}
+	if c.GitHubAuth != "" && c.GitHubAuth != "anonymous" && c.GitHubAuth != "gh" && c.GitHubAuth != "env" {
+		return fmt.Errorf("github_auth must be anonymous, gh or env")
+	}
 	switch c.ProjectStore {
 	case "", "frmnt", "ephemeral":
 	case "brew", "malt":
@@ -267,6 +271,7 @@ var configSchema = schema{
 	"paths":           schema{"data": stringType, "brewfile": stringType, "store": stringType, "releases": stringType, "github_manifest": stringType, "state": stringType, "config": stringType},
 	"cache":           schema{"warn_gib": intType, "prompt_gib": intType},
 	"project_store":   stringType,
+	"github_auth":     stringType,
 	"MANAGE_FORMULAE": boolType, "MANAGE_CASKS": boolType, "MANAGE_TAPS": boolType,
 	"MANAGE_APP_STORE": boolType, "MANAGE_VSCODE": boolType, "MANAGE_GO": boolType,
 	"MANAGE_CARGO": boolType, "MANAGE_NPM": boolType, "MANAGE_UV": boolType, "MANAGE_KREW": boolType,

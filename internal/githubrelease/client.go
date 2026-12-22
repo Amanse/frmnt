@@ -310,6 +310,26 @@ func (c Client) Resolve(ctx context.Context, recipe Recipe) (Resolved, error) {
 	if err := merge(assetDigest, "github-digest"); err != nil {
 		return Resolved{}, err
 	}
+	var officialManifest, officialSignature []byte
+	if recipe.IsSelf() {
+		var err error
+		if officialManifest, err = c.readOfficialAsset(ctx, repo, endpoint, assets, "release-manifest.json", 64<<10); err != nil {
+			return Resolved{}, err
+		}
+		if officialSignature, err = c.readOfficialAsset(ctx, repo, endpoint, assets, "release-manifest.sig", 1024); err != nil {
+			return Resolved{}, err
+		}
+		signed, err := ParseOfficial(officialManifest, officialSignature)
+		if err != nil {
+			return Resolved{}, err
+		}
+		if signed.RepositoryID != repository.ID || signed.ReleaseID != release.ID || signed.AssetID != asset.ID || signed.Tag != release.Tag || signed.Asset != asset.Name || signed.Size != asset.Size {
+			return Resolved{}, errors.New("official release metadata differs from signed manifest")
+		}
+		if err := merge(signed.SHA256, selfEvidence); err != nil {
+			return Resolved{}, err
+		}
+	}
 	if recipe.Checksums != "" {
 		checksumAsset, err := exactAsset(assets, recipe.Checksums)
 		if err != nil {
@@ -341,13 +361,38 @@ func (c Client) Resolve(ctx context.Context, recipe Recipe) (Resolved, error) {
 	if err != nil {
 		return Resolved{}, err
 	}
-	return Resolved{
+	bins, err := recipe.ResolvedBins(release.Tag)
+	if err != nil {
+		return Resolved{}, err
+	}
+	resolved := Resolved{
 		Repo: repo, RepositoryID: repository.ID,
 		Tag: release.Tag, ReleaseID: release.ID,
 		Asset: asset.Name, AssetID: asset.ID, Size: asset.Size,
 		SHA256: digest, RecipeFingerprint: fingerprint,
-		Verification: strings.Join(evidence, "+"), Bins: recipe.Bins,
-	}, nil
+		Verification: strings.Join(evidence, "+"), Bins: bins,
+		OfficialManifest: officialManifest, OfficialSignature: officialSignature,
+	}
+	if err := resolved.Matches(recipe); err != nil {
+		return Resolved{}, err
+	}
+	return resolved, nil
+}
+
+func (c Client) readOfficialAsset(ctx context.Context, repo, endpoint string, assets []githubAsset, name string, limit int64) ([]byte, error) {
+	asset, err := exactAsset(assets, name)
+	if err != nil || asset.Size > limit {
+		return nil, fmt.Errorf("official release proof %q unavailable or oversized", name)
+	}
+	digest, err := githubDigest(asset.Digest)
+	if err != nil {
+		return nil, err
+	}
+	var output bytes.Buffer
+	if err = c.stream(ctx, repo, endpoint, asset.ID, asset.Size, digest, &output); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
 }
 
 // checksumFor accepts GNU-compatible SHA256SUMS entries with exactly the
@@ -463,4 +508,75 @@ func (c Client) stream(ctx context.Context, repo, endpoint string, assetID, size
 		return errors.New("GitHub asset SHA-256 mismatch")
 	}
 	return nil
+}
+
+// AssetCandidate is read-only metadata for a guided explicit recipe choice.
+type AssetCandidate struct {
+	Name string `json:"name"`
+	Tag  string `json:"tag"`
+	Size int64  `json:"size"`
+}
+
+// Candidates returns bounded uploaded assets for exactly one published release.
+// Selecting a candidate still requires full Resolve/Download verification.
+func (c Client) Candidates(ctx context.Context, repository, version string) ([]AssetCandidate, error) {
+	repo, err := CanonicalRepo(repository)
+	if err != nil {
+		return nil, err
+	}
+	if repo == SelfRepository {
+		return nil, errors.New("use frmnt self install for the signed official package")
+	}
+	if version == "" {
+		version = "latest"
+	}
+	if version != "latest" && !tagName.MatchString(version) {
+		return nil, errors.New("invalid release tag")
+	}
+	endpoint, err := repoEndpoint(repo)
+	if err != nil {
+		return nil, err
+	}
+	var identity githubRepository
+	if err = c.metadata(ctx, repo, endpoint, &identity); err != nil {
+		return nil, err
+	}
+	if identity.ID <= 0 || !strings.EqualFold(identity.FullName, repo) {
+		return nil, errors.New("GitHub repository identity mismatch")
+	}
+	releaseEndpoint := endpoint + "/releases/latest"
+	if version != "latest" {
+		releaseEndpoint = endpoint + "/releases/tags/" + url.PathEscape(version)
+	}
+	var release githubRelease
+	if err = c.metadata(ctx, repo, releaseEndpoint, &release); err != nil {
+		return nil, err
+	}
+	if release.ID <= 0 || release.Draft || !tagName.MatchString(release.Tag) || (version == "latest" && release.Prerelease) || (version != "latest" && release.Tag != version) {
+		return nil, errors.New("GitHub release does not match the requested published version")
+	}
+	assets, err := c.releaseAssets(ctx, repo, endpoint, release.ID)
+	if err != nil {
+		return nil, err
+	}
+	candidates := []AssetCandidate{}
+	seen := map[string]bool{}
+	for _, asset := range assets {
+		if asset.State != "uploaded" || asset.Size <= 0 || asset.Size > MaxAssetBytes || !filename.MatchString(asset.Name) {
+			continue
+		}
+		lower := strings.ToLower(asset.Name)
+		if strings.HasSuffix(lower, ".sig") || strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".sha256") || strings.Contains(lower, "sha256sum") || strings.HasSuffix(lower, ".dmg") || strings.HasSuffix(lower, ".pkg") {
+			continue
+		}
+		if seen[asset.Name] {
+			return nil, errors.New("ambiguous release asset name")
+		}
+		seen[asset.Name] = true
+		candidates = append(candidates, AssetCandidate{Name: asset.Name, Tag: release.Tag, Size: asset.Size})
+	}
+	if len(candidates) == 0 {
+		return nil, errors.New("no supported uploaded release assets")
+	}
+	return candidates, nil
 }

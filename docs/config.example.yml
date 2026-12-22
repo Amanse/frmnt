@@ -3,6 +3,8 @@ backend: malt
 # frmnt uses the dedicated Homebrew-based store below for projects/exec/non-system tools.
 # ephemeral is the legacy temporary-in-system-store mode.
 project_store: frmnt
+# Explicitly choose gh or env for authenticated GitHub release assets.
+github_auth: anonymous
 brew:
   prefix: /opt/homebrew
   executable: /opt/homebrew/bin/brew
@@ -12,6 +14,8 @@ malt:
 # paths:
 #   brewfile: /Users/your-account/Brewfile
 #   store: /Users/your-account/.local/share/frmnt/store
+#   releases: /Users/your-account/.local/share/frmnt/releases
+#   github_manifest: /Users/your-account/Brewfile.frmnt
 MANAGE_FORMULAE: true
 MANAGE_CASKS: true
 MANAGE_TAPS: true

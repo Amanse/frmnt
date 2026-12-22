@@ -1,6 +1,6 @@
 # GitHub release packages and self-management
 
-**Status:** Architecture accepted, foundation implementation begun, 20 December 2026
+**Status:** Global activation, project sessions, transient execution and signed self-management implemented; integration in progress, 22 December 2026
 **Target:** frmnt after v0.1.1, Apple Silicon macOS
 **Baseline:** `871b733` (`main`, v0.1.1)
 
@@ -355,3 +355,7 @@ Activation maps, launchers, generation leases, transactional manifest/lock publi
 - [GitHub build artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) — optional verifiable build provenance.
 - [frmnt implementation plan](EXECUTION-PLAN.md) — current native ownership, verification, lease and shim contracts.
 - [frmnt Homebrew packaging plan](HOMEBREW-PACKAGING.md) — optional native distribution alternative.
+
+## Implementation checkpoint, 22 December 2026
+
+The current feature branch implements the companion and lock, authenticated GitHub resolution, safe archive inspection, immutable staging, atomic activation, generation leases, project-specific stores, direct execution, and signed self install/upgrade/rollback/uninstall. The stable launcher uses the same frmnt executable in a separate launcher mode, and a signed self candidate can atomically exchange the earlier launcher directory. The explicit recipe path works in noninteractive environments; an interactive install can select an uploaded asset and verified executable member. Exact version pins are expressed in the companion. The store retains verified archive cache blobs and self recovery generations. Full recovery-data purge, general archive-cache reclamation and production signing-key/release provisioning remain separate work. See [the signing and release procedure](SELF-RELEASE.md).

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -605,6 +606,7 @@ func (a App) shim(cfg config.Config, o options) int {
 	if err != nil {
 		return a.fail(err, 1)
 	}
+	exe = managedSelfLauncher(context.Background(), cfg, exe)
 	st := newStyles(a.Out)
 	if o.DryRun {
 		fmt.Fprintln(a.Out, st.warning("Would run shim"), st.accent(o.Args[0]), st.dim(filepath.Join(dir, name)))
@@ -840,14 +842,55 @@ func projectMutation(command string) bool {
 }
 
 func (a App) gcProjects(ctx context.Context, cfg config.Config, o options) int {
+	preview := o
+	preview.DryRun = true
+	releasePlans, err := a.gcProjectReleases(ctx, cfg, preview)
+	if err != nil {
+		return a.fail(err, 1)
+	}
 	_, _, separate, err := a.makeProjectEngine(cfg)
 	if err != nil {
 		return a.fail(err, 1)
 	}
 	if !separate {
+		if len(releasePlans) > 0 {
+			results, err := a.gcProjectReleases(ctx, cfg, o)
+			if err != nil {
+				return a.fail(err, 1)
+			}
+			if o.JSON {
+				return a.writeJSON(results)
+			}
+			a.renderProjectReleaseGC(results, o.DryRun)
+			return 0
+		}
 		return a.fail(errors.New("project_store is ephemeral; project tools are removed after run/shell. Use frmnt gc to collect legacy managed packages in the system store"), 1)
 	}
-	return a.gcStore(ctx, cfg, o)
+	if len(releasePlans) == 0 {
+		return a.gcStore(ctx, cfg, o)
+	}
+	var nativeOutput bytes.Buffer
+	native := a
+	if o.JSON {
+		native.Out = &nativeOutput
+	}
+	code := native.gcStore(ctx, cfg, o)
+	if code != 0 {
+		return code
+	}
+	results, err := a.gcProjectReleases(ctx, cfg, o)
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	if o.JSON {
+		report := map[string]any{"project_github": results}
+		if json.Valid(nativeOutput.Bytes()) {
+			report["native"] = json.RawMessage(nativeOutput.Bytes())
+		}
+		return a.writeJSON(report)
+	}
+	a.renderProjectReleaseGC(results, o.DryRun)
+	return 0
 }
 
 func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
@@ -869,6 +912,7 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 	req := reconcile.Request{Kind: "exec", Temporary: !o.Keep, AllowSource: o.AllowSource}
 	ephemeralProject := false
 	var beforeObserved model.Snapshot
+	var projectReleases *plannedProjectReleases
 	if o.Command == "run" || o.Command == "shell" {
 		if o.Ephemeral || o.Keep || o.Formulae != "" {
 			return a.fail(errors.New("project execution uses registered Brewfile roots; exec lifetime flags apply only to exec"), 2)
@@ -887,6 +931,13 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		doc, err := manifest.Load(p.Path)
 		if err != nil {
 			return a.fail(err, 1)
+		}
+		projectReleases, err = a.planProjectExecutionReleases(ctx, systemCfg, o, p.Path)
+		if err != nil {
+			return a.fail(err, 1)
+		}
+		if len(doc.Entries) == 0 && projectReleases != nil && (len(projectReleases.Result.Desired) > 0 || projectReleases.Result.Pending || len(projectReleases.Result.Actions) > 0) {
+			return a.runReleaseOnlyProject(ctx, systemCfg, o, projectReleases, command, args)
 		}
 		pc, pe, separate, err := a.makeProjectEngine(systemCfg)
 		if err != nil {
@@ -986,7 +1037,25 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		if err != nil {
 			return a.fail(err, 1)
 		}
+		if projectReleases != nil {
+			if o.JSON {
+				return a.writeJSON(map[string]any{"native": r, "github": projectReleases.Result})
+			}
+			if code := a.renderResult(o, cfg, r); code != 0 {
+				return code
+			}
+			a.renderReleaseResult(projectReleases.Result, true)
+			return 0
+		}
 		return a.renderResult(o, cfg, r)
+	}
+	if projectReleases != nil {
+		if _, err := e.Preview(ctx, req); err != nil {
+			return a.fail(err, 1)
+		}
+		if err := a.authorizeProjectPlan(o, projectReleases); err != nil {
+			return a.fail(err, 1)
+		}
 	}
 	if err := e.Init(ctx); err != nil {
 		return a.fail(err, 1)
@@ -1021,10 +1090,24 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		release(nil)
 		return a.fail(err, 1)
 	}
-	executable, path, err := execenv.Resolve(r.Snapshot, roots, command, os.Getenv("PATH"), explicit)
+	projectSession, err := a.startProjectReleases(ctx, systemCfg, o, projectReleases)
 	if err != nil {
 		release(nil)
 		return a.fail(err, 1)
+	}
+	executable, path, err := execenv.Resolve(r.Snapshot, roots, command, projectSession.path(os.Getenv("PATH")), explicit)
+	if err != nil {
+		a.finishProjectSession(projectSession, false)
+		release(nil)
+		return a.fail(err, 1)
+	}
+	if projectSession != nil {
+		// Keep the release session first in PATH even when a native root
+		// happens to export the same name. Explicit command paths are unchanged.
+		path = projectSession.path(path)
+		if candidate := projectSession.executable(command); candidate != "" {
+			executable = candidate
+		}
 	}
 	retain := func(message string) {
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1035,6 +1118,7 @@ func (a App) execute(ctx context.Context, cfg config.Config, e reconcile.Engine,
 		fmt.Fprintln(a.Err, newStyles(a.Err).warning(message), lease)
 	}
 	code, uncertain, err := execenv.RunTracked(ctx, executable, path, args, a.In, a.Out, a.Err)
+	a.finishProjectSession(projectSession, uncertain || err != nil || code >= 128)
 	if err != nil {
 		retain("execution lease retained:")
 		return a.fail(err, 1)
@@ -1293,6 +1377,11 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			if !snapshot.Verified {
 				return errors.New("inventory not independently verified")
 			}
+			if executable, err := os.Executable(); err == nil {
+				if owner, uncertain := nativeSelfOwner(snapshot, executable); uncertain || (owner != nil && *owner == id) {
+					return errors.New("running frmnt's native package is protected; migrate to the signed self-managed installation before upgrading it")
+				}
+			}
 			if id.Kind == model.Cask {
 				if err = a.checkCask(ctx, cfg, id); err != nil {
 					return err
@@ -1368,6 +1457,11 @@ func (a App) runCache(ctx context.Context, cfg config.Config, e reconcile.Engine
 		}
 		if !snapshot.Verified {
 			return errors.New("inventory not independently verified")
+		}
+		if executable, err := os.Executable(); err == nil {
+			if owner, uncertain := nativeSelfOwner(snapshot, executable); owner != nil || uncertain {
+				return errors.New("native cache cleanup could remove the running frmnt generation; use a separate verified installation")
+			}
 		}
 		return (mutate.Adapter{Config: cfg, Runner: a.Runner}).CleanCache(ctx)
 	})

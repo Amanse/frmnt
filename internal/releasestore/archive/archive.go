@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"strings"
@@ -61,24 +62,26 @@ func materialize(assetPath, assetName, dest string, bins map[string]string, boun
 	if !os.SameFile(assetInfo, openedInfo) || openedInfo.Size() != assetInfo.Size() {
 		return fmt.Errorf("asset changed while opening")
 	}
-	return materializeFile(asset, assetName, dest, bins, bounds)
+	return materializeFile(asset, assetName, dest, bins, bounds, false)
 }
 
 // MaterializeFile keeps extraction on the same open file descriptor the
 // caller has verified. The caller retains ownership of the descriptor.
 func MaterializeFile(asset *os.File, assetName, dest string, bins map[string]string) error {
-	return materializeFile(asset, assetName, dest, bins, defaultLimits)
+	return materializeFile(asset, assetName, dest, bins, defaultLimits, false)
 }
 
-func materializeFile(asset *os.File, assetName, dest string, bins map[string]string, bounds limits) error {
+func materializeFile(asset *os.File, assetName, dest string, bins map[string]string, bounds limits, inspection bool) error {
 	if asset == nil {
 		return fmt.Errorf("asset file is required")
 	}
 	if err := validPath(assetName); err != nil || strings.Contains(assetName, "/") {
 		return fmt.Errorf("invalid release asset filename %q", assetName)
 	}
-	if err := validateExports(bins); err != nil {
-		return err
+	if !inspection {
+		if err := validateExports(bins); err != nil {
+			return err
+		}
 	}
 	assetInfo, err := asset.Stat()
 	if err != nil {
@@ -137,6 +140,9 @@ func materializeFile(asset *os.File, assetName, dest string, bins map[string]str
 		if entry, ok := x.nodes[name]; !ok || entry.directory {
 			return fmt.Errorf("export %q has no exact archive member %q", command, name)
 		}
+	}
+	if inspection {
+		return nil
 	}
 	return verifyExports(root, bins, true)
 }
@@ -573,4 +579,50 @@ func verifyExactPath(root *os.Root, name string) error {
 		}
 	}
 	return nil
+}
+
+// InspectExecutables safely extracts a verified archive into an explicitly
+// supplied empty private staging directory and returns exact arm64 Mach-O
+// executable member names. No member is executed or given new permissions.
+func InspectExecutables(asset *os.File, name, dest string) ([]string, error) {
+	if err := materializeFile(asset, name, dest, nil, defaultLimits, true); err != nil {
+		return nil, err
+	}
+	root, err := openPhysicalRoot(dest)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	var members []string
+	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return errors.New("unexpected inspected member type")
+		}
+		f, err := root.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if verifyMachO(f, info.Size()) == nil {
+			members = append(members, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(members) == 0 {
+		return nil, errors.New("release archive has no supported arm64 executable")
+	}
+	return members, nil
 }

@@ -39,6 +39,8 @@ type Resolved struct {
 	RecipeFingerprint string            `json:"recipe_fingerprint"`
 	Verification      string            `json:"verification"`
 	Bins              map[string]string `json:"bins"`
+	OfficialManifest  []byte            `json:"official_manifest,omitempty"`
+	OfficialSignature []byte            `json:"official_signature,omitempty"`
 }
 
 var (
@@ -102,14 +104,17 @@ func (r Recipe) Normalized() (Recipe, error) {
 	if err = validateBins(r.Bins); err != nil {
 		return Recipe{}, err
 	}
-	if strings.EqualFold(r.Repo, "amanse/frmnt") || hasSelfExport(r.Bins) {
-		return Recipe{}, errors.New("frmnt is reserved for the signed self-management workflow")
+	if (r.IsSelf() || hasSelfExport(r.Bins)) && !isOfficialRecipe(r) {
+		return Recipe{}, errors.New("frmnt is reserved for its official signed self-management recipe")
 	}
 	tag := r.Version
 	if tag == "latest" {
 		tag = "v0.0.0"
 	}
 	if _, err = r.AssetName(tag); err != nil {
+		return Recipe{}, err
+	}
+	if _, err = r.ResolvedBins(tag); err != nil {
 		return Recipe{}, err
 	}
 	return r, nil
@@ -137,6 +142,29 @@ func (r Recipe) AssetName(tag string) (string, error) {
 	return name, nil
 }
 
+// ResolvedBins expands only the supported literal platform/version tokens.
+// This is useful for raw assets or archives whose top-level directory tracks
+// the release version. Actual resolved paths are validated again.
+func (r Recipe) ResolvedBins(tag string) (map[string]string, error) {
+	asset, err := r.AssetName(tag)
+	if err != nil {
+		return nil, err
+	}
+	replacer := strings.NewReplacer("{tag}", tag, "{version}", strings.TrimPrefix(tag, "v"), "{os}", "darwin", "{arch}", "arm64", "{asset}", asset)
+	bins := make(map[string]string, len(r.Bins))
+	for name, member := range r.Bins {
+		member = replacer.Replace(member)
+		if strings.ContainsAny(member, "{}") {
+			return nil, fmt.Errorf("unsupported export path template %q", member)
+		}
+		bins[name] = member
+	}
+	if err = validateBins(bins); err != nil {
+		return nil, err
+	}
+	return bins, nil
+}
+
 func (r Recipe) Fingerprint() (string, error) {
 	r, err := r.Normalized()
 	if err != nil {
@@ -160,13 +188,17 @@ func (r Resolved) Validate() error {
 	}
 	seen := map[string]bool{}
 	for _, evidence := range strings.Split(r.Verification, "+") {
-		if seen[evidence] || (evidence != "github-digest" && evidence != "manifest-sha256" && evidence != "publisher-checksums") {
+		if seen[evidence] || (evidence != "github-digest" && evidence != "manifest-sha256" && evidence != "publisher-checksums" && evidence != selfEvidence) {
 			return errors.New("unsupported or duplicate verification evidence")
 		}
 		seen[evidence] = true
 	}
-	if r.Repo == "amanse/frmnt" || hasSelfExport(r.Bins) {
-		return errors.New("self package requires signed self-management")
+	if r.IsSelf() {
+		if err := r.verifyOfficial(); err != nil {
+			return err
+		}
+	} else if hasSelfExport(r.Bins) || len(r.OfficialManifest) != 0 || len(r.OfficialSignature) != 0 || seen[selfEvidence] {
+		return errors.New("frmnt is reserved for the signed self-management workflow")
 	}
 	return validateBins(r.Bins)
 }
@@ -189,7 +221,11 @@ func (r Resolved) Matches(recipe Recipe) error {
 	if err != nil {
 		return err
 	}
-	if q.Repo != r.Repo || (q.Version != "latest" && q.Version != r.Tag) || asset != r.Asset || fingerprint != r.RecipeFingerprint || !maps.Equal(q.Bins, r.Bins) || (q.SHA256 != "" && q.SHA256 != r.SHA256) {
+	bins, err := q.ResolvedBins(r.Tag)
+	if err != nil {
+		return err
+	}
+	if q.Repo != r.Repo || (q.Version != "latest" && q.Version != r.Tag) || asset != r.Asset || fingerprint != r.RecipeFingerprint || !maps.Equal(bins, r.Bins) || (q.SHA256 != "" && q.SHA256 != r.SHA256) {
 		return errors.New("locked release does not match its recipe")
 	}
 	evidence := strings.Split(r.Verification, "+")

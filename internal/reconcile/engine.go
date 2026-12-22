@@ -239,7 +239,7 @@ func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Requ
 		// A clearing store is disposable: ignore desired declarations, claims
 		// and pins, but protect the package closure of every live, retained or
 		// legacy-ambiguous execution lease.
-		var active []model.ID
+		active := append([]model.ID(nil), s.ImplicitRoots...)
 		for _, l := range d.Leases {
 			active = append(active, l.IDs...)
 		}

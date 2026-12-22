@@ -261,6 +261,7 @@ func writeNewFile(path string, data []byte, mode os.FileMode) error {
 func (s Store) layoutDirs() []string {
 	return []string{
 		filepath.Join(s.Root, "global"), filepath.Join(s.Root, "global", "packages"),
+		s.BinPath(), s.retiredDir(), s.leasesDir(),
 		filepath.Join(s.Root, "archives"), filepath.Join(s.Root, "archives", "sha256"), filepath.Join(s.Root, "staging"),
 	}
 }
