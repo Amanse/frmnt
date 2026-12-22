@@ -284,3 +284,31 @@ Tests added/updated:
 - `internal/config/config_test.go` — SaveBackend complete validation/conflicting legacy config unchanged.
 
 Verification: full `go test -count=1 -mod=readonly ./...`, `go vet -mod=readonly ./...`, race tests on affected packages, and `gofmt` clean.
+
+
+### 13. Interactive package browser (`frmnt browse`)
+
+Files: `internal/tui/packages.go`, `internal/tui/packages_test.go`, `internal/cli/browse.go`, `internal/cli/browse_test.go`, `internal/cli/operations.go`, `internal/cli/cli.go`, `README.md`, `docs/EXECUTION-PLAN.md`.
+
+- Added a Bubble Tea v2 package browser model in `internal/tui`:
+  - shows installed packages immediately with fuzzy filtering; a non-empty query triggers debounced read-only native search results merged with installed packages and deduplicated by typed ID;
+  - formula and cask search results are typed separately; taps and extension kinds stay locally filterable but are not remotely searched;
+  - Space toggles pending install (available package) or uninstall (installed package), Tab cycles kind filter (all/formulae/casks/taps), ↑/↓/Home/End move, Backspace/Ctrl+U edit/clear query, Enter returns the immutable selection, Esc/Ctrl+C cancel;
+  - pending selections survive new searches and are summarized in the footer; stale search responses are ignored by sequence/generation; search errors and unverified inventory are displayed in the UI;
+  - narrow terminals are width-clipped consistent with the other TUI models; no manifest or native mutation occurs from navigation/search.
+- Added `frmnt browse [QUERY]` plus terminal fallbacks:
+  - `frmnt search` without a query opens the browser (with one query, existing raw native search remains unchanged);
+  - bare `frmnt install` / `uninstall` / `remove` / `rm` opens the browser only on an interactive terminal; noninteractive invocations keep existing errors;
+  - `--json` and noninteractive `browse` fail with actionable messages; unsupported flags/arguments are rejected; `browse` is treated as a project mutation so ephemeral project stores reject it instead of touching system packages.
+- Added CLI search adapter in `internal/cli/browse.go`:
+  - queries native `search QUERY --formula` / `--cask` per enabled kind; treats native no-match stderr/stdout responses as empty results while surfacing actual search failures and not mutating metadata;
+  - uses the configured source Homebrew executable for derived frmnt-store metadata;
+  - parses one package per line, ignores headers/warnings/error lines/invalid names, preserves canonical typed identities, and deduplicates.
+- Added selection application:
+  - installs selected packages using the normal `install` path (or `project` path in an isolated project store), then uninstalls selected packages using the normal `uninstall` path;
+  - `--dry-run` previews each selected operation without writing; failed installs stop before removals; progress/result rendering reuses existing CLI paths.
+- Updated help (`browse [QUERY]`), README command docs/section, and execution plan amendment.
+
+Tests added:
+- `internal/tui/packages_test.go` — local filtering/toggle/cancel, remote search tick/result/dedup/stale-response handling, pending persistence and ordering, kind filter/search kind propagation, search error and unverified notice, narrow width rendering, Init scheduling/empty selection, remote installed normalization.
+- `internal/cli/browse_test.go` — native search parsing and kind/source routing, disabled kinds and extension/tap skip, search error propagation, installed-choice filtering, install-then-uninstall application, dry-run non-mutation, failed install skipping removal, noninteractive/JSON/unsupported-flag rejections.

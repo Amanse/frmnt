@@ -9,7 +9,7 @@ frmnt wraps your installed Homebrew or Malt with a Brewfile-driven workflow. Kee
 - **One-time execution.** Run a formula-provided command on demand. Cache it, explicitly collect it after use, or promote it into your permanent Brewfile.
 - **Homebrew and Malt.** Choose either native backend for permanent packages. frmnt tracks ownership separately for each prefix and leaves Malt's existing shim intact.
 
-frmnt is written in Go, with an interactive Charm Bubble Tea interface for choosing providers and reviewing package drift. The currently supported platform is Apple Silicon macOS.
+frmnt is written in Go, with an interactive Charm Bubble Tea interface for choosing providers, browsing/searching packages to install or uninstall, and reviewing package drift. The currently supported platform is Apple Silicon macOS.
 
 ## Getting started
 
@@ -54,6 +54,12 @@ frmnt install fd            # Add a declaration and install it
 frmnt uninstall jq          # Remove the declaration and eligible unused dependencies
 frmnt status                # See installed inventory and reconciliation state
 ```
+
+### Search and manage packages interactively
+
+On a terminal, `frmnt browse [QUERY]` opens a package browser. `frmnt search` without a query, or `frmnt install` / `frmnt uninstall` without package names, opens the same browser. Installed packages are listed immediately and fuzzy-filtered as you type; typing a query also performs a read-only native search for matching packages, including packages that are not installed yet. Search results from formulae and casks are kept typed separately.
+
+Use `Space` to toggle a pending install (available package) or uninstall (installed package), `Tab` to cycle the kind filter (all, formulae, casks, taps), `↑`/`↓` to navigate, `Enter` to review and apply the pending changes, and `Esc`/`Ctrl+C` to cancel without changing anything. `Backspace` edits the query and `Ctrl+U` clears it. Pending selections survive new searches and are shown in the footer. Navigation and search never edit the Brewfile or run native mutations; `Enter` returns an immutable selection to the CLI, which applies installs before uninstalls through the normal reconciliation engine. Use `frmnt browse --dry-run` to preview the resulting plan instead of applying it. `--project` scopes the browser to the registered project store (unsupported casks/services are rejected consistently with that store).
 
 Edit the Brewfile directly or use `frmnt edit`, then apply it. This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
 
@@ -154,6 +160,8 @@ The `frmnt` executable works directly after installation. It does not replace Ho
 | `frmnt init` | Create the global Brewfile if absent |
 | `frmnt adopt --dry-run` / `frmnt adopt` | Preview or import existing packages |
 | `frmnt status` / `frmnt plan --json` | Inspect inventory, drift and reconciliation |
+| `frmnt browse [QUERY]` | Interactively search and toggle install/uninstall selections |
+| `frmnt search` / bare `install` / `uninstall` (terminal) | Open the package browser (with query for search) |
 | `frmnt apply --adopt-all` | Declare eligible unmanaged roots |
 | `frmnt apply --prune` | Explicitly approve removal of eligible drift |
 | `frmnt install --cask firefox` | Declare a system cask, subject to collision checks |

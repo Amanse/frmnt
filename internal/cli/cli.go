@@ -396,6 +396,7 @@ func (a App) help() {
 		{"status [--json]", "Installed state and drift"},
 		{"plan / diff", "Preview reconciliation"},
 		{"apply", "Apply the Brewfile"},
+		{"browse [QUERY]", "Interactively search, install, and uninstall packages"},
 		{"install / uninstall", "Declare or remove packages"},
 		{"install --github", "Declare a verified GitHub release package"},
 		{"self", "Install, upgrade, rollback or remove frmnt itself"},
