@@ -657,7 +657,9 @@ type packageTab struct {
 var packageTabItems = []packageTab{
 	{kind: "", label: "All", short: "All", emoji: "✦"},
 	{kind: model.Formula, label: "Formulae", short: "Form", emoji: "🍺"},
-	{kind: model.Cask, label: "Casks", short: "Cask", emoji: "🖥"},
+	// VS16 keeps U+1F5A5 in emoji presentation so terminals like Ghostty and
+	// go-runewidth agree that it occupies two cells.
+	{kind: model.Cask, label: "Casks", short: "Cask", emoji: "🖥️"},
 	{kind: model.Tap, label: "Taps", short: "Tap", emoji: "🧩"},
 }
 
@@ -682,7 +684,7 @@ func packageKindEmoji(kind model.Kind) string {
 	case model.Formula:
 		return "🍺"
 	case model.Cask:
-		return "🖥"
+		return "🖥️"
 	case model.Tap:
 		return "🧩"
 	default:
@@ -863,7 +865,7 @@ func (m *PackageModel) renderPackage() packageRender {
 	render.tabs = tabs
 	lines = append(lines, tabsLine)
 	if !m.verified {
-		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render("⚠ Inventory is not independently verified; destructive changes are blocked"))
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render("⚠️ Inventory is not independently verified; destructive changes are blocked"))
 	}
 	if m.notice != "" {
 		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catPeach).Render("! "+m.notice))

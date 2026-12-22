@@ -10,6 +10,37 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func TestPackageBrowserEmojiWidthsMatchTerminalCells(t *testing.T) {
+	icons := []string{"🍺", "🥃", "📦", "🖥️", "🧩", "🔍", "✨", "⏳", "⚠️"}
+	for _, icon := range icons {
+		if width := ansi.StringWidth(icon); width != 2 {
+			t.Fatalf("emoji %q has display width %d, want 2", icon, width)
+		}
+	}
+	for _, tab := range packageTabItems {
+		if width := ansi.StringWidth(tab.emoji); width != 2 && width != 1 {
+			t.Fatalf("tab emoji %q has invalid width %d", tab.emoji, width)
+		}
+	}
+	for _, kind := range []model.Kind{model.Formula, model.Cask, model.Tap, ""} {
+		if width := ansi.StringWidth(packageKindEmoji(kind)); width != 2 {
+			t.Fatalf("kind emoji for %q has display width %d, want 2", kind, width)
+		}
+	}
+	m := NewPackages(PackageOptions{Backend: model.Homebrew, Verified: true, Installed: installedFixture()})
+	m.width, m.height = 80, 24
+	// First row is the tap in installedFixture; filter to casks and verify the
+	// emoji presentation and following separator survive as separate cells.
+	m.kind = model.Cask
+	plain := ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
+	if !strings.Contains(plain, "🖥️ firefox") {
+		t.Fatalf("cask row or tab lacks icon spacing:\n%s", plain)
+	}
+	if !strings.Contains(plain, "🖥️ Casks") {
+		t.Fatalf("cask tab lacks icon spacing:\n%s", plain)
+	}
+}
+
 func TestPackageBrowserThemedTabsLogoAndEmoji(t *testing.T) {
 	m := NewPackages(PackageOptions{
 		Backend:   model.Homebrew,
