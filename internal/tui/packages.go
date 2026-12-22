@@ -99,6 +99,7 @@ type PackageModel struct {
 	ctx             context.Context
 	review          bool
 	reviewCursor    int
+	focused         bool
 	done, cancelled bool
 }
 
@@ -159,6 +160,19 @@ func nextPackageKind(current model.Kind) model.Kind {
 	}
 }
 
+func prevPackageKind(current model.Kind) model.Kind {
+	switch current {
+	case "":
+		return model.Tap
+	case model.Tap:
+		return model.Cask
+	case model.Cask:
+		return model.Formula
+	default:
+		return ""
+	}
+}
+
 // NewPackages creates a package browser model. Installed choices are
 // normalized, deduplicated, and sorted for stable rendering.
 func NewPackages(opts PackageOptions) *PackageModel {
@@ -176,6 +190,7 @@ func NewPackages(opts PackageOptions) *PackageModel {
 		installedByID: make(map[model.ID]PackageChoice),
 		search:        opts.Search,
 		ctx:           context.Background(),
+		focused:       true,
 	}
 	seen := map[model.ID]bool{}
 	for _, choice := range opts.Installed {
@@ -250,8 +265,112 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.remote = m.normalizeRemote(msg.choices)
 		}
 		m.clampCursor()
+	case tea.PasteMsg:
+		if m.done || m.review {
+			return m, nil
+		}
+		if text := sanitizePaste(msg.Content); text != "" {
+			m.query += text
+			m.cursor = 0
+			return m, m.queryChanged()
+		}
+	case tea.FocusMsg:
+		m.focused = true
+	case tea.BlurMsg:
+		m.focused = false
+	case tea.MouseWheelMsg:
+		return m, m.scrollMouse(msg)
+	case tea.MouseClickMsg:
+		return m, m.clickMouse(msg)
 	}
 	return m, nil
+}
+
+func sanitizePaste(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\t' {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimSpace(s)
+}
+
+func (m *PackageModel) scrollMouse(msg tea.MouseWheelMsg) tea.Cmd {
+	if m.done {
+		return tea.Quit
+	}
+	delta := 0
+	switch msg.Button {
+	case tea.MouseWheelUp:
+		delta = -1
+	case tea.MouseWheelDown:
+		delta = 1
+	}
+	if delta == 0 {
+		return nil
+	}
+	if m.review {
+		target := m.reviewCursor + delta
+		if target < 0 {
+			target = 0
+		}
+		last := len(m.pending) - 1
+		if target > last {
+			target = last
+		}
+		if target >= 0 {
+			m.reviewCursor = target
+		}
+		return nil
+	}
+	rows := len(m.visible())
+	target := m.cursor + delta
+	if target < 0 {
+		target = 0
+	}
+	if rows > 0 && target >= rows {
+		target = rows - 1
+	}
+	if rows > 0 {
+		m.cursor = target
+	}
+	return nil
+}
+
+func (m *PackageModel) clickMouse(msg tea.MouseClickMsg) tea.Cmd {
+	if m.done || m.review || msg.Button != tea.MouseLeft {
+		return nil
+	}
+	render := m.renderPackage()
+	if msg.Y == render.tabsY {
+		for _, hit := range render.tabs {
+			if msg.X >= hit.start && msg.X < hit.end {
+				return m.setKind(hit.kind)
+			}
+		}
+	}
+	if msg.Y >= render.listStartY && msg.Y < render.listStartY+render.listCount {
+		index := render.listOffset + (msg.Y - render.listStartY)
+		rows := m.visible()
+		if index >= 0 && index < len(rows) {
+			m.cursor = index
+			m.toggle()
+			m.clampCursor()
+		}
+	}
+	return nil
+}
+
+func (m *PackageModel) setKind(kind model.Kind) tea.Cmd {
+	if m.kind == kind {
+		return nil
+	}
+	m.kind = kind
+	m.cursor = 0
+	return m.queryChanged()
 }
 
 func (m *PackageModel) normalizeRemote(choices []PackageChoice) []PackageChoice {
@@ -371,10 +490,10 @@ func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 		}
 	case "space", " ":
 		m.toggle()
-	case "tab":
-		m.kind = nextPackageKind(m.kind)
-		m.cursor = 0
-		return false, m.queryChanged()
+	case "tab", "right":
+		return false, m.setKind(nextPackageKind(m.kind))
+	case "shift+tab", "left":
+		return false, m.setKind(prevPackageKind(m.kind))
 	case "backspace":
 		_, n := utf8.DecodeLastRuneInString(m.query)
 		if n > 0 {
@@ -402,12 +521,12 @@ func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 	return false, nil
 }
 
-// visible returns the rows for the current query and kind filter. Local
-// installed matches appear immediately; remote search results follow them.
-func (m *PackageModel) visible() []PackageChoice {
+// choicesForKind returns matching rows for one tab. Local installed matches
+// appear immediately; remote search results follow them.
+func (m *PackageModel) choicesForKind(kind model.Kind) []PackageChoice {
 	query := strings.TrimSpace(m.query)
 	matchesKind := func(id model.ID) bool {
-		return m.kind == "" || id.Kind == m.kind
+		return kind == "" || id.Kind == kind
 	}
 	var out []PackageChoice
 	seen := map[model.ID]bool{}
@@ -434,6 +553,15 @@ func (m *PackageModel) visible() []PackageChoice {
 		}
 	}
 	return out
+}
+
+// visible returns the rows for the current query and kind filter.
+func (m *PackageModel) visible() []PackageChoice {
+	return m.choicesForKind(m.kind)
+}
+
+func (m *PackageModel) countForKind(kind model.Kind) int {
+	return len(m.choicesForKind(kind))
 }
 
 func (m *PackageModel) clampCursor() {
@@ -519,9 +647,281 @@ func (m *PackageModel) pendingLines() []string {
 	return []string{b.String()}
 }
 
+type packageTab struct {
+	kind  model.Kind
+	label string
+	short string
+	emoji string
+}
+
+var packageTabItems = []packageTab{
+	{kind: "", label: "All", short: "All", emoji: "✦"},
+	{kind: model.Formula, label: "Formulae", short: "Form", emoji: "🍺"},
+	{kind: model.Cask, label: "Casks", short: "Cask", emoji: "🖥"},
+	{kind: model.Tap, label: "Taps", short: "Tap", emoji: "🧩"},
+}
+
+type packageTabHit struct {
+	kind       model.Kind
+	start, end int
+}
+
+type packageRender struct {
+	lines      []string
+	tabsY      int
+	tabs       []packageTabHit
+	searchY    int
+	searchX    int
+	listStartY int
+	listCount  int
+	listOffset int
+}
+
+func packageKindEmoji(kind model.Kind) string {
+	switch kind {
+	case model.Formula:
+		return "🍺"
+	case model.Cask:
+		return "🖥"
+	case model.Tap:
+		return "🧩"
+	default:
+		return "📦"
+	}
+}
+
+func packageLogo() string {
+	mark := lipgloss.NewStyle().Bold(true).Foreground(catRosewater).Render("◆")
+	word := lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("frmnt")
+	return mark + " " + word
+}
+
+func (m *PackageModel) headingTitle() string {
+	if title := strings.TrimSpace(m.title); title != "" {
+		return title
+	}
+	return "package browser"
+}
+
+func (m *PackageModel) headerRight(width int) string {
+	if width < 36 {
+		return ""
+	}
+	dim := lipgloss.NewStyle().Foreground(catOverlay1)
+	var parts []string
+	if m.backend != "" {
+		icon := "📦"
+		switch m.backend {
+		case model.Homebrew:
+			icon = "🍺"
+		case model.Malt:
+			icon = "🥃"
+		}
+		backend := lipgloss.NewStyle().Foreground(catMauve).Render(icon + " " + string(m.backend))
+		if m.prefix != "" && width >= 64 {
+			backend += dim.Render(" · " + m.prefix)
+		}
+		parts = append(parts, backend)
+	}
+	if n := len(m.pending); n > 0 {
+		label := fmt.Sprintf("✨ %d pending", n)
+		if width < 52 {
+			label = fmt.Sprintf("✨ %d", n)
+		}
+		parts = append(parts, lipgloss.NewStyle().Foreground(catPink).Render(label))
+	}
+	return strings.Join(parts, dim.Render("  ·  "))
+}
+
+func (m *PackageModel) renderTabs(width int) (string, []packageTabHit) {
+	const margin = "  "
+	contentWidth := max(width-ansi.StringWidth(margin), 1)
+	type tabFormat struct {
+		sep   string
+		label func(packageTab, int) string
+	}
+	formats := []tabFormat{
+		{"   ", func(t packageTab, count int) string { return fmt.Sprintf("%s %s %d", t.emoji, t.label, count) }},
+		{"  ", func(t packageTab, count int) string { return fmt.Sprintf("%s %s %d", t.emoji, t.label, count) }},
+		{"   ", func(t packageTab, count int) string { return fmt.Sprintf("%s %d", t.label, count) }},
+		{"  ", func(t packageTab, count int) string { return fmt.Sprintf("%s %d", t.label, count) }},
+		{"  ", func(t packageTab, _ int) string { return t.label }},
+		{" ", func(t packageTab, _ int) string { return t.short }},
+	}
+	chosen := formats[len(formats)-1]
+	for _, format := range formats {
+		total := 0
+		for i, tab := range packageTabItems {
+			if i > 0 {
+				total += ansi.StringWidth(format.sep)
+			}
+			total += ansi.StringWidth(format.label(tab, m.countForKind(tab.kind)))
+		}
+		if total <= contentWidth {
+			chosen = format
+			break
+		}
+	}
+	var b strings.Builder
+	b.WriteString(margin)
+	x := ansi.StringWidth(margin)
+	hits := make([]packageTabHit, 0, len(packageTabItems))
+	for i, tab := range packageTabItems {
+		if i > 0 {
+			b.WriteString(chosen.sep)
+			x += ansi.StringWidth(chosen.sep)
+		}
+		plain := chosen.label(tab, m.countForKind(tab.kind))
+		style := lipgloss.NewStyle().Foreground(catSubtext0)
+		if tab.kind == m.kind {
+			style = lipgloss.NewStyle().Bold(true).Foreground(catPink).Underline(true)
+		}
+		segment := style.Render(plain)
+		w := ansi.StringWidth(segment)
+		hits = append(hits, packageTabHit{kind: tab.kind, start: x, end: x + w})
+		b.WriteString(segment)
+		x += w
+	}
+	return b.String(), hits
+}
+
+func (m *PackageModel) searchLine(width int) (string, int) {
+	prefix := "  " + lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("🔍") + "  "
+	prefixWidth := ansi.StringWidth(prefix)
+	available := max(width-prefixWidth-1, 1)
+	if m.query == "" {
+		placeholder := clipWidth("Search packages…", available, "…")
+		return prefix + lipgloss.NewStyle().Foreground(catOverlay0).Italic(true).Render(placeholder), min(prefixWidth, max(width-1, 0))
+	}
+	display := clipTail(m.query, available)
+	cursorX := min(prefixWidth+ansi.StringWidth(display), max(width-1, 0))
+	line := prefix + lipgloss.NewStyle().Bold(true).Foreground(catText).Render(display)
+	return line, cursorX
+}
+
+func (m *PackageModel) renderRow(choice PackageChoice, selected bool, width int) string {
+	margin := "  "
+	bar := " "
+	if selected {
+		bar = lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("▌")
+	}
+	action := m.pending[choice.ID]
+	mark := "○"
+	markColor := catOverlay1
+	tag := "✦ available"
+	tagColor := catPeach
+	switch {
+	case action == PackageInstall:
+		mark, markColor = "↑", catGreen
+		tag, tagColor = "+ pending install", catGreen
+	case action == PackageRemove:
+		mark, markColor = "↓", catRed
+		tag, tagColor = "- pending uninstall", catRed
+	case choice.Installed:
+		mark, markColor = "●", catTeal
+		tag, tagColor = "✓ installed", catTeal
+	}
+	nameStyle := lipgloss.NewStyle().Foreground(catText)
+	if selected {
+		nameStyle = nameStyle.Bold(true).Foreground(catRosewater)
+	}
+	main := margin + bar + " " +
+		lipgloss.NewStyle().Foreground(markColor).Render(mark) + " " +
+		packageKindEmoji(choice.ID.Kind) + " " +
+		nameStyle.Render(choice.ID.Name)
+	if choice.Version != "" {
+		main += " " + lipgloss.NewStyle().Foreground(catOverlay1).Render(choice.Version)
+	}
+	tagRendered := lipgloss.NewStyle().Foreground(tagColor).Render(tag)
+	if ansi.StringWidth(main)+2+ansi.StringWidth(tagRendered) <= width {
+		return spreadStyled(main, tagRendered, width)
+	}
+	return main + "  " + tagRendered
+}
+
+func (m *PackageModel) renderPackage() packageRender {
+	width := max(m.width, 1)
+	render := packageRender{tabsY: -1, searchY: -1, listStartY: -1}
+	var lines []string
+	logo := "  " + packageLogo()
+	if !m.focused {
+		logo = "  " + lipgloss.NewStyle().Bold(true).Foreground(catOverlay0).Render("◆ frmnt")
+	}
+	if width >= 64 {
+		logo += lipgloss.NewStyle().Foreground(catOverlay1).Render("  ·  " + m.headingTitle())
+	}
+	lines = append(lines, spreadStyled(logo, m.headerRight(width), width))
+	if m.height >= 20 {
+		lines = append(lines, "")
+	}
+	searchLine, searchX := m.searchLine(width)
+	render.searchY = len(lines)
+	render.searchX = searchX
+	lines = append(lines, searchLine)
+	render.tabsY = len(lines)
+	tabsLine, tabs := m.renderTabs(width)
+	render.tabs = tabs
+	lines = append(lines, tabsLine)
+	if !m.verified {
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render("⚠ Inventory is not independently verified; destructive changes are blocked"))
+	}
+	if m.notice != "" {
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catPeach).Render("! "+m.notice))
+	}
+
+	rows := m.visible()
+	dim := lipgloss.NewStyle().Foreground(catOverlay1)
+	status := fmt.Sprintf("%d shown · %d pending", len(rows), len(m.pending))
+	if m.loading {
+		status = "⏳ Searching… · " + status
+	}
+	statusLine := spreadStyled("  "+dim.Render(status), dim.Render("Tab tabs · Space toggle · Enter review · Esc quit"), width)
+	footer := []string{statusLine}
+	if len(m.pending) > 0 {
+		pendingText := "✨ " + strings.Join(m.pendingLines(), " ")
+		footer = append(footer, "  "+lipgloss.NewStyle().Bold(true).Foreground(catMauve).Render(pendingText))
+	}
+	if m.searchErr != "" {
+		footer = append(footer, "  "+lipgloss.NewStyle().Foreground(catRed).Render("✕ Search failed: "+m.searchErr))
+	}
+
+	available := max(m.height-len(lines)-len(footer), 1)
+	start := 0
+	if m.cursor >= available {
+		start = m.cursor - available + 1
+	}
+	end := min(start+available, len(rows))
+	render.listStartY = len(lines)
+	if len(rows) == 0 {
+		var empty string
+		switch {
+		case strings.TrimSpace(m.query) != "" && m.loading:
+			empty = dim.Render("⏳ Searching native metadata…")
+		case m.searchErr != "":
+			empty = lipgloss.NewStyle().Foreground(catRed).Render("✕ Search unavailable")
+		default:
+			empty = lipgloss.NewStyle().Foreground(catPeach).Render("✨ No matching packages")
+		}
+		lines = append(lines, "  "+empty)
+	} else {
+		render.listOffset = start
+		render.listCount = end - start
+		for i := start; i < end; i++ {
+			lines = append(lines, m.renderRow(rows[i], i == m.cursor, width))
+		}
+	}
+	lines = append(lines, footer...)
+	for i, line := range lines {
+		lines[i] = clipWidth(line, width, "…")
+	}
+	render.lines = lines
+	return render
+}
+
 // reviewView shows every pending package on a dedicated scrollable screen.
 // The browser's single-line summary may have truncated some selected items.
 func (m *PackageModel) reviewView() tea.View {
+	width := max(m.width, 1)
 	result := PackageSelection{}
 	for id, action := range m.pending {
 		if action == PackageInstall {
@@ -532,36 +932,62 @@ func (m *PackageModel) reviewView() tea.View {
 	}
 	sort.Slice(result.Install, func(i, j int) bool { return lessPackageID(result.Install[i], result.Install[j]) })
 	sort.Slice(result.Remove, func(i, j int) bool { return lessPackageID(result.Remove[i], result.Remove[j]) })
-	var rows []string
+	type reviewRow struct {
+		install bool
+		id      model.ID
+	}
+	var rows []reviewRow
 	for _, id := range result.Install {
-		rows = append(rows, fmt.Sprintf("+ %s %s", id.Kind, id.Name))
+		rows = append(rows, reviewRow{install: true, id: id})
 	}
 	for _, id := range result.Remove {
-		rows = append(rows, fmt.Sprintf("- %s %s", id.Kind, id.Name))
+		rows = append(rows, reviewRow{install: false, id: id})
 	}
 	lines := []string{
-		"Review package selections",
-		fmt.Sprintf("%d to install · %d to remove", len(result.Install), len(result.Remove)),
+		"  " + packageLogo() + "  " + lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("✦ Review package selections"),
+		"  " + lipgloss.NewStyle().Foreground(catSubtext1).Render(fmt.Sprintf("%d to install · %d to remove", len(result.Install), len(result.Remove))),
 	}
 	if m.prefix != "" {
-		lines = append(lines, string(m.backend)+" · "+m.prefix)
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catOverlay1).Render(string(m.backend)+" · "+m.prefix))
 	}
 	visibleRows := max(m.height-len(lines)-2, 1)
 	start := max(m.reviewCursor-visibleRows+1, 0)
 	end := min(start+visibleRows, len(rows))
 	for i := start; i < end; i++ {
-		prefix := "  "
+		row := rows[i]
+		bar := " "
 		if i == m.reviewCursor {
-			prefix = "› "
+			bar = lipgloss.NewStyle().Bold(true).Foreground(catPink).Render("▌")
 		}
-		lines = append(lines, prefix+rows[i])
+		sign := "+"
+		signColor := catGreen
+		if !row.install {
+			sign, signColor = "-", catRed
+		}
+		nameStyle := lipgloss.NewStyle().Foreground(catText)
+		if i == m.reviewCursor {
+			nameStyle = nameStyle.Bold(true).Foreground(catRosewater)
+		}
+		line := "  " + bar + " " +
+			lipgloss.NewStyle().Foreground(signColor).Render(sign) + " " +
+			packageKindEmoji(row.id.Kind) + " " +
+			lipgloss.NewStyle().Foreground(catOverlay0).Render(string(row.id.Kind)) + " " +
+			nameStyle.Render(row.id.Name)
+		lines = append(lines, line)
 	}
-	lines = append(lines, fmt.Sprintf("%d–%d of %d selected", start+1, end, len(rows)), "↑/↓ inspect · Enter apply · Esc edit · Ctrl+C cancel")
+	lines = append(lines,
+		"  "+lipgloss.NewStyle().Foreground(catOverlay1).Render(fmt.Sprintf("%d–%d of %d selected", start+1, end, len(rows))),
+		"  "+lipgloss.NewStyle().Foreground(catOverlay1).Render("↑/↓ inspect · Enter apply · Esc edit · Ctrl+C cancel"),
+	)
 	for i, line := range lines {
-		lines[i] = ansi.Truncate(line, max(m.width, 1), "…")
+		lines[i] = clipWidth(line, width, "…")
 	}
 	v := tea.NewView(strings.Join(lines, "\n"))
 	v.AltScreen = true
+	v.BackgroundColor = catBase
+	v.ForegroundColor = catText
+	v.WindowTitle = "frmnt · review selections"
+	v.ReportFocus = true
 	return v
 }
 
@@ -572,114 +998,29 @@ func (m *PackageModel) View() tea.View {
 	if m.review {
 		return m.reviewView()
 	}
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#65D6AD"))
-	dim := lipgloss.NewStyle().Faint(true)
-	focus := lipgloss.NewStyle().Bold(true)
-	installedStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#65D6AD"))
-	availableStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E5B567"))
-	removeStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#E06C75"))
-	installStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#65D6AD"))
-
-	heading := m.title
-	if heading == "" {
-		heading = "Browse packages"
-	}
-	var lines []string
-	header := title.Render(heading)
-	if m.backend != "" {
-		header += "  " + dim.Render(string(m.backend))
-		if m.prefix != "" {
-			header += dim.Render(" · " + m.prefix)
-		}
-	}
-	lines = append(lines, header)
-	query := m.query
-	if query == "" {
-		query = "type to filter installed or search available packages"
-	} else if strings.TrimSpace(m.query) != "" && m.loading {
-		query += "  " + dim.Render("searching…")
-	}
-	lines = append(lines, "Search "+focus.Render(query+"▏")+"  "+dim.Render("Kind: "+packageKindLabel(m.kind)+" (Tab)"))
-	if !m.verified {
-		lines = append(lines, availableStyle.Render("! Inventory is not independently verified; destructive changes are blocked"))
-	}
-	if m.notice != "" {
-		lines = append(lines, availableStyle.Render(m.notice))
-	}
-
-	rows := m.visible()
-	footer := make([]string, 0, 4)
-	status := fmt.Sprintf("%d shown · %d pending", len(rows), len(m.pending))
-	if m.loading {
-		status = "Searching native metadata… · " + status
-	}
-	footer = append(footer, dim.Render(status))
-	if m.searchErr != "" {
-		footer = append(footer, removeStyle.Render("Search failed: "+m.searchErr))
-	}
-	footer = append(footer, m.pendingLines()...)
-	footer = append(footer, dim.Render("Type to search · ↑/↓ navigate · Space toggle · Tab kind · Enter review · Esc cancel"))
-
-	visibleRows := m.height - len(lines) - len(footer) - 1
-	if visibleRows < 1 {
-		visibleRows = 1
-	}
-	start := 0
-	if m.cursor >= visibleRows {
-		start = m.cursor - visibleRows + 1
-	}
-	end := start + visibleRows
-	if end > len(rows) {
-		end = len(rows)
-	}
-	if len(rows) == 0 {
-		switch {
-		case strings.TrimSpace(m.query) != "" && m.loading:
-			lines = append(lines, dim.Render("Searching…"))
-		case m.searchErr != "":
-			lines = append(lines, removeStyle.Render("Search unavailable"))
-		default:
-			lines = append(lines, availableStyle.Render("No matching packages"))
-		}
-	}
-	for i := start; i < end; i++ {
-		choice := rows[i]
-		prefix := "  "
-		if i == m.cursor {
-			prefix = "› "
-		}
-		mark := "[ ]"
-		tag := availableStyle.Render("available")
-		action := m.pending[choice.ID]
-		switch {
-		case action == PackageInstall:
-			mark = "[+]"
-			tag = installStyle.Render("pending install")
-		case action == PackageRemove:
-			mark = "[-]"
-			tag = removeStyle.Render("pending uninstall")
-		case choice.Installed:
-			tag = installedStyle.Render("installed")
-		}
-		name := choice.ID.Name
-		if choice.Version != "" {
-			name += " " + choice.Version
-		}
-		text := fmt.Sprintf("%s%s %-7s %s  %s", prefix, mark, choice.ID.Kind, name, tag)
-		if i == m.cursor {
-			// Style only the left portion so the colored tag stays visible.
-			left := fmt.Sprintf("%s%s %-7s %s  ", prefix, mark, choice.ID.Kind, name)
-			text = focus.Render(left) + tag
-		}
-		lines = append(lines, text)
-	}
-	lines = append(lines, footer...)
-	width := max(m.width, 1)
-	for i, line := range lines {
-		lines[i] = ansi.Truncate(line, width, "…")
-	}
-	v := tea.NewView(strings.Join(lines, "\n"))
+	render := m.renderPackage()
+	v := tea.NewView(strings.Join(render.lines, "\n"))
 	v.AltScreen = true
+	v.BackgroundColor = catBase
+	v.ForegroundColor = catText
+	v.WindowTitle = "frmnt · " + m.headingTitle()
+	v.ReportFocus = true
+	v.MouseMode = tea.MouseModeCellMotion
+	v.Cursor = &tea.Cursor{
+		Position: tea.Position{X: render.searchX, Y: render.searchY},
+		Color:    catPink,
+		Shape:    tea.CursorBar,
+		Blink:    true,
+	}
+	if m.loading {
+		v.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+		v.ProgramStatus = &tea.ProgramStatus{
+			State:   tea.ProgramStateWorking,
+			App:     "frmnt",
+			Title:   "frmnt",
+			Message: "Searching packages",
+		}
+	}
 	return v
 }
 
