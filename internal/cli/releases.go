@@ -236,6 +236,9 @@ func releaseRecipe(o options, repo string) (githubrelease.Recipe, error) {
 }
 
 func (a App) releaseCommand(ctx context.Context, cfg config.Config, o options) int {
+	if o.Command == "cleanup" {
+		o.Cache = true
+	}
 	if (o.Project || o.Projects) && (o.Command == "gc" || o.Command == "cleanup" || o.Command == "autoremove") {
 		if len(o.Args) != 0 {
 			return a.fail(errors.New("project release GC accepts no package arguments"), 2)
@@ -547,23 +550,59 @@ func (a App) renderReleaseResult(result releaseengine.Result, preview bool) {
 
 func (a App) releaseGC(ctx context.Context, o options, engine releaseengine.Engine, store releasestore.Store) int {
 	var result releasestore.Collection
+	var archives *releasestore.ArchiveCollection
 	var err error
 	if o.DryRun {
 		result, err = store.PreviewCollect(ctx)
+		if err == nil && o.Cache {
+			var preview releasestore.ArchiveCollection
+			preview, err = store.PreviewArchiveGC(ctx)
+			archives = &preview
+		}
 	} else {
 		ready, e := store.Inspect()
 		if e != nil {
 			return a.fail(e, 1)
 		}
 		if ready {
-			err = engine.WithTransactionLock(ctx, func() error { var e error; result, e = store.Collect(ctx); return e })
+			err = engine.WithTransactionLock(ctx, func() error {
+				var e error
+				// Validate cache ownership before removing any payloads if it is
+				// also selected. Recompute archive references after collection.
+				if o.Cache {
+					cached, e := store.PreviewArchiveGC(ctx)
+					if e != nil {
+						return e
+					}
+					retired, e := store.PreviewCollect(ctx)
+					if e != nil {
+						return e
+					}
+					if !o.Yes && len(retired.Removed)+len(cached.Removed) > 0 && !a.confirm("Collect retired GitHub payloads and unreferenced verified release archives?") {
+						return errors.New("release cache collection declined")
+					}
+				}
+				result, e = store.Collect(ctx)
+				if e != nil {
+					return e
+				}
+				if o.Cache {
+					var collected releasestore.ArchiveCollection
+					collected, e = store.CollectArchives(ctx)
+					archives = &collected
+				}
+				return e
+			})
 		}
 	}
 	if err != nil {
 		return a.fail(err, 1)
 	}
 	if o.JSON {
-		return a.writeJSON(result)
+		return a.writeJSON(struct {
+			releasestore.Collection
+			Archives *releasestore.ArchiveCollection `json:"archives,omitempty"`
+		}{result, archives})
 	}
 	st := newStyles(a.Out)
 	for _, r := range result.Removed {
@@ -576,7 +615,26 @@ func (a App) releaseGC(ctx context.Context, o options, engine releaseengine.Engi
 	for _, r := range result.Retained {
 		fmt.Fprintln(a.Out, st.dim("Retained"), r.Repo, r.Tag)
 	}
+	if archives != nil {
+		a.renderArchiveCollection(*archives, o.DryRun)
+	}
 	return 0
+}
+
+func (a App) renderArchiveCollection(result releasestore.ArchiveCollection, dryRun bool) {
+	var size int64
+	for _, r := range result.Removed {
+		size += r.Size
+	}
+	verb := "Removed"
+	if dryRun {
+		verb = "Would remove"
+	}
+	fmt.Fprintf(a.Out, "%s %d verified release archives (%.1f MiB)\n", verb, len(result.Removed), float64(size)/(1<<20))
+	fmt.Fprintf(a.Out, "Retained %d referenced archives\n", len(result.Retained))
+	if dryRun {
+		fmt.Fprintln(a.Out, "Archive preview uses current references; actual cache cleanup rechecks after payload collection.")
+	}
 }
 
 func (a App) shouldCombineReleases(cfg config.Config, o options) bool {
@@ -604,6 +662,9 @@ func (a App) shouldCombineReleases(cfg config.Config, o options) bool {
 }
 
 func (a App) combinedReleaseCommand(ctx context.Context, cfg config.Config, native reconcile.Engine, o options) int {
+	if o.Command == "cleanup" {
+		o.Cache = true
+	}
 	engine, store, err := a.makeReleaseEngine(cfg, o)
 	if err != nil {
 		return a.fail(err, 1)
@@ -631,6 +692,11 @@ func (a App) combinedReleaseCommand(ctx context.Context, cfg config.Config, nati
 	} else {
 		if _, err := store.PreviewCollect(ctx); err != nil {
 			return a.fail(err, 1)
+		}
+		if o.Cache {
+			if _, err := store.PreviewArchiveGC(ctx); err != nil {
+				return a.fail(err, 1)
+			}
 		}
 		preview := o
 		preview.DryRun = true
@@ -816,7 +882,7 @@ func (l localSelfResolver) Download(ctx context.Context, r githubrelease.Resolve
 
 func (a App) selfCommand(ctx context.Context, cfg config.Config, o options, engine releaseengine.Engine, store releasestore.Store) int {
 	if len(o.Args) != 1 {
-		return a.fail(errors.New("self requires install, status, upgrade, rollback or uninstall"), 2)
+		return a.fail(errors.New("self requires install, status, upgrade, rollback, uninstall or purge"), 2)
 	}
 	if o.GitHubAsset != "" || len(o.GitHubBins) > 0 || o.GitHubSHA256 != "" || o.GitHubChecksums != "" {
 		return a.fail(errors.New("self uses the official signed release recipe"), 2)
@@ -833,6 +899,9 @@ func (a App) selfCommand(ctx context.Context, cfg config.Config, o options, engi
 	}
 	if action != "uninstall" && o.KeepPackages {
 		return a.fail(errors.New("--keep-packages is only valid for self uninstall"), 2)
+	}
+	if action == "purge" {
+		return a.purgeSelf(ctx, cfg, o, engine, store)
 	}
 	req := releaseengine.Request{Repo: githubrelease.SelfRepository, DryRun: o.DryRun, AllowSelf: true}
 	var removeShims []selfShim

@@ -84,6 +84,20 @@ func indexExports(index activationIndex) map[string]githubrelease.Resolved {
 func equalIndex(a, b activationIndex) bool { return reflect.DeepEqual(a, b) }
 
 func (s Store) lock(ctx context.Context) (*state.Lock, error) {
+	lock, err := s.lockRecovery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkPendingRemoval(); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
+// Recovery and existing lease completion can acquire the store lock without
+// admitting new activation, staging or execution during a pending removal.
+func (s Store) lockRecovery(ctx context.Context) (*state.Lock, error) {
 	path := filepath.Join(s.Root, "store.lock")
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() || !privateOwned(info) || info.Sys().(*syscall.Stat_t).Nlink != 1 {

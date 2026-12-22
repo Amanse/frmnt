@@ -23,7 +23,7 @@ import (
 	"frmnt/internal/verify"
 )
 
-var Version = "0.2.0-dev"
+var Version = "0.2.0"
 
 type App struct {
 	Runner      model.Runner
@@ -399,7 +399,7 @@ func (a App) help() {
 		{"browse [QUERY]", "Interactively search, install, and uninstall packages"},
 		{"install / uninstall", "Declare or remove packages"},
 		{"install --github", "Declare a verified GitHub release package"},
-		{"self", "Install, upgrade, rollback or remove frmnt itself"},
+		{"self", "Install, upgrade, rollback, uninstall or purge frmnt itself"},
 		{"env", "Print the release-package PATH setup"},
 		{"exec / x", "Run formula tools temporarily"},
 		{"run / shell", "Registered project environment"},

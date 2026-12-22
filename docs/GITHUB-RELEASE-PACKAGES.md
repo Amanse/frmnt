@@ -1,6 +1,6 @@
 # GitHub release packages and self-management
 
-**Status:** Global activation, project sessions, transient execution and signed self-management implemented; integration in progress, 22 December 2026
+**Status:** Global activation, project sessions, transient execution and signed self-management and cleanup implemented, 22 December 2026
 **Target:** frmnt after v0.1.1, Apple Silicon macOS
 **Baseline:** `871b733` (`main`, v0.1.1)
 
@@ -129,7 +129,7 @@ A digest proves that the downloaded bytes match the expected artifact. Authentic
 
 ### Private repositories
 
-`Amanse/frmnt` is currently private. The initial implementation supports anonymous public access and an explicit private-repository credential provider. Reuse an existing GitHub CLI login (`gh auth token --hostname github.com` through a validated absolute executable) or an explicitly selected environment token. The default public requests are anonymous. Configure credential use per repository or policy, and scope it to GitHub's API origin. Never log, persist in a Brewfile or lock, print in errors, or forward a token off-origin. Treat 401, 403 and ambiguous 404 as authorization or unavailable-source failures, not empty inventories. Self upgrade from a verified local release archive remains possible if authentication or internet access is unavailable. The credential helper is optional; frmnt's local package operations do not depend on gh being installed.
+The implementation supports anonymous public access and an explicit private-repository credential provider. Reuse an existing GitHub CLI login (`gh auth token --hostname github.com` through a validated absolute executable) or an explicitly selected environment token. The default public requests are anonymous. Configure credential use per repository or policy, and scope it to GitHub's API origin. Never log, persist in a Brewfile or lock, print in errors, or forward a token off-origin. Treat 401, 403 and ambiguous 404 as authorization or unavailable-source failures, not empty inventories. Self upgrade from a verified local release archive remains possible if authentication or internet access is unavailable. The credential helper is optional; frmnt's local package operations do not depend on gh being installed.
 
 GitHub API references and verification guidance are listed in section 12.
 
@@ -358,4 +358,4 @@ Activation maps, launchers, generation leases, transactional manifest/lock publi
 
 ## Implementation checkpoint, 22 December 2026
 
-The current feature branch implements the companion and lock, authenticated GitHub resolution, safe archive inspection, immutable staging, atomic activation, generation leases, project-specific stores, direct execution, and signed self install/upgrade/rollback/uninstall. The stable launcher uses the same frmnt executable in a separate launcher mode, and a signed self candidate can atomically exchange the earlier launcher directory. The explicit recipe path works in noninteractive environments; an interactive install can select an uploaded asset and verified executable member. Exact version pins are expressed in the companion. The store retains verified archive cache blobs and self recovery generations. Full recovery-data purge, general archive-cache reclamation and production signing-key/release provisioning remain separate work. See [the signing and release procedure](SELF-RELEASE.md).
+Version 0.2.0 implements the companion and lock, authenticated GitHub resolution, safe archive inspection, immutable staging, atomic activation, generation leases, project-specific stores, direct execution, and signed self install/upgrade/rollback/uninstall. The stable launcher uses the same frmnt executable in a separate launcher mode, and a signed self candidate can atomically exchange the earlier launcher directory. The explicit recipe path works in noninteractive environments; an interactive install can select an uploaded asset and verified executable member. Exact version pins are expressed in the companion. The store retains referenced archive cache blobs and self recovery generations. Explicit archive GC reclaims unreferenced verified cache entries. An external bootstrap can purge inactive self recovery payloads and cache, preserving replay protection and unrelated user state. Official release proofs are signed using the production key. See [the signing and release procedure](SELF-RELEASE.md).

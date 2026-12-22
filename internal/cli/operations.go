@@ -851,6 +851,9 @@ func projectMutation(command string) bool {
 }
 
 func (a App) gcProjects(ctx context.Context, cfg config.Config, o options) int {
+	if o.Command == "cleanup" {
+		o.Cache = true
+	}
 	preview := o
 	preview.DryRun = true
 	releasePlans, err := a.gcProjectReleases(ctx, cfg, preview)

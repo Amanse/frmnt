@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -34,8 +35,21 @@ func (s Store) PreviewCollect(ctx context.Context) (Collection, error) {
 	if lock != nil {
 		defer lock.Close()
 	}
+	if err = s.checkPendingSelfPurge(); err != nil {
+		return result, err
+	}
 	result, _, err = s.collectionPlan(ctx)
-	return result, err
+	if err != nil {
+		return result, err
+	}
+	pending, err := s.collectionRecoveryPlan(ctx)
+	if err != nil {
+		return result, err
+	}
+	for _, record := range pending {
+		result.Removed = appendUniqueRelease(result.Removed, record.Generation.Release)
+	}
+	return result, nil
 }
 
 // Collect only removes previously active or explicitly retired temporary
@@ -68,65 +82,59 @@ func (s Store) collect(ctx context.Context, selected map[string]bool) (Collectio
 	if err != nil || !ready {
 		return result, err
 	}
-	lock, err := s.lock(ctx)
+	lock, err := s.lockRecovery(ctx)
 	if err != nil {
 		return result, err
 	}
 	defer lock.Close()
+	if err = s.checkPendingSelfPurge(); err != nil {
+		return result, err
+	}
 	if err = s.recoverActivation(); err != nil {
 		return result, err
 	}
-	plan, absent, err := s.collectionPlan(ctx)
+	plan, _, err := s.collectionPlan(ctx)
 	if err != nil {
 		return result, err
+	}
+	recovery, err := s.collectionRecoveryPlan(ctx)
+	if err != nil {
+		return result, err
+	}
+	for _, record := range recovery {
+		// Completing a durable, previously authorized deletion is safe even
+		// if the new request selects a different retired generation.
+		if err = s.completeCollection(ctx, record); err != nil {
+			return result, err
+		}
+		result.Removed = appendUniqueRelease(result.Removed, record.Generation.Release)
 	}
 	for _, r := range plan.Retained {
 		if selected == nil || selected[generationKey(r)] {
 			result.Retained = append(result.Retained, r)
 		}
 	}
+	// A resumed journal may have completed a generation in the initial plan.
+	plan, absent, err := s.collectionPlan(ctx)
+	if err != nil {
+		return result, err
+	}
 	for _, r := range plan.Removed {
 		if selected != nil && !selected[generationKey(r)] {
 			continue
 		}
-		if err = ctx.Err(); err != nil {
-			return result, err
-		}
-		generation := s.generation(r)
-		if _, err = s.Verify(r); err != nil {
+		receipt, err := s.Verify(r)
+		if err != nil {
 			return result, fmt.Errorf("retired generation changed before collection: %w", err)
 		}
-		// Retire the verified directory atomically before recursive cleanup.
-		// An interruption can leave owned quarantine bytes in staging, but
-		// cannot leave a half-deleted generation that blocks future activation.
-		identity, err := os.Lstat(generation)
+		record, err := s.removalRecord(s.generation(r), &receipt, nil, true)
 		if err != nil {
 			return result, err
 		}
-		quarantine := filepath.Join(s.Root, "staging", "retired-"+generationKey(r))
-		if err = renameNoReplace(generation, quarantine); err != nil {
+		if err = s.completeCollection(ctx, record); err != nil {
 			return result, err
 		}
-		moved, err := os.Lstat(quarantine)
-		if err != nil || !os.SameFile(identity, moved) {
-			return result, errors.New("retired generation identity changed during quarantine")
-		}
-		if err = syncDir(filepath.Dir(generation)); err != nil {
-			return result, err
-		}
-		if err = syncDir(filepath.Dir(quarantine)); err != nil {
-			return result, err
-		}
-		if err = os.RemoveAll(quarantine); err != nil {
-			return result, err
-		}
-		if err = syncDir(filepath.Dir(quarantine)); err != nil {
-			return result, err
-		}
-		result.Removed = append(result.Removed, r)
-		if err = s.removeRetirement(r); err != nil {
-			return result, err
-		}
+		result.Removed = appendUniqueRelease(result.Removed, r)
 	}
 	for _, r := range absent {
 		if selected != nil && !selected[generationKey(r)] {
@@ -137,6 +145,117 @@ func (s Store) collect(ctx context.Context, selected map[string]bool) (Collectio
 		}
 	}
 	return result, nil
+}
+
+func appendUniqueRelease(releases []githubrelease.Resolved, next githubrelease.Resolved) []githubrelease.Resolved {
+	for _, r := range releases {
+		if generationKey(r) == generationKey(next) {
+			return releases
+		}
+	}
+	return append(releases, next)
+}
+
+// collectionRecoveryPlan validates durable collection journals and old, partially
+// removed retirement quarantines whose original receipt is still present. Old
+// quarantines without a receipt cannot be claimed and remain untouched.
+func (s Store) collectionRecoveryPlan(ctx context.Context) ([]purgeRecord, error) {
+	records, ignored, err := s.pendingCollections()
+	if err != nil {
+		return nil, err
+	}
+	index, _, err := s.loadIndex()
+	if err != nil {
+		return nil, err
+	}
+	leases, err := s.listLeases()
+	if err != nil {
+		return nil, err
+	}
+	protected := map[string]bool{}
+	for _, r := range index.Packages {
+		protected[generationKey(r)] = true
+	}
+	journal, err := s.loadJournal()
+	if err != nil {
+		return nil, err
+	}
+	if journal != nil {
+		for _, r := range append(journal.Before.Packages, journal.After.Packages...) {
+			protected[generationKey(r)] = true
+		}
+	}
+	for _, l := range leases {
+		protected[generationKey(l.Release)] = true
+	}
+	planned := map[string]bool{}
+	for _, record := range records {
+		planned[record.Source] = true
+		if protected[generationKey(record.Generation.Release)] {
+			return nil, errors.New("pending retirement collection is now protected")
+		}
+		if _, _, err = s.checkPurgeTarget(record); err != nil {
+			return nil, err
+		}
+	}
+	entries, err := os.ReadDir(s.stagingDir())
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range entries {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := entry.Name()
+		generationID, retired := strings.CutPrefix(name, "retired-")
+		if !retired || !validDigest(generationID) || ignored[name] || protected[generationID] {
+			continue
+		}
+		path := filepath.Join(s.stagingDir(), name)
+		if planned[path] {
+			continue
+		}
+		if err = checkOwnedDirectory(path); err != nil {
+			return nil, err
+		}
+		var receipt Receipt
+		if err = readMetadata(filepath.Join(path, "receipt.json"), &receipt); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if receipt.Schema != 1 || receipt.Release.Validate() != nil || receipt.Release.IsSelf() || generationKey(receipt.Release) != generationID {
+			return nil, errors.New("invalid legacy retirement quarantine receipt")
+		}
+		record, err := s.removalRecord(path, &receipt, nil, true)
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err = s.checkPurgeTarget(record); err != nil {
+			return nil, err
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+func (s Store) completeCollection(ctx context.Context, record purgeRecord) error {
+	path := s.purgeJournal(record)
+	var existing purgeRecord
+	if err := readMetadata(path, &existing); os.IsNotExist(err) {
+		if err = publishMetadata(path, record, false); err != nil {
+			return err
+		}
+	} else if err != nil || !reflect.DeepEqual(existing, record) {
+		return errors.Join(errors.New("retirement collection journal changed"), err)
+	}
+	if err := s.purgeTarget(ctx, record); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	return syncDir(s.stagingDir())
 }
 
 func (s Store) removeRetirement(r githubrelease.Resolved) error {
@@ -204,8 +323,15 @@ func (s Store) collectionPlan(ctx context.Context) (Collection, []githubrelease.
 		if err = ctx.Err(); err != nil {
 			return result, nil, err
 		}
+		path := filepath.Join(s.retiredDir(), entry.Name())
+		if temporaryName(entry.Name(), ".metadata-") {
+			if err = checkAbandonedFile(path, maxReceiptBytes); err != nil {
+				return result, nil, err
+			}
+			continue
+		}
 		var r githubrelease.Resolved
-		if err = readMetadata(filepath.Join(s.retiredDir(), entry.Name()), &r); err != nil {
+		if err = readMetadata(path, &r); err != nil {
 			return result, nil, err
 		}
 		if err = r.Validate(); err != nil || entry.Name() != generationKey(r)+".json" {
@@ -318,8 +444,15 @@ func (s Store) selfHistory(ctx context.Context, index activationIndex) ([]github
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
+		path := filepath.Join(s.retiredDir(), entry.Name())
+		if temporaryName(entry.Name(), ".metadata-") {
+			if err = checkAbandonedFile(path, maxReceiptBytes); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		var r githubrelease.Resolved
-		if err = readMetadata(filepath.Join(s.retiredDir(), entry.Name()), &r); err != nil {
+		if err = readMetadata(path, &r); err != nil {
 			return nil, err
 		}
 		if err = r.Validate(); err != nil || entry.Name() != generationKey(r)+".json" {
@@ -367,6 +500,13 @@ func (s Store) checkSelfSequence(ctx context.Context, index activationIndex, nex
 			}
 		}
 		return errors.New("self rollback target is not a known previously activated release")
+	}
+	watermark, err := s.selfWatermark()
+	if err != nil {
+		return err
+	}
+	if watermark != nil {
+		history = append(history, *watermark)
 	}
 	// An authorized rollback may lower the current version, but ordinary
 	// upgrade still cannot silently downgrade below the known high-water mark.

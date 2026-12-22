@@ -1,21 +1,21 @@
 # Producing a self-manageable frmnt release
 
-The development binary intentionally has no official signing key embedded. `self install`, upgrade and rollback require signed official release metadata. The existing v0.1.1 release is unsigned and cannot become an automatic self-upgrade target. No production private key is stored in the repository.
+The official Ed25519 public trust anchor is embedded in the source beginning with v0.2.0. `self install`, upgrade and rollback require signed official release metadata. v0.1.1 predates self-management. The production private key is stored outside the repository.
 
 ## Create and retain the trust anchor
 
-Generate the signing seed once, in a private location outside the repository. Keep the returned public key for builds and protect the private seed separately.
+The signing seed has already been generated. Keep it in a private location outside the repository, with a secure backup. Derive its public key and compare it against the embedded trust anchor before building a release.
 
 ```sh
-go run ./cmd/frmnt-release-sign keygen --key /absolute/private/path/frmnt-release-seed
+go run ./cmd/frmnt-release-sign public-key --key /absolute/private/path/frmnt-release-seed
 ```
 
-Build the release binary with that public key and the exact tag version. `FRMNT_RELEASE_PUBLIC_KEY` here is the 64-character hexadecimal public key printed by keygen.
+Set the source version to match the release tag. Build from a clean commit using the embedded public trust anchor.
 
 ```sh
 MACOSX_DEPLOYMENT_TARGET=14.0 CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
   go build -mod=readonly -trimpath \
-  -ldflags "-s -w -X frmnt/internal/cli.Version=0.2.0 -X frmnt/internal/githubrelease.OfficialPublicKeyHex=$FRMNT_RELEASE_PUBLIC_KEY" \
+  -ldflags "-s -w" \
   -o staging/frmnt ./cmd/frmnt
 ```
 
@@ -47,6 +47,6 @@ After downloading the signed release and its proof files, extract the archive an
 ./frmnt env
 ```
 
-For a private GitHub repository, use `--github-auth gh` with an authenticated GitHub CLI, or `--github-auth env` with an explicitly supplied `GH_TOKEN`. After opting into the printed PATH, run `frmnt self status` to verify the active managed executable. `frmnt self upgrade` and `frmnt self rollback` use the signed release policy. Ordinary garbage collection protects all verified self recovery versions. `frmnt self uninstall --yes` deliberately deactivates the manager while leaving verified recovery data and user declarations/history that are unrelated to the self package. It requires `--keep-packages` if other release packages are active. Complete deletion of recovery/state data remains an external recovery operation; automated full purge is outside the current implementation.
+For a private GitHub repository, use `--github-auth gh` with an authenticated GitHub CLI, or `--github-auth env` with an explicitly supplied `GH_TOKEN`. After opting into the printed PATH, run `frmnt self status` to verify the active managed executable. `frmnt self upgrade` and `frmnt self rollback` use the signed release policy. Ordinary garbage collection protects all verified self recovery versions. `frmnt self uninstall --yes` deliberately deactivates the manager while leaving verified recovery data and user declarations/history that are unrelated to the self package. It requires `--keep-packages` if other release packages are active. After uninstall, an independently verified external bootstrap can run `./frmnt self purge --dry-run` followed by `./frmnt self purge --yes`. This removes verified inactive self payloads and unreferenced self archives while retaining replay protection and unrelated state. `frmnt gc --github --cache` separately collects unreferenced verified archive blobs.
 
 An independently verified bootstrap remains usable when the active manager or GitHub credentials are unavailable. The optional Homebrew distribution remains independent of the GitHub release store.

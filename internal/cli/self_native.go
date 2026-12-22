@@ -92,6 +92,17 @@ func selfShims(ctx context.Context, cfg config.Config, store releasestore.Store)
 	} else if err != nil {
 		return nil, err
 	}
+	hasFiles := false
+	for _, name := range []string{"brew", "malt"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			hasFiles = true
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	if !hasFiles {
+		return nil, nil
+	}
 	targets := []string{filepath.Join(store.BinPath(), "frmnt")}
 	versions, err := store.SelfVersions(ctx)
 	if err != nil {

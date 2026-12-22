@@ -479,10 +479,11 @@ func (a App) runReleaseOnlyProject(ctx context.Context, cfg config.Config, o opt
 }
 
 type projectReleaseGCResult struct {
-	Project     string                   `json:"project"`
-	Deactivated []githubrelease.Resolved `json:"deactivated"`
-	Removed     []githubrelease.Resolved `json:"removed"`
-	Retained    []githubrelease.Resolved `json:"retained"`
+	Project     string                          `json:"project"`
+	Deactivated []githubrelease.Resolved        `json:"deactivated"`
+	Removed     []githubrelease.Resolved        `json:"removed"`
+	Retained    []githubrelease.Resolved        `json:"retained"`
+	Archives    *releasestore.ArchiveCollection `json:"archives,omitempty"`
 }
 
 type projectReleaseGCPlan struct {
@@ -549,7 +550,15 @@ func (a App) gcProjectReleases(ctx context.Context, cfg config.Config, o options
 		if err != nil {
 			return nil, err
 		}
-		plans = append(plans, projectReleaseGCPlan{engine: engine, store: store, result: projectReleaseGCResult{Project: path, Deactivated: active, Removed: collection.Removed, Retained: collection.Retained}})
+		result := projectReleaseGCResult{Project: path, Deactivated: active, Removed: collection.Removed, Retained: collection.Retained}
+		if o.Cache {
+			archives, err := store.PreviewArchiveGC(ctx)
+			if err != nil {
+				return nil, err
+			}
+			result.Archives = &archives
+		}
+		plans = append(plans, projectReleaseGCPlan{engine: engine, store: store, result: result})
 	}
 	results := []projectReleaseGCResult{}
 	for _, plan := range plans {
@@ -560,7 +569,7 @@ func (a App) gcProjectReleases(ctx context.Context, cfg config.Config, o options
 	}
 	var mutations bool
 	for _, plan := range plans {
-		if len(plan.result.Deactivated)+len(plan.result.Removed) > 0 {
+		if len(plan.result.Deactivated)+len(plan.result.Removed) > 0 || (plan.result.Archives != nil && len(plan.result.Archives.Removed) > 0) {
 			mutations = true
 			break
 		}
@@ -573,6 +582,9 @@ func (a App) gcProjectReleases(ctx context.Context, cfg config.Config, o options
 			for _, r := range plan.result.Removed {
 				fmt.Fprintln(a.Err, "Collect retired release", plan.result.Project, r.Repo, r.Tag)
 			}
+			if plan.result.Archives != nil {
+				fmt.Fprintln(a.Err, "Collect verified unreferenced project archives", plan.result.Project, len(plan.result.Archives.Removed))
+			}
 		}
 		if !a.confirm("Clear eligible project GitHub release packages?") {
 			return nil, errors.New("project release collection declined")
@@ -581,7 +593,7 @@ func (a App) gcProjectReleases(ctx context.Context, cfg config.Config, o options
 	results = results[:0]
 	for _, plan := range plans {
 		result := plan.result
-		if len(result.Deactivated) == 0 && len(result.Removed) == 0 {
+		if len(result.Deactivated) == 0 && len(result.Removed) == 0 && (result.Archives == nil || len(result.Archives.Removed) == 0) {
 			results = append(results, result)
 			continue
 		}
@@ -593,13 +605,30 @@ func (a App) gcProjectReleases(ctx context.Context, cfg config.Config, o options
 			if !sameProjectGenerationSet(current, result.Deactivated) {
 				return errors.New("project release activation changed after collection preview; retry")
 			}
+			if o.Cache {
+				if _, err = plan.store.PreviewArchiveGC(ctx); err != nil {
+					return err
+				}
+			}
+			// Complete any interrupted retirement before changing activation.
+			collection, err := plan.store.Collect(ctx)
+			result.Removed, result.Retained = collection.Removed, collection.Retained
+			if err != nil {
+				return err
+			}
 			if len(current) > 0 {
 				if err = plan.store.Activate(ctx, current, nil, plan.engine.LauncherSource); err != nil {
 					return err
 				}
+				collection, err = plan.store.Collect(ctx)
+				result.Removed = append(result.Removed, collection.Removed...)
+				result.Retained = collection.Retained
 			}
-			collection, err := plan.store.Collect(ctx)
-			result.Removed, result.Retained = collection.Removed, collection.Retained
+			if err == nil && o.Cache {
+				var archiveCollection releasestore.ArchiveCollection
+				archiveCollection, err = plan.store.CollectArchives(ctx)
+				result.Archives = &archiveCollection
+			}
 			return err
 		})
 		results = append(results, result)
@@ -627,6 +656,9 @@ func (a App) renderProjectReleaseGC(results []projectReleaseGCResult, dryRun boo
 		}
 		for _, r := range result.Retained {
 			fmt.Fprintln(a.Out, "Retained", r.Repo, r.Tag)
+		}
+		if result.Archives != nil {
+			a.renderArchiveCollection(*result.Archives, dryRun)
 		}
 		if len(result.Deactivated)+len(result.Removed)+len(result.Retained) == 0 {
 			fmt.Fprintln(a.Out, "No release generations to collect")

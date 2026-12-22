@@ -64,6 +64,12 @@ func (s Store) listLeases() ([]Lease, error) {
 	}
 	leases := make([]Lease, 0, len(entries))
 	for _, entry := range entries {
+		if temporaryName(entry.Name(), ".metadata-") {
+			if err := checkAbandonedFile(filepath.Join(s.leasesDir(), entry.Name()), maxReceiptBytes); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		token, ok := strings.CutSuffix(entry.Name(), ".json")
 		if !ok || !validToken(token) {
 			return nil, errors.New("unrecognized release lease metadata")
@@ -133,7 +139,7 @@ func (s Store) removeLease(l Lease) error {
 func (s Store) releaseFinished(l Lease) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	lock, err := s.lock(ctx)
+	lock, err := s.lockRecovery(ctx)
 	if err != nil {
 		return err
 	}
@@ -154,7 +160,7 @@ func (s Store) ReleaseLease(ctx context.Context, token string) error {
 	if !ready {
 		return errors.New("release store is not initialized")
 	}
-	lock, err := s.lock(ctx)
+	lock, err := s.lockRecovery(ctx)
 	if err != nil {
 		return err
 	}
@@ -242,12 +248,16 @@ func RunLauncher(ctx context.Context, root, command string, args []string, in io
 	if !ready {
 		return 1, errors.New("release store is not initialized")
 	}
-	lock, err := s.lock(ctx)
+	lock, err := s.lockRecovery(ctx)
 	if err != nil {
 		return 1, err
 	}
 	index, _, err := s.loadIndex()
 	if err != nil {
+		lock.Close()
+		return 1, err
+	}
+	if err = s.checkActiveRemovalTargets(index); err != nil {
 		lock.Close()
 		return 1, err
 	}
@@ -389,7 +399,7 @@ func (s Store) FinishSession(ctx context.Context, tokens []string, uncertain boo
 	if uncertain || len(tokens) == 0 {
 		return nil
 	}
-	lock, err := s.lock(ctx)
+	lock, err := s.lockRecovery(ctx)
 	if err != nil {
 		return err
 	}

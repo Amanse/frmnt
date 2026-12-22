@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"frmnt/internal/githubrelease"
 )
@@ -36,9 +38,39 @@ func writeExclusive(path string, data []byte, mode os.FileMode) error {
 	}
 	return errors.Join(err, f.Close())
 }
+
+func readPrivateKey(path string) (ed25519.PrivateKey, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(owner.Uid) != os.Geteuid() || owner.Nlink != 1 || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1024 {
+		return nil, errors.New("private key must be a privately owned, single-link regular file with mode 0600 or stricter")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 1025))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > 1024 {
+		return nil, errors.New("private key exceeds size limit")
+	}
+	seed, err := hex.DecodeString(strings.TrimSpace(string(raw)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("invalid private key encoding")
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: frmnt-release-sign keygen|sign [options]")
+		return errors.New("usage: frmnt-release-sign keygen|public-key|sign [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	keyPath := flags.String("key", "", "private key file (outside repository)")
@@ -59,6 +91,20 @@ func run(args []string) error {
 		fmt.Println(hex.EncodeToString(public))
 		return nil
 	}
+	if args[0] == "public-key" {
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *keyPath == "" || flags.NArg() != 0 {
+			return errors.New("public-key requires --key PATH")
+		}
+		private, err := readPrivateKey(*keyPath)
+		if err != nil {
+			return err
+		}
+		fmt.Println(hex.EncodeToString(private.Public().(ed25519.PublicKey)))
+		return nil
+	}
 	if args[0] != "sign" {
 		return errors.New("unknown signing action")
 	}
@@ -76,22 +122,14 @@ func run(args []string) error {
 	if *archive == "" || *keyPath == "" || flags.NArg() != 0 {
 		return errors.New("sign requires --archive and --key")
 	}
-	keyInfo, err := os.Lstat(*keyPath)
+	private, err := readPrivateKey(*keyPath)
 	if err != nil {
 		return err
 	}
-	if !keyInfo.Mode().IsRegular() || keyInfo.Mode().Perm()&0077 != 0 || keyInfo.Size() > 1024 {
-		return errors.New("private key must be a small regular file with mode 0600 or stricter")
+	public := hex.EncodeToString(private.Public().(ed25519.PublicKey))
+	if githubrelease.OfficialPublicKeyHex != "" && githubrelease.OfficialPublicKeyHex != public {
+		return errors.New("private key does not match the official public trust anchor")
 	}
-	raw, err := os.ReadFile(*keyPath)
-	if err != nil {
-		return err
-	}
-	seed, err := hex.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return errors.New("invalid private key encoding")
-	}
-	private := ed25519.NewKeyFromSeed(seed)
 	f, err := os.Open(*archive)
 	if err != nil {
 		return err
@@ -109,28 +147,50 @@ func run(args []string) error {
 	if err != nil || n != info.Size() {
 		return errors.New("archive changed while reading")
 	}
+	after, err := f.Stat()
+	if err != nil || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+		return errors.New("archive changed while reading")
+	}
 	m := githubrelease.OfficialManifest{Schema: 1, Repo: githubrelease.SelfRepository, RepositoryID: *repoID, ReleaseID: *releaseID, AssetID: *assetID, Tag: *tag, Sequence: *sequence, Platform: "darwin/arm64", MinimumOS: *minOS, Asset: filepath.Base(*archive), Size: n, SHA256: hex.EncodeToString(h.Sum(nil)), LauncherProtocol: 1, StateSchemaMin: 1, StateSchemaMax: 1}
 	payload, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
 	signature := ed25519.Sign(private, payload)
-	githubrelease.OfficialPublicKeyHex = hex.EncodeToString(private.Public().(ed25519.PublicKey))
+	githubrelease.OfficialPublicKeyHex = public
 	if _, err = githubrelease.ParseOfficial(payload, signature); err != nil {
 		return err
 	}
 	first := filepath.Join(*output, "release-manifest.json")
 	second := filepath.Join(*output, "release-manifest.sig")
-	for _, path := range []string{first, second} {
-		if _, err := os.Lstat(path); !os.IsNotExist(err) {
-			return fmt.Errorf("proof output already exists or is inaccessible: %s", path)
+	proofs := []struct {
+		path string
+		data []byte
+	}{
+		{first, payload},
+		{second, []byte(hex.EncodeToString(signature) + "\n")},
+	}
+	missing := make([]bool, len(proofs))
+	for i, proof := range proofs {
+		info, err := os.Lstat(proof.path)
+		if os.IsNotExist(err) {
+			missing[i] = true
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(proof.data)) {
+			return fmt.Errorf("proof output already exists or is inaccessible: %s", proof.path)
+		}
+		data, err := os.ReadFile(proof.path)
+		if err != nil || !bytes.Equal(data, proof.data) {
+			return fmt.Errorf("proof output differs from expected bytes: %s", proof.path)
 		}
 	}
-	if err = writeExclusive(first, payload, 0644); err != nil {
-		return err
-	}
-	if err = writeExclusive(second, []byte(hex.EncodeToString(signature)+"\n"), 0644); err != nil {
-		return err
+	for i, proof := range proofs {
+		if missing[i] {
+			if err = writeExclusive(proof.path, proof.data, 0644); err != nil {
+				return err
+			}
+		}
 	}
 	fmt.Println("Signed", m.Tag, "SHA-256", m.SHA256)
 	return nil

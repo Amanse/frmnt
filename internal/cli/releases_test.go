@@ -132,6 +132,16 @@ func TestGitHubReleaseCLIInstallUpgradeUninstall(t *testing.T) {
 	if err != nil || len(doc.Recipes) != 0 {
 		t.Fatalf("recipe not removed %+v %v", doc, err)
 	}
+	digest := sha256.Sum256(remote.payload)
+	archive := filepath.Join(f.cfg.Paths.Releases, "archives", "sha256", hex.EncodeToString(digest[:]))
+	run("gc", "--github", "--cache", "--dry-run", "--json")
+	if _, err = os.Stat(archive); err != nil {
+		t.Fatalf("preview removed archive: %v", err)
+	}
+	run("gc", "--github", "--cache", "--yes", "--json")
+	if _, err = os.Lstat(archive); !os.IsNotExist(err) {
+		t.Fatalf("unreferenced archive remained: %v", err)
+	}
 }
 
 func TestRunningNativeSelfCanonicalCaseAlias(t *testing.T) {

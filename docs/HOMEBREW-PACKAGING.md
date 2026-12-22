@@ -4,7 +4,7 @@
 
 Distribute the single `frmnt` executable through a first-party Homebrew tap. Installing or upgrading the formula should install the wrapper only. The user's package manager, Brewfile, existing Malt shim, ownership database and shell configuration retain their normal lifecycle under frmnt's explicit commands.
 
-The initial target is Apple Silicon macOS, matching the supported runtime. The source repository is currently private. Choose whether to keep the package for authenticated distribution or make an appropriately licensed public release before creating a public tap or submission to Homebrew/core.
+The initial target is Apple Silicon macOS, matching the supported runtime. The source repository is intended for public distribution. Choose a redistribution license before creating a public tap or submission to Homebrew/core.
 
 ## Phase 1 — Release artifact (current release)
 
@@ -15,7 +15,7 @@ The initial target is Apple Silicon macOS, matching the supported runtime. The s
 
 ## Phase 2 — First-party tap
 
-Recommended repository name `Amanse/homebrew-frmnt`, with `Formula/frmnt.rb`. Before public distribution, decide licensing, repository visibility and signing. A private source release requires authenticated artifact delivery. Do not embed credentials in the formula or URL. A public tap must use a publicly downloadable release archive or public source artifact. The repository can remain private while the packaging model is evaluated.
+Recommended repository name `Amanse/homebrew-frmnt`, with `Formula/frmnt.rb`. Before publishing the tap, choose a redistribution license. Use a publicly downloadable release archive with its recorded checksum. The signed release assets also support frmnt’s own update mechanism.
 
 Start with an Apple Silicon binary formula using the versioned release archive and recorded SHA-256. The following is a template, with the version and checksum filled by the release process.
 

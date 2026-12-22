@@ -18,7 +18,6 @@ import (
 
 	"frmnt/internal/githubrelease"
 	"frmnt/internal/releasestore/archive"
-	"frmnt/internal/state"
 )
 
 const (
@@ -610,21 +609,11 @@ func (s Store) Stage(ctx context.Context, r githubrelease.Resolved, download Dow
 	if err := s.Init(); err != nil {
 		return Receipt{}, err
 	}
-	if info, err := os.Lstat(filepath.Join(s.Root, "store.lock")); err == nil {
-		if !info.Mode().IsRegular() || !privateOwned(info) || info.Sys().(*syscall.Stat_t).Nlink != 1 {
-			return Receipt{}, errors.New("release store lock is not privately owned")
-		}
-	} else if !os.IsNotExist(err) {
-		return Receipt{}, err
-	}
-	lock, err := state.Acquire(ctx, filepath.Join(s.Root, "store.lock"))
+	lock, err := s.lock(ctx)
 	if err != nil {
 		return Receipt{}, err
 	}
 	defer lock.Close()
-	if ready, err := s.Inspect(); err != nil || !ready {
-		return Receipt{}, errors.Join(errors.New("release store unavailable"), err)
-	}
 	generation := s.generation(r)
 	if _, err := os.Lstat(generation); err == nil {
 		return s.Verify(r)

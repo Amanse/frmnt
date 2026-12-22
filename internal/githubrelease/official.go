@@ -15,10 +15,10 @@ const SelfRepository = "amanse/frmnt"
 const selfAssetTemplate = "frmnt_{version}_darwin_arm64.tar.gz"
 const selfEvidence = "frmnt-signature"
 
-// OfficialPublicKeyHex is injected into releases at build time from the
-// maintainer's independent signing key. An unsigned development build fails
-// closed when asked to install an official self release.
-var OfficialPublicKeyHex string
+// OfficialPublicKeyHex is the public Ed25519 trust anchor for official frmnt
+// releases. The corresponding private seed is kept outside this repository.
+// Fixture builds may override it through the Go linker.
+var OfficialPublicKeyHex = "31ce7dab0080cba9dc8d26ffc98ea8f5db506936a9e12fcecc3ec585709142f0"
 
 // OfficialManifest binds a signed release to its publisher, exact archive,
 // compatibility range, and monotonic update sequence.

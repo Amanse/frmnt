@@ -16,14 +16,14 @@ frmnt is written in Go, with an interactive Charm Bubble Tea interface for choos
 
 Download the Apple Silicon archive and SHA-256 checksums from the [GitHub releases](https://github.com/Amanse/frmnt/releases) page, or build from source with Go 1.26.8 and the macOS Command Line Tools (SQLite uses CGO).
 
-GitHub package management, self-management and the package browser are development-branch features after v0.1.1. Self-management requires a signed release and an embedded official trust key. See the [maintainer release procedure](docs/SELF-RELEASE.md).
+Version 0.2.0 introduces GitHub release packages, signed self-management, and the interactive package browser. See the [maintainer release procedure](docs/SELF-RELEASE.md).
 
 ```sh
 go build -trimpath -o bin/frmnt ./cmd/frmnt
 ./bin/frmnt version
 ```
 
-Place the `frmnt` executable on your PATH using your preferred installation method. A Homebrew tap is [planned](docs/HOMEBREW-PACKAGING.md).
+To let frmnt manage its own installation, download the signed v0.2.0 archive and both proof files, then follow the [bootstrap instructions](#manage-frmnt-itself). A Homebrew tap is [planned](docs/HOMEBREW-PACKAGING.md).
 
 ### Adopt your existing installation
 
@@ -155,21 +155,23 @@ frmnt records the recipe in `Brewfile.frmnt` and its resolved identity and SHA-2
 
 GitHub release packages are independent of the selected Brew/Malt backend. Use `--project` with the GitHub commands to manage an independently registered project's companion, and `frmnt run` or `frmnt shell` to include its release binaries alongside native tools. Projects can have independent versions and collection preserves leased payloads. `frmnt gc --projects --github` deactivates only project release scopes and keeps the project declarations.
 
-Use `--github-auth gh` with an existing GitHub CLI session or `--github-auth env` with a token in the environment when explicitly accessing a private repository. Store credentials outside manifests. `frmnt leases --github` exposes retained process protection, and `frmnt gc --github` collects eligible retired payload generations.
+Use `--github-auth gh` with an existing GitHub CLI session or `--github-auth env` with a token in the environment when explicitly accessing a private repository. Store credentials outside manifests. `frmnt leases --github` exposes retained process protection, and `frmnt gc --github` collects eligible retired payload generations. Add `--cache` to reclaim verified archive blobs without references. Use `--dry-run` to preview collection.
 
 ### Manage frmnt itself
 
-After the first signed release is published, bootstrap using its verified release binary and proof files. From then on use the same manager for updates and recovery.
+Download the archive, `release-manifest.json`, and `release-manifest.sig` from the signed release. Extract the archive and keep all three downloaded files in the same directory. Bootstrap using the extracted executable.
 
 ```sh
 ./frmnt self install --from /absolute/path/frmnt_0.2.0_darwin_arm64.tar.gz
+./frmnt env
+# Follow the printed PATH instructions, then use the managed frmnt.
 frmnt self status
 frmnt self upgrade
 frmnt self rollback
 frmnt self uninstall
 ```
 
-Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager. Explicit self uninstall deactivates frmnt and its verified owned shims, preserving user state and recovery files. It requires `--keep-packages` when other release packages remain.
+Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager. Explicit self uninstall deactivates frmnt and its verified owned shims, preserving user state and recovery files. It requires `--keep-packages` when other release packages remain. To reclaim inactive self recovery payloads and their unreferenced archives, use an independently verified bootstrap outside the store to run `./frmnt self purge --dry-run` followed by `./frmnt self purge --yes`. Purge preserves the signed replay-protection record and unrelated user state.
 
 ## Configuration
 
@@ -240,4 +242,4 @@ go vet -mod=readonly ./...
 ```
 
 The code is organized around verified native inventory, a literal Brewfile parser, a dependency planner, scoped SQLite state, a reconciliation engine, and execution leases. See the [implementation plan](docs/EXECUTION-PLAN.md), [original design decisions](docs/DECISIONS-ORIGINAL.md), and [Homebrew packaging plan](docs/HOMEBREW-PACKAGING.md).
-- GitHub packages currently support arm64 Mach-O executables and regular-file tar.gz/zip archives. The store verifies asset digests, rejects unknown layouts and uses immutable generation receipts. Arbitrary installers, complete archive-cache pruning and automatic deletion of self recovery/state data are outside the current implementation. A production signing key and the first signed self-manageable release have yet to be provisioned.
+- GitHub packages currently support arm64 Mach-O executables and regular-file tar.gz/zip archives. The store verifies asset digests, rejects unknown layouts and uses immutable generation receipts. Arbitrary installers are unsupported. Archive GC and self purge verify ownership, protect execution leases and preserve unrelated user state.
