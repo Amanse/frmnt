@@ -33,7 +33,7 @@ func TestPackageBrowserEmojiWidthsMatchTerminalCells(t *testing.T) {
 	// emoji presentation and following separator survive as separate cells.
 	m.kind = model.Cask
 	plain := ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
-	if !strings.Contains(plain, "🖥️ firefox") {
+	if !strings.Contains(plain, "🖥️  firefox") {
 		t.Fatalf("cask row or tab lacks icon spacing:\n%s", plain)
 	}
 	if !strings.Contains(plain, "🖥️ Casks") {
@@ -176,12 +176,12 @@ func TestPackageBrowserLazyDescriptionsCacheAndDebounce(t *testing.T) {
 		Backend:   model.Homebrew,
 		Verified:  true,
 		Installed: installedFixture(),
-		Describe: func(_ context.Context, id model.ID) (string, error) {
+		Describe: func(_ context.Context, id model.ID) (PackageDetail, error) {
 			calls = append(calls, id)
 			if id.Name == "firefox" {
-				return "Fast, private web browser", nil
+				return PackageDetail{Description: "Fast, private web browser", Developer: "mozilla"}, nil
 			}
-			return "", nil
+			return PackageDetail{}, nil
 		},
 	})
 	if cmd := m.Init(); cmd == nil {
@@ -223,14 +223,68 @@ func TestPackageBrowserLazyDescriptionsCacheAndDebounce(t *testing.T) {
 		t.Fatalf("describe calls = %+v, want firefox", calls)
 	}
 	plain := ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
-	if !strings.Contains(plain, "💬  Fast, private web browser") {
-		t.Fatalf("description not rendered:\n%s", plain)
+	if !strings.Contains(plain, "Fast, private web browser") || !strings.Contains(plain, "mozilla") {
+		t.Fatalf("description/developer not rendered:\n%s", plain)
+	}
+	if !strings.Contains(plain, "·") {
+		t.Fatalf("metadata separator missing:\n%s", plain)
 	}
 	// Moving away and back must use the cache instead of calling Describe again.
 	m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
 	m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
 	if len(calls) != 1 {
 		t.Fatalf("description was not cached: %d calls", len(calls))
+	}
+}
+
+func TestPackageBrowserMetadataLayoutInlineAndIndented(t *testing.T) {
+	m := NewPackages(PackageOptions{
+		Backend:  model.Homebrew,
+		Verified: true,
+		Installed: []PackageChoice{{
+			ID:          fid(model.Formula, "jq"),
+			Installed:   true,
+			Version:     "1.8.2",
+			Description: "Lightweight and flexible command-line JSON processor",
+			Developer:   "jqlang",
+		}},
+	})
+	// Wide terminal: name, description, and developer stay on one line.
+	m.width, m.height = 120, 20
+	plain := ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
+	if !strings.Contains(plain, "jq") || !strings.Contains(plain, "Lightweight and flexible command-line JSON processor  ·  jqlang") {
+		t.Fatalf("inline metadata missing:\n%s", plain)
+	}
+	// Medium terminal: metadata moves to an indented second line while keeping
+	// the package name and tag on the first line.
+	m.width, m.height = 80, 20
+	lines := m.renderPackage().lines
+	plain = ansi.Strip(strings.Join(lines, "\n"))
+	if strings.Contains(plain, "1.8.2  ·  Lightweight") {
+		t.Fatalf("expected metadata to wrap at 80 columns:\n%s", plain)
+	}
+	indented := false
+	for _, line := range lines {
+		if strings.HasPrefix(ansi.Strip(line), packageRowIndent+"Lightweight and flexible command-line JSON processor  ·  jqlang") {
+			indented = true
+		}
+		if ansi.StringWidth(line) > 80 {
+			t.Fatalf("line exceeds width: %q", line)
+		}
+	}
+	if !indented {
+		t.Fatalf("indented metadata line missing:\n%s", plain)
+	}
+	// Narrow terminal: shorten the description but keep the developer visible.
+	m.width, m.height = 60, 20
+	plain = ansi.Strip(strings.Join(m.renderPackage().lines, "\n"))
+	if !strings.Contains(plain, "…  ·  jqlang") {
+		t.Fatalf("developer was dropped on narrow terminal:\n%s", plain)
+	}
+	for _, line := range m.renderPackage().lines {
+		if ansi.StringWidth(line) > 60 {
+			t.Fatalf("line exceeds width: %q", line)
+		}
 	}
 }
 
@@ -247,7 +301,7 @@ func TestPackageBrowserLayoutAddsSpacingAndKeepsRowsInsideWidth(t *testing.T) {
 	if strings.TrimSpace(ansi.Strip(render.lines[render.listStartY-1])) != "" {
 		t.Fatalf("expected blank line after tabs, got %q", ansi.Strip(render.lines[render.listStartY-1]))
 	}
-	if !strings.HasPrefix(ansi.Strip(render.lines[render.listStartY]), "   ") {
+	if !strings.HasPrefix(ansi.Strip(render.lines[render.listStartY]), "    ") {
 		t.Fatalf("package rows lack extra left padding: %q", ansi.Strip(render.lines[render.listStartY]))
 	}
 	for _, line := range render.lines {

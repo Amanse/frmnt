@@ -104,23 +104,29 @@ func TestDescribePackageUsesHomebrewMetadata(t *testing.T) {
 	runner := &browseRunner{reply: func(spec model.Command) (model.Result, error) {
 		switch strings.Join(spec.Args, " ") {
 		case "info --json=v2 --formula jq":
-			return model.Result{Stdout: []byte(`{"formulae":[{"name":"jq","full_name":"jq","desc":"Lightweight JSON processor"}],"casks":[]}`)}, nil
+			return model.Result{Stdout: []byte(`{"formulae":[{"name":"jq","full_name":"jq","desc":"Lightweight JSON processor","homepage":"https://jqlang.github.io/jq/","tap":"homebrew/core"}],"casks":[]}`)}, nil
 		case "info --json=v2 --cask firefox":
-			return model.Result{Stdout: []byte(`{"formulae":[],"casks":[{"token":"firefox","full_token":"firefox","desc":"Web browser"}]}`)}, nil
+			return model.Result{Stdout: []byte(`{"formulae":[],"casks":[{"token":"firefox","full_token":"firefox","desc":"Web browser","homepage":"https://www.mozilla.org/firefox/","tap":"homebrew/cask","name":["Mozilla Firefox"]}]}`)}, nil
+		case "info --json=v2 --formula custom":
+			return model.Result{Stdout: []byte(`{"formulae":[{"name":"custom","full_name":"owner/tap/custom","desc":"Custom tool","homepage":"https://owner.example/tool","tap":"owner/tap"}],"casks":[]}`)}, nil
 		default:
 			return model.Result{}, errors.New("unexpected command")
 		}
 	}}
 	a := App{Runner: runner}
 	desc, err := a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "jq"})
-	if err != nil || desc != "Lightweight JSON processor" {
-		t.Fatalf("formula desc = %q err=%v", desc, err)
+	if err != nil || desc.Description != "Lightweight JSON processor" || desc.Developer != "jqlang" {
+		t.Fatalf("formula detail = %+v err=%v", desc, err)
 	}
 	desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Cask, Name: "firefox"})
-	if err != nil || desc != "Web browser" {
-		t.Fatalf("cask desc = %q err=%v", desc, err)
+	if err != nil || desc.Description != "Web browser" || desc.Developer != "mozilla" {
+		t.Fatalf("cask detail = %+v err=%v", desc, err)
 	}
-	if len(runner.calls) != 2 || runner.calls[0].Env["HOMEBREW_NO_AUTO_UPDATE"] != "1" {
+	desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "custom"})
+	if err != nil || desc.Description != "Custom tool" || desc.Developer != "owner" {
+		t.Fatalf("custom detail = %+v err=%v", desc, err)
+	}
+	if len(runner.calls) != 3 || runner.calls[0].Env["HOMEBREW_NO_AUTO_UPDATE"] != "1" {
 		t.Fatalf("describe calls: %+v", runner.calls)
 	}
 	// Derived store metadata uses its source Homebrew executable.
@@ -135,8 +141,8 @@ func TestDescribePackageUsesHomebrewMetadata(t *testing.T) {
 	runner.calls = nil
 	cfg.Backend = model.Malt
 	cfg.StoreSourceBrewExecutable = ""
-	if desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "jq"}); err != nil || desc != "" || len(runner.calls) != 0 {
-		t.Fatalf("malt describe = %q err=%v calls=%+v", desc, err, runner.calls)
+	if desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "jq"}); err != nil || desc.Description != "" || len(runner.calls) != 0 {
+		t.Fatalf("malt describe = %+v err=%v calls=%+v", desc, err, runner.calls)
 	}
 }
 

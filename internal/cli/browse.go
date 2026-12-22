@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"frmnt/internal/config"
@@ -71,7 +72,7 @@ func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		Search: func(searchCtx context.Context, query string, kind model.Kind) ([]tui.PackageChoice, error) {
 			return a.searchPackages(searchCtx, cfg, query, kind)
 		},
-		Describe: func(describeCtx context.Context, id model.ID) (string, error) {
+		Describe: func(describeCtx context.Context, id model.ID) (tui.PackageDetail, error) {
 			return a.describePackage(describeCtx, cfg, id)
 		},
 	}
@@ -177,14 +178,14 @@ func searchNoMatches(result model.Result) bool {
 		strings.Contains(text, "no packages found")
 }
 
-// describePackage reads an optional short description from Homebrew's local
-// metadata. Descriptions are best-effort UI hints and never block browsing.
-func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID) (string, error) {
+// describePackage reads optional short metadata from Homebrew's local
+// formula/cask JSON. Details are best-effort UI hints and never block browsing.
+func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID) (tui.PackageDetail, error) {
 	if a.Runner == nil || (id.Kind != model.Formula && id.Kind != model.Cask) {
-		return "", nil
+		return tui.PackageDetail{}, nil
 	}
 	if cfg.Backend != model.Homebrew && cfg.StoreSourceBrewExecutable == "" {
-		return "", nil
+		return tui.PackageDetail{}, nil
 	}
 	executable := cfg.Brew.Executable
 	if cfg.StoreSourceBrewExecutable != "" {
@@ -197,37 +198,80 @@ func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID
 		Env:        env,
 	})
 	if err != nil {
-		return "", err
+		return tui.PackageDetail{}, err
 	}
 	var data struct {
 		Formulae []struct {
 			FullName string `json:"full_name"`
 			Name     string `json:"name"`
 			Desc     string `json:"desc"`
+			Homepage string `json:"homepage"`
+			Tap      string `json:"tap"`
 		} `json:"formulae"`
 		Casks []struct {
-			FullToken string `json:"full_token"`
-			Token     string `json:"token"`
-			Desc      string `json:"desc"`
+			FullToken string   `json:"full_token"`
+			Token     string   `json:"token"`
+			Desc      string   `json:"desc"`
+			Homepage  string   `json:"homepage"`
+			Tap       string   `json:"tap"`
+			Name      []string `json:"name"`
 		} `json:"casks"`
 	}
 	if err = json.Unmarshal(r.Stdout, &data); err != nil {
-		return "", err
+		return tui.PackageDetail{}, err
 	}
 	if id.Kind == model.Formula {
 		for _, formula := range data.Formulae {
 			if formula.FullName == id.Name || formula.Name == id.Name {
-				return strings.TrimSpace(formula.Desc), nil
+				return tui.PackageDetail{
+					Description: strings.TrimSpace(formula.Desc),
+					Developer:   homebrewDeveloper(formula.Tap, formula.Homepage),
+				}, nil
 			}
 		}
-		return "", nil
+		return tui.PackageDetail{}, nil
 	}
 	for _, cask := range data.Casks {
 		if cask.FullToken == id.Name || cask.Token == id.Name {
-			return strings.TrimSpace(cask.Desc), nil
+			developer := homebrewDeveloper(cask.Tap, cask.Homepage)
+			if developer == "" && len(cask.Name) > 0 {
+				developer = strings.TrimSpace(cask.Name[0])
+			}
+			return tui.PackageDetail{
+				Description: strings.TrimSpace(cask.Desc),
+				Developer:   developer,
+			}, nil
 		}
 	}
-	return "", nil
+	return tui.PackageDetail{}, nil
+}
+
+// homebrewDeveloper derives a concise publisher label. Homebrew metadata has
+// no dedicated developer field, so third-party tap owners are used directly
+// and official taps fall back to the project homepage host.
+func homebrewDeveloper(tap, homepage string) string {
+	owner := ""
+	if before, _, ok := strings.Cut(tap, "/"); ok {
+		owner = strings.TrimSpace(before)
+	}
+	if owner != "" && !strings.EqualFold(owner, "homebrew") {
+		return owner
+	}
+	if homepage != "" {
+		if parsed, err := url.Parse(homepage); err == nil && parsed.Host != "" {
+			host := strings.ToLower(parsed.Hostname())
+			if host == "github.com" || host == "www.github.com" {
+				if parts := strings.Split(strings.Trim(parsed.Path, "/"), "/"); len(parts) > 0 && parts[0] != "" {
+					return parts[0]
+				}
+			}
+			host = strings.TrimPrefix(host, "www.")
+			if label, _, ok := strings.Cut(host, "."); ok && label != "" && label != "github" && label != "homebrew" {
+				return label
+			}
+		}
+	}
+	return owner
 }
 
 func parseNativeSearch(stdout []byte, kind model.Kind) []tui.PackageChoice {
