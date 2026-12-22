@@ -23,7 +23,7 @@ import (
 	"frmnt/internal/verify"
 )
 
-var Version = "0.2.0"
+var Version = "0.2.1"
 
 type App struct {
 	Runner      model.Runner
@@ -167,7 +167,7 @@ func parse(args []string) (options, error) {
 		}
 	}
 	if o.Command == "" {
-		o.Command = "help"
+		o.Command = "browse"
 	}
 	if o.GitHubTag != "" && o.Latest {
 		return o, errors.New("--tag and --latest conflict")

@@ -89,6 +89,38 @@ func TestChooseProviderNoninteractiveListsCandidates(t *testing.T) {
 	}
 }
 
+func TestDefaultCommandIsBrowseAndHelpPrintsReference(t *testing.T) {
+	o, err := parse(nil)
+	if err != nil || o.Command != "browse" || len(o.Args) != 0 {
+		t.Fatalf("default parse = %+v %v", o, err)
+	}
+	for _, args := range [][]string{{"--help"}, {"-h"}, {"help"}} {
+		o, err = parse(args)
+		if err != nil || o.Command != "help" {
+			t.Fatalf("%v parse = %+v %v", args, o, err)
+		}
+	}
+	var out, errOut bytes.Buffer
+	a := App{In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+	if code := a.Run(context.Background(), []string{"--help"}); code != 0 || !strings.Contains(out.String(), "store [init|status]") || !strings.Contains(out.String(), "browse [QUERY]") {
+		t.Fatalf("--help code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
+func TestBareInvocationReachesPackageBrowser(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("MALT_PREFIX", filepath.Join(dir, "malt"))
+	var out, errOut bytes.Buffer
+	a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
+	if code := a.Run(context.Background(), nil); code != 2 || !strings.Contains(errOut.String(), "package browser requires a terminal") {
+		t.Fatalf("bare invocation code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+}
+
 func TestVerboseFlag(t *testing.T) {
 	o, err := parse([]string{"install", "node", "--verbose"})
 	if err != nil || !o.Verbose || o.Command != "install" {

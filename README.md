@@ -75,7 +75,7 @@ frmnt status                # See installed inventory and reconciliation state
 
 ### Search and manage packages interactively
 
-On a terminal, `frmnt browse [QUERY]` opens a package browser. `frmnt search` without a query, or `frmnt install` / `frmnt uninstall` without package names, opens the same browser. Installed packages are listed immediately and fuzzy-filtered as you type; typing a query also performs a read-only native search for matching packages, including packages that are not installed yet. Search results from formulae and casks are kept typed separately.
+On a terminal, running `frmnt` with no command opens the package browser directly; `frmnt --help` prints the command reference. You can also run `frmnt browse [QUERY]`, `frmnt search` without a query, or `frmnt install` / `frmnt uninstall` without package names to open the same browser. Installed packages are listed immediately and fuzzy-filtered as you type; typing a query also performs a read-only native search for matching packages, including packages that are not installed yet. Search results from formulae and casks are kept typed separately.
 
 Use `Space` to toggle a pending install (available package) or uninstall (installed package), `Tab` to cycle the kind filter (all, formulae, casks, taps), and `↑`/`↓` to navigate. `Enter` opens a scrollable review of all selected packages. Press `Enter` again to apply or `Esc` to edit the selection. `Esc` from the browser or `Ctrl+C` cancels the session without changing anything. `Backspace` edits the query and `Ctrl+U` clears it. Pending selections survive new searches and are shown in the footer. Navigation and search never edit the Brewfile or run native mutations. Confirming returns an immutable selection to the CLI, which applies installs before uninstalls through the normal reconciliation engine. Use `frmnt browse --dry-run` to preview the resulting plan instead of applying it. `--project` scopes the browser to the registered project store (unsupported casks/services are rejected consistently with that store).
 
@@ -186,12 +186,12 @@ frmnt self uninstall
 
 Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager.
 
-For a manual or offline bootstrap, download `frmnt_0.2.0_darwin_arm64.tar.gz`, `release-manifest.json`, `release-manifest.sig`, and `SHA256SUMS` from the signed release. Keep all four files in the same directory and bootstrap from the extracted executable:
+For a manual or offline bootstrap, download `frmnt_0.2.1_darwin_arm64.tar.gz`, `release-manifest.json`, `release-manifest.sig`, and `SHA256SUMS` from the signed release. Keep all four files in the same directory and bootstrap from the extracted executable:
 
 ```sh
 shasum -a 256 -c SHA256SUMS
-tar -xzf frmnt_0.2.0_darwin_arm64.tar.gz
-./frmnt self install --from "$PWD/frmnt_0.2.0_darwin_arm64.tar.gz" --yes
+tar -xzf frmnt_0.2.1_darwin_arm64.tar.gz
+./frmnt self install --from "$PWD/frmnt_0.2.1_darwin_arm64.tar.gz" --yes
 eval "$("$PWD/frmnt" env)"
 ```
 
@@ -234,7 +234,8 @@ The `frmnt` executable works directly after installation. It does not replace Ho
 | `frmnt edit --file PATH` | Open a Brewfile in the configured editor |
 | `frmnt adopt --dry-run` / `frmnt adopt` | Preview or import existing packages |
 | `frmnt status` / `frmnt plan --json` | Inspect inventory, drift and reconciliation |
-| `frmnt browse [QUERY]` | Interactively search and toggle install/uninstall selections |
+| `frmnt` / `frmnt browse [QUERY]` | Open the package browser (default on a terminal) |
+| `frmnt --help` | Print the command reference |
 | `frmnt search` / bare `install` / `uninstall` (terminal) | Open the package browser (with query for search) |
 | `frmnt apply --adopt-all` | Declare eligible unmanaged roots |
 | `frmnt apply --prune` | Explicitly approve removal of eligible drift |
