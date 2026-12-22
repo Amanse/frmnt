@@ -212,6 +212,10 @@ func TestFloatingGitHubReleaseUpgradeAndProjectScope(t *testing.T) {
 	if _, err = os.Stat(brewfile + ".frmnt"); err != nil {
 		t.Fatal(err)
 	}
+	run("run", "--file", project, "--yes", "--", "/bin/echo", "release-project-ok")
+	if !strings.Contains(out.String(), "release-project-ok") {
+		t.Fatalf("release-only project did not run: %s", out.String())
+	}
 	run("--github", "gc", "--projects", "--yes", "--json")
 	if _, err = os.Readlink(filepath.Join(f.cfg.Paths.Releases, "global", "bin", "fixture-command")); err != nil {
 		t.Fatalf("project gc affected global release: %v", err)

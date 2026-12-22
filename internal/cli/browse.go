@@ -12,6 +12,12 @@ import (
 	"frmnt/internal/tui"
 )
 
+// interactiveSearch distinguishes the package browser alias from a read-only
+// search query before project scoping decides whether mutation is allowed.
+func (a App) interactiveSearch(o options) bool {
+	return o.Command == "search" && len(o.Args) == 0 && !o.JSON && isTTY(a.In) && isTTY(a.Out)
+}
+
 // browse runs the interactive package browser. It only returns a selection to
 // the caller; navigation and search never modify manifests or native state.
 func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
@@ -195,13 +201,37 @@ func parseNativeSearch(stdout []byte, kind model.Kind) []tui.PackageChoice {
 // reconciliation semantics as the corresponding install/uninstall commands.
 // Install runs before uninstall when both are selected.
 func (a App) applyPackageSelection(ctx context.Context, cfg config.Config, e reconcile.Engine, o options, selection tui.PackageSelection) int {
+	// The native install command resolves aliases before creating a request.
+	// Browser results may contain those same aliases, so normalize the complete
+	// selection before changing either the manifest or the inventory.
+	install := make([]model.ID, 0, len(selection.Install))
+	for _, id := range selection.Install {
+		if !model.IsCanonical(id) {
+			return a.fail(fmt.Errorf("invalid selected package %s", id.Name), 2)
+		}
+		if e.ResolveID != nil && (id.Kind == model.Formula || id.Kind == model.Cask) && !strings.Contains(id.Name, "/") {
+			resolved, err := e.ResolveID(ctx, id)
+			if err != nil {
+				return a.fail(err, 2)
+			}
+			if resolved.Kind != id.Kind || !model.IsCanonical(resolved) {
+				return a.fail(fmt.Errorf("invalid resolved package identity for %s", id.Name), 2)
+			}
+			id = resolved
+		}
+		if containsID(selection.Remove, id) {
+			return a.fail(fmt.Errorf("conflicting install and uninstall selections for %s", id.Name), 2)
+		}
+		if !containsID(install, id) {
+			install = append(install, id)
+		}
+	}
 	for _, op := range []struct {
-		add     bool
-		ids     []model.ID
-		command string
+		add bool
+		ids []model.ID
 	}{
-		{add: true, ids: selection.Install, command: "install"},
-		{add: false, ids: selection.Remove, command: "uninstall"},
+		{add: true, ids: install},
+		{add: false, ids: selection.Remove},
 	} {
 		if len(op.ids) == 0 {
 			continue
@@ -209,8 +239,6 @@ func (a App) applyPackageSelection(ctx context.Context, cfg config.Config, e rec
 		kind := "install"
 		if !op.add {
 			kind = "uninstall"
-		} else if e.IsolatedProjectStore && o.Project {
-			kind = "project"
 		}
 		req := reconcile.Request{Kind: kind, File: o.File, AllowSource: o.AllowSource}
 		if op.add {

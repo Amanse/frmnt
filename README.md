@@ -8,12 +8,15 @@ frmnt wraps your installed Homebrew or Malt with a Brewfile-driven workflow. Kee
 - **Project development environments.** Commit a Brewfile with your project and enter an environment containing its tools. The default project store lives separately from your everyday packages.
 - **One-time execution.** Run a formula-provided command on demand. Cache it, explicitly collect it after use, or promote it into your permanent Brewfile.
 - **Homebrew and Malt.** Choose either native backend for permanent packages. frmnt tracks ownership separately for each prefix and leaves Malt's existing shim intact.
+- **GitHub releases.** Install verified precompiled CLI tools directly from release assets, declare them alongside your Brewfile, and update them without a native formula.
 
 frmnt is written in Go, with an interactive Charm Bubble Tea interface for choosing providers, browsing/searching packages to install or uninstall, and reviewing package drift. The currently supported platform is Apple Silicon macOS.
 
 ## Getting started
 
 Download the Apple Silicon archive and SHA-256 checksums from the [GitHub releases](https://github.com/Amanse/frmnt/releases) page, or build from source with Go 1.26.8 and the macOS Command Line Tools (SQLite uses CGO).
+
+GitHub package management, self-management and the package browser are development-branch features after v0.1.1. Self-management requires a signed release and an embedded official trust key. See the [maintainer release procedure](docs/SELF-RELEASE.md).
 
 ```sh
 go build -trimpath -o bin/frmnt ./cmd/frmnt
@@ -59,7 +62,7 @@ frmnt status                # See installed inventory and reconciliation state
 
 On a terminal, `frmnt browse [QUERY]` opens a package browser. `frmnt search` without a query, or `frmnt install` / `frmnt uninstall` without package names, opens the same browser. Installed packages are listed immediately and fuzzy-filtered as you type; typing a query also performs a read-only native search for matching packages, including packages that are not installed yet. Search results from formulae and casks are kept typed separately.
 
-Use `Space` to toggle a pending install (available package) or uninstall (installed package), `Tab` to cycle the kind filter (all, formulae, casks, taps), `↑`/`↓` to navigate, `Enter` to review and apply the pending changes, and `Esc`/`Ctrl+C` to cancel without changing anything. `Backspace` edits the query and `Ctrl+U` clears it. Pending selections survive new searches and are shown in the footer. Navigation and search never edit the Brewfile or run native mutations; `Enter` returns an immutable selection to the CLI, which applies installs before uninstalls through the normal reconciliation engine. Use `frmnt browse --dry-run` to preview the resulting plan instead of applying it. `--project` scopes the browser to the registered project store (unsupported casks/services are rejected consistently with that store).
+Use `Space` to toggle a pending install (available package) or uninstall (installed package), `Tab` to cycle the kind filter (all, formulae, casks, taps), and `↑`/`↓` to navigate. `Enter` opens a scrollable review of all selected packages. Press `Enter` again to apply or `Esc` to edit the selection. `Esc` from the browser or `Ctrl+C` cancels the session without changing anything. `Backspace` edits the query and `Ctrl+U` clears it. Pending selections survive new searches and are shown in the footer. Navigation and search never edit the Brewfile or run native mutations. Confirming returns an immutable selection to the CLI, which applies installs before uninstalls through the normal reconciliation engine. Use `frmnt browse --dry-run` to preview the resulting plan instead of applying it. `--project` scopes the browser to the registered project store (unsupported casks/services are rejected consistently with that store).
 
 Edit the Brewfile directly or use `frmnt edit`, then apply it. This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
 
@@ -127,6 +130,47 @@ frmnt leases
 frmnt leases release TOKEN --yes
 ```
 
+## 4. Install tools directly from GitHub releases
+
+Use the guided terminal picker to choose an uploaded release asset and an executable from its verified archive.
+
+```sh
+frmnt install --github owner/repo
+frmnt status --github
+frmnt upgrade --github owner/repo
+```
+
+For a script or repeatable choice, specify the exact asset template and command export. The example names below are illustrative.
+
+```sh
+frmnt install --github owner/repo \
+  --asset 'tool_{version}_darwin_arm64.tar.gz' \
+  --bin 'tool=tool'
+frmnt env                    # prints the PATH opt-in
+frmnt x --github owner/repo -- tool --version
+frmnt uninstall --github owner/repo
+```
+
+frmnt records the recipe in `Brewfile.frmnt` and its resolved identity and SHA-256 in `Brewfile.frmnt.lock`. The original Brewfile remains usable by native Bundle. `apply` uses the locked asset; `upgrade` follows `latest` declarations while exact tag pins stay fixed. Edit the companion to change a pin and then apply. Raw assets can use `--bin 'tool={asset}'` so versioned asset filenames remain upgradeable.
+
+GitHub release packages are independent of the selected Brew/Malt backend. Use `--project` with the GitHub commands to manage an independently registered project's companion, and `frmnt run` or `frmnt shell` to include its release binaries alongside native tools. Projects can have independent versions and collection preserves leased payloads. `frmnt gc --projects --github` deactivates only project release scopes and keeps the project declarations.
+
+Use `--github-auth gh` with an existing GitHub CLI session or `--github-auth env` with a token in the environment when explicitly accessing a private repository. Store credentials outside manifests. `frmnt leases --github` exposes retained process protection, and `frmnt gc --github` collects eligible retired payload generations.
+
+### Manage frmnt itself
+
+After the first signed release is published, bootstrap using its verified release binary and proof files. From then on use the same manager for updates and recovery.
+
+```sh
+./frmnt self install --from /absolute/path/frmnt_0.2.0_darwin_arm64.tar.gz
+frmnt self status
+frmnt self upgrade
+frmnt self rollback
+frmnt self uninstall
+```
+
+Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager. Explicit self uninstall deactivates frmnt and its verified owned shims, preserving user state and recovery files. It requires `--keep-packages` when other release packages remain.
+
 ## Configuration
 
 The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and omitted keys use defaults. See the complete [example configuration](docs/config.example.yml).
@@ -134,9 +178,11 @@ The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and
 ```yaml
 backend: brew             # brew or malt (default: malt)
 project_store: frmnt      # dedicated project/exec store (default)
+github_auth: anonymous    # optional gh or env for private releases
 paths:
   brewfile: /Users/you/dotfiles/homebrew/Brewfile
   store: /Users/you/.local/share/frmnt/store
+  releases: /Users/you/.local/share/frmnt/releases
 ```
 
 | | Homebrew | Malt |
@@ -194,3 +240,4 @@ go vet -mod=readonly ./...
 ```
 
 The code is organized around verified native inventory, a literal Brewfile parser, a dependency planner, scoped SQLite state, a reconciliation engine, and execution leases. See the [implementation plan](docs/EXECUTION-PLAN.md), [original design decisions](docs/DECISIONS-ORIGINAL.md), and [Homebrew packaging plan](docs/HOMEBREW-PACKAGING.md).
+- GitHub packages currently support arm64 Mach-O executables and regular-file tar.gz/zip archives. The store verifies asset digests, rejects unknown layouts and uses immutable generation receipts. Arbitrary installers, complete archive-cache pruning and automatic deletion of self recovery/state data are outside the current implementation. A production signing key and the first signed self-manageable release have yet to be provisioned.

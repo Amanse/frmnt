@@ -6,6 +6,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -93,7 +94,11 @@ type PackageModel struct {
 	searchErr       string
 	searchSeq       int
 	search          func(context.Context, string, model.Kind) ([]PackageChoice, error)
+	searchCancel    context.CancelFunc
+	searchLock      sync.Mutex
 	ctx             context.Context
+	review          bool
+	reviewCursor    int
 	done, cancelled bool
 }
 
@@ -127,7 +132,10 @@ func packageKindRank(kind model.Kind) int {
 
 func lessPackageID(a, b model.ID) bool {
 	if a.Kind != b.Kind {
-		return packageKindRank(a.Kind) < packageKindRank(b.Kind)
+		if ar, br := packageKindRank(a.Kind), packageKindRank(b.Kind); ar != br {
+			return ar < br
+		}
+		return a.Kind < b.Kind
 	}
 	return a.Name < b.Name
 }
@@ -209,12 +217,22 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		seq, query, kind := msg.seq, msg.query, msg.kind
 		search := m.search
 		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		m.cancelSearch()
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		m.searchCancel = cancel
 		return m, func() tea.Msg {
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
+			// A superseded native query must finish before another starts.
+			// Waiting happens off the UI thread and cancelled queued queries
+			// never invoke the backend at all.
+			m.searchLock.Lock()
+			defer m.searchLock.Unlock()
+			if err := cctx.Err(); err != nil {
+				return packageSearchResultMsg{seq: seq, query: query, kind: kind, err: err}
+			}
 			choices, err := search(cctx, query, kind)
 			return packageSearchResultMsg{seq: seq, query: query, kind: kind, choices: choices, err: err}
 		}
@@ -222,6 +240,7 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.searchSeq || msg.query != m.query || msg.kind != m.kind {
 			return m, nil
 		}
+		m.cancelSearch()
 		m.loading = false
 		if msg.err != nil {
 			m.searchErr = msg.err.Error()
@@ -256,10 +275,18 @@ func (m *PackageModel) normalizeRemote(choices []PackageChoice) []PackageChoice 
 }
 
 func (m *PackageModel) invalidateSearch() {
+	m.cancelSearch()
 	m.searchSeq++
 	m.remote = nil
 	m.searchErr = ""
 	m.loading = false
+}
+
+func (m *PackageModel) cancelSearch() {
+	if m.searchCancel != nil {
+		m.searchCancel()
+		m.searchCancel = nil
+	}
 }
 
 func (m *PackageModel) scheduleSearch() tea.Cmd {
@@ -281,6 +308,7 @@ func (m *PackageModel) queryChanged() tea.Cmd {
 
 func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 	if key == "ctrl+c" {
+		m.cancelSearch()
 		m.cancelled = true
 		m.done = true
 		return true, nil
@@ -288,12 +316,43 @@ func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 	if m.done {
 		return true, nil
 	}
+	if m.review {
+		switch key {
+		case "esc":
+			m.review = false
+			return false, m.queryChanged()
+		case "enter":
+			m.cancelSearch()
+			m.done = true
+			return true, nil
+		case "up", "ctrl+p":
+			if m.reviewCursor > 0 {
+				m.reviewCursor--
+			}
+		case "down", "ctrl+n":
+			if m.reviewCursor+1 < len(m.pending) {
+				m.reviewCursor++
+			}
+		case "home":
+			m.reviewCursor = 0
+		case "end":
+			m.reviewCursor = len(m.pending) - 1
+		}
+		return false, nil
+	}
 	switch key {
 	case "esc":
+		m.cancelSearch()
 		m.cancelled = true
 		m.done = true
 		return true, nil
 	case "enter":
+		m.invalidateSearch()
+		if len(m.pending) > 0 {
+			m.review = true
+			m.reviewCursor = 0
+			return false, nil
+		}
 		m.done = true
 		return true, nil
 	case "up", "ctrl+p":
@@ -460,9 +519,58 @@ func (m *PackageModel) pendingLines() []string {
 	return []string{b.String()}
 }
 
+// reviewView shows every pending package on a dedicated scrollable screen.
+// The browser's single-line summary may have truncated some selected items.
+func (m *PackageModel) reviewView() tea.View {
+	result := PackageSelection{}
+	for id, action := range m.pending {
+		if action == PackageInstall {
+			result.Install = append(result.Install, id)
+		} else if action == PackageRemove {
+			result.Remove = append(result.Remove, id)
+		}
+	}
+	sort.Slice(result.Install, func(i, j int) bool { return lessPackageID(result.Install[i], result.Install[j]) })
+	sort.Slice(result.Remove, func(i, j int) bool { return lessPackageID(result.Remove[i], result.Remove[j]) })
+	var rows []string
+	for _, id := range result.Install {
+		rows = append(rows, fmt.Sprintf("+ %s %s", id.Kind, id.Name))
+	}
+	for _, id := range result.Remove {
+		rows = append(rows, fmt.Sprintf("- %s %s", id.Kind, id.Name))
+	}
+	lines := []string{
+		"Review package selections",
+		fmt.Sprintf("%d to install · %d to remove", len(result.Install), len(result.Remove)),
+	}
+	if m.prefix != "" {
+		lines = append(lines, string(m.backend)+" · "+m.prefix)
+	}
+	visibleRows := max(m.height-len(lines)-2, 1)
+	start := max(m.reviewCursor-visibleRows+1, 0)
+	end := min(start+visibleRows, len(rows))
+	for i := start; i < end; i++ {
+		prefix := "  "
+		if i == m.reviewCursor {
+			prefix = "› "
+		}
+		lines = append(lines, prefix+rows[i])
+	}
+	lines = append(lines, fmt.Sprintf("%d–%d of %d selected", start+1, end, len(rows)), "↑/↓ inspect · Enter apply · Esc edit · Ctrl+C cancel")
+	for i, line := range lines {
+		lines[i] = ansi.Truncate(line, max(m.width, 1), "…")
+	}
+	v := tea.NewView(strings.Join(lines, "\n"))
+	v.AltScreen = true
+	return v
+}
+
 func (m *PackageModel) View() tea.View {
 	if m.done {
 		return tea.NewView("")
+	}
+	if m.review {
+		return m.reviewView()
 	}
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#65D6AD"))
 	dim := lipgloss.NewStyle().Faint(true)
@@ -510,7 +618,7 @@ func (m *PackageModel) View() tea.View {
 		footer = append(footer, removeStyle.Render("Search failed: "+m.searchErr))
 	}
 	footer = append(footer, m.pendingLines()...)
-	footer = append(footer, dim.Render("Type to search · ↑/↓ navigate · Space toggle · Tab kind · Enter apply · Esc cancel"))
+	footer = append(footer, dim.Render("Type to search · ↑/↓ navigate · Space toggle · Tab kind · Enter review · Esc cancel"))
 
 	visibleRows := m.height - len(lines) - len(footer) - 1
 	if visibleRows < 1 {
@@ -581,10 +689,17 @@ func SelectPackages(ctx context.Context, opts PackageOptions, in io.Reader, out 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	m := NewPackages(opts)
 	m.ctx = ctx
 	program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithInput(in), tea.WithOutput(out))
 	final, err := program.Run()
+	// End every queued/in-flight search, then wait for the native runner to
+	// return before presenting any selection to the mutation caller.
+	cancel()
+	m.searchLock.Lock()
+	m.searchLock.Unlock()
 	if err != nil {
 		return PackageSelection{Cancelled: true}, err
 	}

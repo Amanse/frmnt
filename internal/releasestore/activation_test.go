@@ -382,3 +382,41 @@ func TestSelfActivationRollbackAndRemoval(t *testing.T) {
 		}
 	}
 }
+
+func TestSignedSelfRefreshesExistingLauncher(t *testing.T) {
+	ctx := context.Background()
+	s := newStore(t)
+	r, raw := fixtureRelease(t)
+	stageFixture(t, s, r, raw)
+	if err := s.Activate(ctx, nil, []githubrelease.Resolved{r}, "/bin/echo"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := hashFile(s.launcherPath(), githubrelease.MaxAssetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset, key := officialAssets(t)
+	official := selfFixture(t, key, asset, 1)
+	stageFixture(t, s, official, asset)
+	if err = s.Activate(ctx, []githubrelease.Resolved{r}, []githubrelease.Resolved{r, official}, sourceBinary(t)); err != nil {
+		t.Fatal(err)
+	}
+	after, err := hashFile(s.launcherPath(), githubrelease.MaxAssetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.SHA256 == after.SHA256 {
+		t.Fatal("obsolete launcher reused")
+	}
+	p, err := s.Executable(official, "frmnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := hashFile(p, githubrelease.MaxAssetBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.SHA256 != signed.SHA256 {
+		t.Fatal("launcher was not replaced by the verified signed generation")
+	}
+}

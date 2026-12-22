@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"frmnt/internal/model"
 	"github.com/charmbracelet/x/ansi"
@@ -139,8 +140,11 @@ func TestPackageBrowserRemoteSearchAndInstalledDedup(t *testing.T) {
 	if !strings.Contains(view, "Pending (3)") || !strings.Contains(view, "+ formula ripgrep") {
 		t.Fatalf("pending summary missing: %q", view)
 	}
+	if quit, _ := m.key("enter"); quit || !m.review {
+		t.Fatal("enter did not open review")
+	}
 	if quit, _ := m.key("enter"); !quit {
-		t.Fatal("enter did not finish")
+		t.Fatal("review confirmation did not finish")
 	}
 	r := m.Result()
 	if r.Cancelled || len(r.Install) != 2 || r.Install[0].Name != "gojq" || r.Install[1].Name != "ripgrep" || len(r.Remove) != 1 || r.Remove[0].Name != "jq" {
@@ -259,5 +263,56 @@ func TestPackageBrowserRemoteInstalledMarked(t *testing.T) {
 	})
 	if len(normalized) != 2 || !normalized[0].Installed || normalized[0].Version != "1.7" || normalized[1].Installed {
 		t.Fatalf("normalized: %+v", normalized)
+	}
+}
+
+func TestPackageBrowserCancelsSupersededAndExitedSearch(t *testing.T) {
+	for _, event := range []string{"x", "esc", "ctrl+c"} {
+		t.Run(event, func(t *testing.T) {
+			started, cancelled := make(chan struct{}), make(chan struct{})
+			m := NewPackages(PackageOptions{Query: "one", Search: func(ctx context.Context, _ string, _ model.Kind) ([]PackageChoice, error) {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				return nil, ctx.Err()
+			}})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m.ctx = ctx
+			_, cmd := m.Update(packageSearchTickMsg{seq: m.searchSeq, query: m.query, kind: m.kind})
+			done := make(chan struct{})
+			go func() { defer close(done); cmd() }()
+			defer func() { cancel(); <-done }()
+			<-started
+			m.key(event)
+			select {
+			case <-cancelled:
+			case <-time.After(time.Second):
+				t.Fatal("native search was not cancelled")
+			}
+		})
+	}
+}
+
+func TestPackageBrowserReviewCanInspectHiddenSelections(t *testing.T) {
+	m := NewPackages(PackageOptions{Installed: installedFixture()})
+	m.width, m.height = 32, 6
+	for _, choice := range m.installed {
+		m.pending[choice.ID] = PackageRemove
+	}
+	if quit, _ := m.key("enter"); quit || !m.review || !m.Result().Cancelled {
+		t.Fatal("pending selection escaped before confirmation")
+	}
+	m.key("end")
+	if view := m.View().Content; !strings.Contains(view, "firefox") || !strings.Contains(view, "2–3 of 3 selected") {
+		t.Fatalf("selected last item is not visible: %q", view)
+	}
+	m.key("esc")
+	if m.review || m.done || len(m.pending) != 3 {
+		t.Fatal("editing discarded selections")
+	}
+	m.key("enter")
+	if quit, _ := m.key("enter"); !quit || m.Result().Cancelled || len(m.Result().Remove) != 3 {
+		t.Fatal("confirmed selections did not return")
 	}
 }

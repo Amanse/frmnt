@@ -226,6 +226,78 @@ func TestApplyPackageSelectionInstallThenUninstall(t *testing.T) {
 	}
 }
 
+func TestApplyPackageSelectionResolvesInstallAlias(t *testing.T) {
+	cfg, engine, backend, out := browseEngineFixture(t, "", nil)
+	alias := model.ID{Kind: model.Formula, Name: "tool"}
+	canonical := model.ID{Kind: model.Formula, Name: "tool@2"}
+	engine.ResolveID = func(_ context.Context, id model.ID) (model.ID, error) {
+		if id == alias {
+			return canonical, nil
+		}
+		return id, nil
+	}
+	a := App{Out: out, Err: out}
+	if code := a.applyPackageSelection(context.Background(), cfg, engine, options{}, tui.PackageSelection{Install: []model.ID{alias, canonical}}); code != 0 {
+		t.Fatalf("code=%d output=%s", code, out.String())
+	}
+	if len(backend.calls) != 1 || backend.calls[0] != "install tool@2" {
+		t.Fatalf("alias installation: %v", backend.calls)
+	}
+	content, err := os.ReadFile(cfg.Paths.Brewfile)
+	if err != nil || string(content) != "brew 'tool@2'\n" {
+		t.Fatalf("canonical declaration: %q %v", content, err)
+	}
+	backend.calls = nil
+	if code := a.applyPackageSelection(context.Background(), cfg, engine, options{}, tui.PackageSelection{Install: []model.ID{alias}, Remove: []model.ID{canonical}}); code != 2 || len(backend.calls) != 0 {
+		t.Fatalf("conflicting alias selections: code=%d calls=%v", code, backend.calls)
+	}
+}
+
+func TestApplyProjectPackageSelectionInstallsOnlySelection(t *testing.T) {
+	cfg, engine, backend, out := browseEngineFixture(t, "", nil)
+	engine.IsolatedProjectStore = true
+	path := filepath.Join(t.TempDir(), "Brewfile")
+	if err := os.WriteFile(path, []byte("brew 'jq'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := App{Out: out, Err: out}
+	selection := tui.PackageSelection{Install: []model.ID{{Kind: model.Formula, Name: "ripgrep"}}}
+	if code := a.applyPackageSelection(context.Background(), cfg, engine, options{Project: true, File: path}, selection); code != 0 {
+		t.Fatalf("code=%d output=%s", code, out.String())
+	}
+	if len(backend.calls) != 1 || backend.calls[0] != "install ripgrep" {
+		t.Fatalf("project installation affected unselected roots: %v", backend.calls)
+	}
+}
+
+func TestEphemeralProjectInteractiveSearchUsesMutationGuard(t *testing.T) {
+	cfg, engine, _, _ := browseEngineFixture(t, "", nil)
+	cfg.ProjectStore = "ephemeral"
+	engine.Config = cfg
+	path := filepath.Join(t.TempDir(), "Brewfile")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.RegisterProject(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+	engine.Inventory = func(context.Context) (model.Snapshot, error) {
+		t.Error("project search alias must be blocked before system inventory")
+		return model.Snapshot{}, errors.New("unexpected observation")
+	}
+	terminal, err := os.OpenFile(os.DevNull, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer terminal.Close()
+	var errOut bytes.Buffer
+	a := App{In: terminal, Out: terminal, Err: &errOut}
+	code := a.dispatch(context.Background(), cfg, engine, options{Command: "search", Project: true, File: path})
+	if code != 1 || !strings.Contains(errOut.String(), "project_store is ephemeral") {
+		t.Fatalf("expected project guard, code=%d error=%s", code, errOut.String())
+	}
+}
+
 func TestApplyPackageSelectionDryRunAndFailure(t *testing.T) {
 	cfg, engine, backend, out := browseEngineFixture(t, "brew 'jq'\n", []model.ID{{Kind: model.Formula, Name: "jq"}})
 	a := App{Out: out, Err: out}

@@ -77,7 +77,7 @@ func (a App) dispatch(ctx context.Context, cfg config.Config, e reconcile.Engine
 			}
 			if separate {
 				cfg, e = pc, pe
-			} else if projectMutation(o.Command) {
+			} else if projectMutation(o.Command) || a.interactiveSearch(o) {
 				return a.fail(errors.New("project_store is ephemeral; project manifests are not installed into the system store. Use frmnt run/shell, or configure project_store: frmnt for the dedicated store"), 1)
 			}
 		}
@@ -500,7 +500,7 @@ func native(c config.Config) (string, map[string]string) {
 }
 func (a App) query(ctx context.Context, cfg config.Config, e reconcile.Engine, o options) int {
 	if o.Command == "search" {
-		if len(o.Args) == 0 && !o.JSON && isTTY(a.In) && isTTY(a.Out) {
+		if a.interactiveSearch(o) {
 			return a.browse(ctx, cfg, e, o)
 		}
 		if len(o.Args) != 1 || strings.HasPrefix(o.Args[0], "-") {
