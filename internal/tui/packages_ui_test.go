@@ -107,7 +107,11 @@ func TestPackageBrowserMouseTabsRowsAndWheel(t *testing.T) {
 	if caskTab.end <= caskTab.start {
 		t.Fatalf("cask tab hit area missing: %+v", render.tabs)
 	}
-	cmd := m.clickMouse(tea.MouseClickMsg{X: (caskTab.start + caskTab.end) / 2, Y: render.tabsY, Button: tea.MouseLeft})
+	event := m.View().OnMouse(tea.MouseClickMsg{X: (caskTab.start + caskTab.end) / 2, Y: render.tabsY, Button: tea.MouseLeft})
+	if event == nil {
+		t.Fatal("tab click did not resolve")
+	}
+	_, cmd := m.Update(event())
 	if m.kind != model.Cask || cmd != nil {
 		t.Fatalf("tab click: kind=%q cmd=%v", m.kind, cmd)
 	}
@@ -122,7 +126,11 @@ func TestPackageBrowserMouseTabsRowsAndWheel(t *testing.T) {
 	if render.listCount < 2 {
 		t.Fatalf("expected at least two visible rows, got %d", render.listCount)
 	}
-	m.clickMouse(tea.MouseClickMsg{X: 4, Y: clickY, Button: tea.MouseLeft})
+	event = m.View().OnMouse(tea.MouseClickMsg{X: 4, Y: clickY, Button: tea.MouseLeft})
+	if event == nil {
+		t.Fatal("row click did not resolve")
+	}
+	m.Update(event())
 	if m.cursor != 1 {
 		t.Fatalf("cursor after row click = %d, want 1", m.cursor)
 	}
@@ -351,5 +359,77 @@ func TestPackageBrowserReviewUsesThemedView(t *testing.T) {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("review missing %q: %q", want, plain)
 		}
+	}
+}
+
+func TestUntrustedPackageTextCannotMoveRowsOrEmitControls(t *testing.T) {
+	first := model.ID{Kind: model.Cask, Name: "first"}
+	second := model.ID{Kind: model.Cask, Name: "second"}
+	bad := "legitimate\nspoofed\x1b[2J\x1b]52;c;YWJj\a\r\u009b\u202e tail"
+	m := NewPackages(PackageOptions{Verified: true, Prefix: bad, Notice: bad, Title: bad, Installed: []PackageChoice{
+		{ID: first, Description: bad, Developer: bad, Version: bad}, {ID: second},
+	}})
+	m.width, m.height = 120, 30
+	m.describeLoading[second] = true
+	m.Update(packageDescribeResultMsg{id: second, detail: PackageDetail{Description: bad, Developer: bad}})
+	m.searchErr = displayText(bad)
+	render := m.renderPackage()
+	for _, row := range render.lines {
+		if strings.ContainsAny(row, "\r\n\a\u009b\u202e") || strings.Contains(row, "\x1b[2J") || strings.Contains(row, "\x1b]52;") {
+			t.Fatalf("unsafe rendered row %q", row)
+		}
+	}
+	if len(render.rowHits) < 2 {
+		t.Fatalf("missing hit records: %+v", render.rowHits)
+	}
+	secondHit := render.rowHits[1]
+	event := m.View().OnMouse(tea.MouseClickMsg{X: 4, Y: secondHit.start, Button: tea.MouseLeft})
+	if event == nil {
+		t.Fatal("row click did not resolve")
+	}
+	m.Update(event())
+	if m.pending[second] != PackageRemove || m.pending[first] != PackageNone {
+		t.Fatalf("click mapped to wrong package: %+v", m.pending)
+	}
+	remote := m.normalizeRemote([]PackageChoice{{ID: model.ID{Kind: model.Cask, Name: "remote"}, Description: bad}})
+	if len(remote) != 1 || strings.ContainsAny(remote[0].Description, "\r\n\x1b\a\u009b\u202e") {
+		t.Fatalf("remote metadata not sanitized: %+v", remote)
+	}
+	if len([]rune(displayText(strings.Repeat("a", 10000)))) != 512 {
+		t.Fatal("display length is unbounded")
+	}
+}
+
+func TestMouseClickUsesDisplayedFrameAfterLayoutChanges(t *testing.T) {
+	first := model.ID{Kind: model.Cask, Name: "first"}
+	second := model.ID{Kind: model.Cask, Name: "second"}
+	m := NewPackages(PackageOptions{Verified: true, Installed: []PackageChoice{{ID: first}, {ID: second}}})
+	m.width, m.height = 80, 24
+	displayed := m.View()
+	old := m.renderPackage()
+	// The async detail expands the first row before the terminal has rendered
+	// the new view. The old coordinate still belongs to second on screen.
+	m.describeLoading[first] = true
+	m.Update(packageDescribeResultMsg{id: first, detail: PackageDetail{Description: strings.Repeat("long description ", 12)}})
+	newLayout := m.renderPackage()
+	if old.rowHits[1].start == newLayout.rowHits[1].start {
+		t.Fatal("fixture must change the row coordinate")
+	}
+	click := tea.MouseClickMsg{X: 4, Y: old.rowHits[1].start, Button: tea.MouseLeft}
+	m.Update(click) // raw events cannot toggle rows
+	if len(m.pending) != 0 {
+		t.Fatal("raw click mutated selection")
+	}
+	event := displayed.OnMouse(click)
+	if event == nil {
+		t.Fatal("displayed row click did not resolve")
+	}
+	m.Update(event())
+	if m.pending[second] != PackageRemove || m.pending[first] != PackageNone {
+		t.Fatalf("stale displayed frame mapped to wrong package: %+v", m.pending)
+	}
+	m.Update(event()) // outdated pending marker must not toggle a second time
+	if m.pending[second] != PackageRemove {
+		t.Fatal("stale selection was reapplied")
 	}
 }

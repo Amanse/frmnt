@@ -1694,13 +1694,46 @@ func (a App) bundle(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 	}
 }
 func (a App) edit(ctx context.Context, e reconcile.Engine, o options) int {
-	if o.File != "" {
-		return a.editManifest(ctx, e, o)
-	}
 	if len(o.Args) != 0 {
-		return a.fail(errors.New("edit accepts no positional arguments"), 2)
+		return a.fail(errors.New("edit --file and project edit accept no positional arguments"), 2)
 	}
-	dir := filepath.Dir(e.Config.Paths.Config)
+	return a.editManifest(ctx, e, o)
+}
+
+// editDirectory is independent of the native backend and can open a broken
+// config for repair. A valid system Brewfile may be a dotfiles symlink; open
+// the actual manifest directory so adjacent companion files remain accessible.
+func (a App) editDirectory(ctx context.Context, o options) int {
+	configOnly := len(o.Args) == 1 && o.Args[0] == "config"
+	if len(o.Args) != 0 && !configOnly {
+		return a.fail(errors.New("edit accepts only the optional config argument"), 2)
+	}
+	defaults, err := config.Defaults()
+	if err != nil {
+		return a.fail(err, 1)
+	}
+	configPath := defaults.Paths.Config
+	if o.Config != "" {
+		if !filepath.IsAbs(o.Config) {
+			return a.fail(errors.New("config path must be absolute"), 2)
+		}
+		configPath = filepath.Clean(o.Config)
+	}
+	dir := filepath.Dir(configPath)
+	if !configOnly {
+		cfg, err := config.Load(o.Config)
+		if err != nil {
+			fmt.Fprintln(a.Err, "Configuration could not be loaded; opening its directory for repair:", err)
+		} else {
+			brewfile := cfg.Paths.Brewfile
+			if resolved, err := filepath.EvalSymlinks(brewfile); err == nil {
+				brewfile = resolved
+			} else if !os.IsNotExist(err) {
+				return a.fail(err, 1)
+			}
+			dir = filepath.Dir(brewfile)
+		}
+	}
 	if o.DryRun {
 		fmt.Fprintln(a.Out, newStyles(a.Out).warning("Would open"), newStyles(a.Out).accent(dir))
 		return 0

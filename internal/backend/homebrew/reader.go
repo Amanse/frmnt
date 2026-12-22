@@ -92,6 +92,25 @@ func canonical(short, full, tap, core string) (string, error) {
 	return qualified, nil
 }
 
+// CanonicalPackageID validates package metadata using the same identity rules
+// as inventory. A short third-party name never aliases a core package.
+func CanonicalPackageID(kind model.Kind, short, full, tap string) (model.ID, error) {
+	var core string
+	switch kind {
+	case model.Formula:
+		core = "homebrew/core"
+	case model.Cask:
+		core = "homebrew/cask"
+	default:
+		return model.ID{}, fmt.Errorf("unsupported Homebrew metadata kind %q", kind)
+	}
+	name, err := canonical(short, full, tap, core)
+	if err != nil {
+		return model.ID{}, err
+	}
+	return model.Canonical(model.ID{Kind: kind, Name: name})
+}
+
 // checkListing compares native listing names with JSON names. Qualified names
 // are reduced to their last component; collisions are rejected as ambiguous.
 func checkListing(kind string, listing []byte, jsonNames []string) error {

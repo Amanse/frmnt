@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"frmnt/internal/backend/homebrew"
 	"frmnt/internal/config"
 	"frmnt/internal/model"
 	"frmnt/internal/reconcile"
@@ -183,19 +184,26 @@ func (a App) prefetchCasks(ctx context.Context, cfg config.Config, names []strin
 	if err = json.Unmarshal(r.Stdout, &data); err != nil {
 		return out
 	}
+	requested := map[model.ID]bool{}
+	for _, name := range names {
+		if id, err := model.Canonical(model.ID{Kind: model.Cask, Name: name}); err == nil {
+			requested[id] = true
+		}
+	}
+	seen := map[model.ID]bool{}
 	for _, cask := range data.Casks {
-		detail := caskDetail(cask)
-		if detail.Description == "" && detail.Developer == "" {
+		id, err := homebrew.CanonicalPackageID(model.Cask, cask.Token, cask.FullToken, cask.Tap)
+		if err != nil || !requested[id] {
 			continue
 		}
-		for _, name := range []string{cask.Token, cask.FullToken} {
-			if name == "" {
-				continue
-			}
-			id, err := model.Canonical(model.ID{Kind: model.Cask, Name: name})
-			if err == nil {
-				out[id] = detail
-			}
+		if seen[id] {
+			delete(out, id)
+			continue
+		}
+		seen[id] = true
+		detail := caskDetail(cask)
+		if detail.Description != "" || detail.Developer != "" {
+			out[id] = detail
 		}
 	}
 	return out
@@ -296,23 +304,37 @@ func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID
 	if err = json.Unmarshal(r.Stdout, &data); err != nil {
 		return tui.PackageDetail{}, err
 	}
+	var detail tui.PackageDetail
+	matched := false
 	if id.Kind == model.Formula {
 		for _, formula := range data.Formulae {
-			if formula.FullName == id.Name || formula.Name == id.Name {
-				return tui.PackageDetail{
-					Description: strings.TrimSpace(formula.Desc),
-					Developer:   homebrewDeveloper(formula.Tap, formula.Homepage),
-				}, nil
+			candidate, err := homebrew.CanonicalPackageID(model.Formula, formula.Name, formula.FullName, formula.Tap)
+			if err != nil || candidate != id {
+				continue
+			}
+			if matched {
+				return tui.PackageDetail{}, nil
+			}
+			matched = true
+			detail = tui.PackageDetail{
+				Description: strings.TrimSpace(formula.Desc),
+				Developer:   homebrewDeveloper(formula.Tap, formula.Homepage),
 			}
 		}
-		return tui.PackageDetail{}, nil
-	}
-	for _, cask := range data.Casks {
-		if cask.FullToken == id.Name || cask.Token == id.Name {
-			return caskDetail(cask), nil
+	} else {
+		for _, cask := range data.Casks {
+			candidate, err := homebrew.CanonicalPackageID(model.Cask, cask.Token, cask.FullToken, cask.Tap)
+			if err != nil || candidate != id {
+				continue
+			}
+			if matched {
+				return tui.PackageDetail{}, nil
+			}
+			matched = true
+			detail = caskDetail(cask)
 		}
 	}
-	return tui.PackageDetail{}, nil
+	return detail, nil
 }
 
 type homebrewInfoPayload struct {

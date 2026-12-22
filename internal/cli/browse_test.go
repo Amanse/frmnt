@@ -107,7 +107,7 @@ func TestDescribePackageUsesHomebrewMetadata(t *testing.T) {
 			return model.Result{Stdout: []byte(`{"formulae":[{"name":"jq","full_name":"jq","desc":"Lightweight JSON processor","homepage":"https://jqlang.github.io/jq/","tap":"homebrew/core"}],"casks":[]}`)}, nil
 		case "info --json=v2 --cask firefox":
 			return model.Result{Stdout: []byte(`{"formulae":[],"casks":[{"token":"firefox","full_token":"firefox","desc":"Web browser","homepage":"https://www.mozilla.org/firefox/","tap":"homebrew/cask","name":["Mozilla Firefox"]}]}`)}, nil
-		case "info --json=v2 --formula custom":
+		case "info --json=v2 --formula owner/tap/custom", "info --json=v2 --formula custom":
 			return model.Result{Stdout: []byte(`{"formulae":[{"name":"custom","full_name":"owner/tap/custom","desc":"Custom tool","homepage":"https://owner.example/tool","tap":"owner/tap"}],"casks":[]}`)}, nil
 		default:
 			return model.Result{}, errors.New("unexpected command")
@@ -122,7 +122,7 @@ func TestDescribePackageUsesHomebrewMetadata(t *testing.T) {
 	if err != nil || desc.Description != "Web browser" || desc.Developer != "mozilla" {
 		t.Fatalf("cask detail = %+v err=%v", desc, err)
 	}
-	desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "custom"})
+	desc, err = a.describePackage(context.Background(), cfg, model.ID{Kind: model.Formula, Name: "owner/tap/custom"})
 	if err != nil || desc.Description != "Custom tool" || desc.Developer != "owner" {
 		t.Fatalf("custom detail = %+v err=%v", desc, err)
 	}
@@ -510,6 +510,34 @@ func TestBrowseRejectsNoninteractiveAndUnsupportedFlags(t *testing.T) {
 		a := App{Runner: noNative{}, In: bytes.NewReader(nil), Out: &out, Err: &errOut}
 		if code := a.Run(context.Background(), tc.args); code != 2 || !strings.Contains(errOut.String(), tc.contains) {
 			t.Fatalf("%v: code=%d err=%s", tc.args, code, errOut.String())
+		}
+	}
+}
+
+func TestCaskMetadataKeepsCanonicalIdentityAcrossTaps(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Backend = model.Homebrew
+	core := model.ID{Kind: model.Cask, Name: "shared"}
+	third := model.ID{Kind: model.Cask, Name: "owner/tap/shared"}
+	coreJSON := `{"token":"shared","full_token":"shared","desc":"official app","tap":"homebrew/cask"}`
+	thirdJSON := `{"token":"shared","full_token":"owner/tap/shared","desc":"third-party app","tap":"owner/tap"}`
+	for _, rows := range []string{coreJSON + "," + thirdJSON, thirdJSON + "," + coreJSON} {
+		runner := &browseRunner{reply: func(model.Command) (model.Result, error) {
+			return model.Result{Stdout: []byte(`{"casks":[` + rows + `]}`)}, nil
+		}}
+		a := App{Runner: runner}
+		choices := a.prefetchInstalledCaskDetails(context.Background(), cfg, []tui.PackageChoice{{ID: core}, {ID: third}})
+		if choices[0].Description != "official app" || choices[1].Description != "third-party app" {
+			t.Fatalf("wrong prefetched details: %+v", choices)
+		}
+		for i, id := range []model.ID{core, third} {
+			detail, err := a.describePackage(context.Background(), cfg, id)
+			if err != nil || detail.Description != choices[i].Description {
+				t.Fatalf("wrong lazy detail for %v: %+v %v", id, detail, err)
+			}
 		}
 	}
 }

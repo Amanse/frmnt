@@ -8,10 +8,9 @@ On Apple Silicon macOS, paste this to install the latest signed release with sel
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Amanse/frmnt/main/install.sh | sh
-eval "$("$HOME/.local/share/frmnt/releases/global/bin/frmnt" env)"
 ```
 
-The installer downloads the latest GitHub release, verifies `SHA256SUMS`, runs `frmnt self install`, and prints the exact activation line for your paths. Paste the printed line to activate `frmnt` in the current shell, and add it to `~/.zshrc` (or your shell startup file) to keep it on `PATH` in new shells. If you use a custom `--config` or XDG paths, use the full-path activation line printed by the installer.
+The installer independently verifies the release manifest with the embedded Ed25519 public key, checks the exact signed archive size and SHA-256, and only then extracts and runs `frmnt self install`. This requires OpenSSL 3 or newer, or Apple Command Line Tools/Xcode with CryptoKit. The script itself is obtained from the trusted repository. Paste the printed line to activate `frmnt` in the current shell, and add it to `~/.zshrc` (or your shell startup file) to keep it on `PATH` in new shells. The installer honors XDG paths and an absolute `FRMNT_CONFIG` environment variable for a custom configuration file. Subsequent commands must use `frmnt --config PATH ...` for that custom file.
 
 ```sh
 frmnt self status
@@ -79,7 +78,7 @@ On a terminal, running `frmnt` with no command opens the package browser directl
 
 Use `Space` to toggle a pending install (available package) or uninstall (installed package), `Tab` (or `←`/`→`) to cycle the kind filter tabs (all, formulae, casks, taps), and `↑`/`↓` to navigate. When Homebrew metadata is available, each package row shows its short description and developer inline (`Name · description · developer`), or wraps them onto an indented second line on narrower terminals. Installed cask metadata is prefetched in one batched `brew info` call when the browser opens; formula and search-result metadata is fetched lazily only for the focused row. `Enter` opens a scrollable review of all selected packages. Press `Enter` again to apply or `Esc` to edit the selection. `Esc` from the browser or `Ctrl+C` cancels the session without changing anything. `Backspace` edits the query and `Ctrl+U` clears it. Pending selections survive new searches and are shown in the footer. Navigation and search never edit the Brewfile or run native mutations. Confirming returns an immutable selection to the CLI, which applies installs before uninstalls through the normal reconciliation engine. Use `frmnt browse --dry-run` to preview the resulting plan instead of applying it. `--project` scopes the browser to the registered project store (unsupported casks/services are rejected consistently with that store).
 
-Edit the Brewfile directly or use `frmnt edit --file PATH`, then apply it. Run `frmnt edit` to open the config directory (`~/.config/frmnt` by default) in `$EDITOR`; if no configured editor is available it falls back to the operating system opener (`open` on macOS, `start` on Windows). This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
+Edit the Brewfile directly or use `frmnt edit --file PATH`, then apply it. Run `frmnt edit` to open the directory containing your configured system Brewfile in `$EDITOR` (including the target of a dotfiles symlink), or `frmnt edit config` to open the configuration directory. The command opens the directory using the OS opener when no configured editor is available. This means a package removed from the manifest can be removed from your machine on the next reconciliation, including dependencies frmnt owns when nothing else requires them. Unmanaged packages are shown as drift and are preserved until you explicitly adopt or approve their removal.
 
 ```sh
 frmnt apply --select        # Interactively choose drift to adopt or remove
@@ -174,7 +173,7 @@ Use `--github-auth gh` with an existing GitHub CLI session or `--github-auth env
 
 ### Manage frmnt itself
 
-The [installer](#install) is the recommended way to bootstrap a self-managed installation. It downloads the latest signed release, verifies its checksums, and runs `frmnt self install`, then prints the full-path activation line:
+The [installer](#install) is the recommended way to bootstrap a self-managed installation. It verifies the signed release before extraction, then runs `frmnt self install` and prints the full-path activation line.
 
 ```sh
 eval "$("$HOME/.local/share/frmnt/releases/global/bin/frmnt" env)"
@@ -186,12 +185,12 @@ frmnt self uninstall
 
 Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager.
 
-For a manual or offline bootstrap, download `frmnt_0.2.1_darwin_arm64.tar.gz`, `release-manifest.json`, `release-manifest.sig`, and `SHA256SUMS` from the signed release. Keep all four files in the same directory and bootstrap from the extracted executable:
+For a manual or offline bootstrap, obtain a trusted copy of `install.sh` from the repository and download `frmnt_0.2.2_darwin_arm64.tar.gz`, `release-manifest.json`, and `release-manifest.sig` from the release into the same directory. Verify the signed release before extracting the executable.
 
 ```sh
-shasum -a 256 -c SHA256SUMS
-tar -xzf frmnt_0.2.1_darwin_arm64.tar.gz
-./frmnt self install --from "$PWD/frmnt_0.2.1_darwin_arm64.tar.gz" --yes
+FRMNT_VERSION=v0.2.2 sh ./install.sh --verify-only "$PWD"
+tar -xzf frmnt_0.2.2_darwin_arm64.tar.gz
+./frmnt self install --from "$PWD/frmnt_0.2.2_darwin_arm64.tar.gz" --yes
 eval "$("$PWD/frmnt" env)"
 ```
 
@@ -199,7 +198,7 @@ Explicit self uninstall deactivates frmnt and its verified owned shims, preservi
 
 ## Configuration
 
-The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and omitted keys use defaults. Run `frmnt edit` to open the config directory in `$EDITOR`, or fall back to the OS opener when no editor is configured. See the complete [example configuration](docs/config.example.yml).
+The default config is `~/.config/frmnt/config.yml`. XDG paths are supported, and omitted keys use defaults. Run `frmnt edit config` to open the configuration directory in `$EDITOR` or the OS opener, even when the configuration needs repair. `frmnt edit` opens the system Brewfile directory. See the complete [example configuration](docs/config.example.yml).
 
 ```yaml
 backend: brew             # brew or malt (default: malt)
@@ -230,7 +229,8 @@ The `frmnt` executable works directly after installation. It does not replace Ho
 | Command | Purpose |
 |---|---|
 | `frmnt init` | Create the global Brewfile if absent |
-| `frmnt edit` | Open the config directory in `$EDITOR` or the OS opener |
+| `frmnt edit` | Open the system Brewfile directory in `$EDITOR` or the OS opener |
+| `frmnt edit config` | Open the configuration directory, including for repair |
 | `frmnt edit --file PATH` | Open a Brewfile in the configured editor |
 | `frmnt adopt --dry-run` / `frmnt adopt` | Preview or import existing packages |
 | `frmnt status` / `frmnt plan --json` | Inspect inventory, drift and reconciliation |

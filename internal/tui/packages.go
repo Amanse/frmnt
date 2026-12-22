@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -211,12 +212,12 @@ func prevPackageKind(current model.Kind) model.Kind {
 // normalized, deduplicated, and sorted for stable rendering.
 func NewPackages(opts PackageOptions) *PackageModel {
 	m := &PackageModel{
-		title:           opts.Title,
-		backend:         opts.Backend,
-		prefix:          opts.Prefix,
+		title:           displayText(opts.Title),
+		backend:         model.Backend(displayText(string(opts.Backend))),
+		prefix:          displayText(opts.Prefix),
 		verified:        opts.Verified,
-		notice:          opts.Notice,
-		query:           opts.Query,
+		notice:          displayText(opts.Notice),
+		query:           displayText(opts.Query),
 		kind:            opts.Kind,
 		width:           80,
 		height:          24,
@@ -232,11 +233,12 @@ func NewPackages(opts PackageOptions) *PackageModel {
 	}
 	seen := map[model.ID]bool{}
 	for _, choice := range opts.Installed {
-		if choice.ID.Name == "" || seen[choice.ID] {
+		if !model.IsCanonical(choice.ID) || seen[choice.ID] {
 			continue
 		}
 		seen[choice.ID] = true
 		choice.Installed = true
+		choice = sanitizeChoice(choice)
 		m.installed = append(m.installed, choice)
 		m.installedByID[choice.ID] = choice
 		if detail := (PackageDetail{Description: choice.Description, Developer: choice.Developer}); !detail.empty() {
@@ -293,8 +295,6 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			detail, err := describe(cctx, id)
-			detail.Description = strings.TrimSpace(detail.Description)
-			detail.Developer = strings.TrimSpace(detail.Developer)
 			return packageDescribeResultMsg{id: id, detail: detail, err: err}
 		}
 	case packageDescribeResultMsg:
@@ -305,8 +305,9 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		delete(m.describeLoading, msg.id)
-		if msg.err == nil && !msg.detail.empty() {
-			m.details[msg.id] = msg.detail
+		detail := sanitizeDetail(msg.detail)
+		if msg.err == nil && !detail.empty() {
+			m.details[msg.id] = detail
 		} else {
 			m.describeMiss[msg.id] = true
 		}
@@ -346,7 +347,7 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.cancelSearch()
 		m.loading = false
 		if msg.err != nil {
-			m.searchErr = msg.err.Error()
+			m.searchErr = displayText(msg.err.Error())
 			m.remote = nil
 		} else {
 			m.searchErr = ""
@@ -360,8 +361,8 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.done || m.review {
 			return m, nil
 		}
-		if text := sanitizePaste(msg.Content); text != "" {
-			m.query += text
+		if text := displayText(msg.Content); text != "" {
+			m.query = displayText(m.query + text)
 			m.cursor = 0
 			return m, m.queryChanged()
 		}
@@ -376,13 +377,25 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.Batch(cmd, m.scheduleDescribe())
 		}
 		return m, cmd
-	case tea.MouseClickMsg:
-		before := m.selectedID()
-		cmd := m.clickMouse(msg)
-		if m.selectedID() != before {
-			cmd = tea.Batch(cmd, m.scheduleDescribe())
+	case packageTabClickMsg:
+		if !m.done && !m.review {
+			before := m.selectedID()
+			cmd := m.setKind(msg.kind)
+			if m.selectedID() != before {
+				cmd = tea.Batch(cmd, m.scheduleDescribe())
+			}
+			return m, cmd
 		}
-		return m, cmd
+	case packageRowClickMsg:
+		if !m.done && !m.review && m.pending[msg.id] == msg.pending {
+			for i, choice := range m.visible() {
+				if choice.ID == msg.id && choice.Installed == msg.installed {
+					m.cursor = i
+					m.toggle()
+					return m, m.scheduleDescribe()
+				}
+			}
+		}
 	}
 	return m, nil
 }
@@ -420,16 +433,45 @@ func (m *PackageModel) cancelDescribe() {
 	m.describePending = model.ID{}
 }
 
-func sanitizePaste(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.Map(func(r rune) rune {
-		if r < 0x20 && r != '\t' {
-			return -1
+// displayText accepts plain untrusted text only. Collapse whitespace to one
+// terminal line, remove ANSI/control and bidi formatting characters, and
+// bound display and search input independently of terminal width.
+func displayText(s string) string {
+	const maxRunes = 512
+	var out strings.Builder
+	count := 0
+	space := false
+	for _, r := range ansi.Strip(s) {
+		if unicode.IsSpace(r) {
+			space = count > 0
+			continue
 		}
-		return r
-	}, s)
-	return strings.TrimSpace(s)
+		if unicode.IsControl(r) || (unicode.Is(unicode.Cf, r) && r != '\u200c' && r != '\u200d') {
+			continue
+		}
+		if space && count < maxRunes {
+			out.WriteByte(' ')
+			count++
+		}
+		if count >= maxRunes {
+			break
+		}
+		space = false
+		out.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func sanitizeDetail(detail PackageDetail) PackageDetail {
+	return PackageDetail{Description: displayText(detail.Description), Developer: displayText(detail.Developer)}
+}
+
+func sanitizeChoice(choice PackageChoice) PackageChoice {
+	choice.Version = displayText(choice.Version)
+	detail := sanitizeDetail(PackageDetail{Description: choice.Description, Developer: choice.Developer})
+	choice.Description, choice.Developer = detail.Description, detail.Developer
+	return choice
 }
 
 func (m *PackageModel) scrollMouse(msg tea.MouseWheelMsg) tea.Cmd {
@@ -474,26 +516,32 @@ func (m *PackageModel) scrollMouse(msg tea.MouseWheelMsg) tea.Cmd {
 	return nil
 }
 
-func (m *PackageModel) clickMouse(msg tea.MouseClickMsg) tea.Cmd {
-	if m.done || m.review || msg.Button != tea.MouseLeft {
+type packageTabClickMsg struct{ kind model.Kind }
+
+type packageRowClickMsg struct {
+	id        model.ID
+	installed bool
+	pending   PackageAction
+}
+
+// The renderer binds mouse events to the last physically rendered View.
+// Resolve a hit to its immutable package identity in that frame, then let
+// Update check the current selection state before toggling anything.
+func (r packageRender) onMouse(msg tea.MouseMsg) tea.Cmd {
+	click, ok := msg.(tea.MouseClickMsg)
+	if !ok || click.Button != tea.MouseLeft || click.X < 0 || click.X >= r.width {
 		return nil
 	}
-	render := m.renderPackage()
-	if msg.Y == render.tabsY {
-		for _, hit := range render.tabs {
-			if msg.X >= hit.start && msg.X < hit.end {
-				return m.setKind(hit.kind)
+	if click.Y == r.tabsY {
+		for _, hit := range r.tabs {
+			if click.X >= hit.start && click.X < hit.end {
+				return func() tea.Msg { return packageTabClickMsg{kind: hit.kind} }
 			}
 		}
 	}
-	for _, hit := range render.rowHits {
-		if msg.Y >= hit.start && msg.Y < hit.end {
-			if hit.index >= 0 && hit.index < len(m.visible()) {
-				m.cursor = hit.index
-				m.toggle()
-				m.clampCursor()
-			}
-			break
+	for _, hit := range r.rowHits {
+		if click.Y >= hit.start && click.Y < hit.end {
+			return func() tea.Msg { return hit.choice }
 		}
 	}
 	return nil
@@ -515,6 +563,7 @@ func (m *PackageModel) normalizeRemote(choices []PackageChoice) []PackageChoice 
 		if choice.ID.Name == "" || !model.IsCanonical(choice.ID) || seen[choice.ID] {
 			continue
 		}
+		choice = sanitizeChoice(choice)
 		if installed, ok := m.installedByID[choice.ID]; ok {
 			choice.Installed = true
 			if choice.Version == "" {
@@ -656,8 +705,8 @@ func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 	default:
 		if utf8.RuneCountInString(key) == 1 {
 			r, _ := utf8.DecodeRuneInString(key)
-			if r >= 0x20 && r != 0x7f {
-				m.query += key
+			if unicode.IsPrint(r) && displayText(key) != "" {
+				m.query = displayText(m.query + key)
 				m.cursor = 0
 				return false, m.queryChanged()
 			}
@@ -815,11 +864,12 @@ type packageTabHit struct {
 }
 
 type packageRowHit struct {
-	index      int
+	choice     packageRowClickMsg
 	start, end int
 }
 
 type packageRender struct {
+	width      int
 	lines      []string
 	tabsY      int
 	tabs       []packageTabHit
@@ -1077,7 +1127,7 @@ func (m *PackageModel) rowHeight(choice PackageChoice, width int) int {
 func (m *PackageModel) renderPackage() packageRender {
 	width := max(m.width, 1)
 	spacious := m.height >= 16
-	render := packageRender{tabsY: -1, searchY: -1, listStartY: -1}
+	render := packageRender{width: width, tabsY: -1, searchY: -1, listStartY: -1}
 	var lines []string
 	logo := "   " + packageLogo()
 	if !m.focused {
@@ -1170,7 +1220,7 @@ func (m *PackageModel) renderPackage() packageRender {
 			if used+len(rowLines) > available {
 				rowLines = rowLines[:max(available-used, 1)]
 			}
-			render.rowHits = append(render.rowHits, packageRowHit{index: i, start: listStart + used, end: listStart + used + len(rowLines)})
+			render.rowHits = append(render.rowHits, packageRowHit{choice: packageRowClickMsg{id: rows[i].ID, installed: rows[i].Installed, pending: m.pending[rows[i].ID]}, start: listStart + used, end: listStart + used + len(rowLines)})
 			lines = append(lines, rowLines...)
 			used += len(rowLines)
 			if used >= available {
@@ -1278,6 +1328,7 @@ func (m *PackageModel) View() tea.View {
 	v.WindowTitle = "frmnt · " + m.headingTitle()
 	v.ReportFocus = true
 	v.MouseMode = tea.MouseModeCellMotion
+	v.OnMouse = render.onMouse
 	v.Cursor = &tea.Cursor{
 		Position: tea.Position{X: render.searchX, Y: render.searchY},
 		Color:    catPink,

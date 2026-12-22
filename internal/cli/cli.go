@@ -23,7 +23,7 @@ import (
 	"frmnt/internal/verify"
 )
 
-var Version = "0.2.1"
+var Version = "0.2.2"
 
 type App struct {
 	Runner      model.Runner
@@ -193,6 +193,9 @@ func (a App) Run(ctx context.Context, args []string) int {
 		return 0
 	case "__self-check":
 		return a.writeJSON(selfCheck{Version: Version, PublicKey: githubrelease.OfficialPublicKeyHex, LauncherProtocol: 1, StateSchema: 1})
+	}
+	if o.Command == "edit" && !o.Project && !o.Projects && o.File == "" {
+		return a.editDirectory(ctx, o)
 	}
 	cfg, err := config.Load(o.Config)
 	if err != nil {
@@ -396,7 +399,7 @@ func (a App) help() {
 		{"status [--json]", "Installed state and drift"},
 		{"plan / diff", "Preview reconciliation"},
 		{"apply", "Apply the Brewfile"},
-		{"edit", "Open the config directory in $EDITOR or the OS opener"},
+		{"edit [config]", "Open the system Brewfile directory, or the configuration directory"},
 		{"browse [QUERY]", "Interactively search, install, and uninstall packages"},
 		{"install / uninstall", "Declare or remove packages"},
 		{"install --github", "Declare a verified GitHub release package"},

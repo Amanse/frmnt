@@ -19,7 +19,7 @@ MACOSX_DEPLOYMENT_TARGET=14.0 CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
   -o staging/frmnt ./cmd/frmnt
 ```
 
-Create `frmnt_0.2.1_darwin_arm64.tar.gz` containing the executable at member path `frmnt`. The binary also implements the stable launcher protocol, so a separate launcher binary is unnecessary. Check `./staging/frmnt version` and `./staging/frmnt __self-check`.
+Create `frmnt_0.2.2_darwin_arm64.tar.gz` containing the executable at member path `frmnt`. The binary also implements the stable launcher protocol, so a separate launcher binary is unnecessary. Check `./staging/frmnt version` and `./staging/frmnt __self-check`.
 
 ## Sign the exact uploaded asset
 
@@ -28,9 +28,9 @@ Create a draft GitHub release for the version tag and upload the archive. Obtain
 ```sh
 go run ./cmd/frmnt-release-sign sign \
   --key /absolute/private/path/frmnt-release-seed \
-  --archive staging/frmnt_0.2.1_darwin_arm64.tar.gz \
+  --archive staging/frmnt_0.2.2_darwin_arm64.tar.gz \
   --repo-id "$FRMNT_REPO_ID" --release-id "$FRMNT_RELEASE_ID" \
-  --asset-id "$FRMNT_ASSET_ID" --tag v0.2.1 --sequence 2 \
+  --asset-id "$FRMNT_ASSET_ID" --tag v0.2.2 --sequence 3 \
   --min-os 14.0 --output staging
 ```
 
@@ -40,10 +40,12 @@ Run fixture tests and a disposable macOS smoke test with the exact public key be
 
 ## Bootstrap
 
-After downloading the signed release and its proof files, extract the archive and invoke the new binary directly. Keep the archive and proof files together for offline install.
+After downloading the release and its proof files, use a trusted copy of `install.sh` to independently verify the signature and exact archive digest before extraction. Keep the archive and proof files together for offline install. The installer needs OpenSSL 3 or newer, or Apple CryptoKit through existing Command Line Tools/Xcode.
 
 ```sh
-./frmnt self install --from /absolute/path/frmnt_0.2.1_darwin_arm64.tar.gz --yes
+FRMNT_VERSION=v0.2.2 sh ./install.sh --verify-only "$PWD"
+tar -xzf frmnt_0.2.2_darwin_arm64.tar.gz
+./frmnt self install --from "$PWD/frmnt_0.2.2_darwin_arm64.tar.gz" --yes
 ./frmnt env
 ```
 
