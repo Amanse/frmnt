@@ -1,0 +1,163 @@
+name: Signed release
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag at the selected main commit (vMAJOR.MINOR.PATCH)
+        type: string
+        required: true
+      sequence:
+        description: New monotonically increasing signed release sequence
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+# All official publication runs share one lock, including different tags.
+concurrency:
+  group: frmnt-official-release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  SEQUENCE: ${{ inputs.sequence }}
+  GOTOOLCHAIN: local
+  CGO_ENABLED: '1'
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
+  TERM: dumb
+  NO_COLOR: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 40
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - name: Restrict release builds to the official main branch
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          test "$REPOSITORY" = Amanse/frmnt
+          test "$REF" = refs/heads/main
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+      - name: Test release commit
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)"
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          test -z "$unformatted" || { printf '%s\n' "$unformatted"; exit 1; }
+          go mod download
+          go mod verify
+          GOPROXY=off go test -race -count=1 -mod=readonly ./...
+          GOPROXY=off go vet -mod=readonly ./...
+          python3 -m unittest discover -s scripts -p 'release_test.py'
+      - name: Build and verify deterministic artifact
+        env:
+          GOPROXY: 'off'
+        run: scripts/release-build.sh "$TAG" "$RUNNER_TEMP/frmnt-release"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        id: artifact
+        with:
+          name: frmnt-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/frmnt-release/frmnt_*_darwin_arm64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 30
+    # Provision this environment on the official repository before use.
+    environment: signed-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/frmnt-release
+      - name: Build trusted signing and verification tool
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)"
+          go mod download
+          go mod verify
+          GOPROXY=off go build -mod=readonly -trimpath -o "$RUNNER_TEMP/frmnt-release-sign" ./cmd/frmnt-release-sign
+      - name: Create or recover exact draft and archive identity
+        id: draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 scripts/release.py prepare --tag "$TAG" --sequence "$SEQUENCE" --commit "$COMMIT" \
+            --signer "$RUNNER_TEMP/frmnt-release-sign" --directory "$RUNNER_TEMP/frmnt-release" \
+            --state "$RUNNER_TEMP/frmnt-draft.json"
+          python3 -c 'import json,sys; print("published=" + str(json.load(open(sys.argv[1]))["published"]).lower())' \
+            "$RUNNER_TEMP/frmnt-draft.json" >> "$GITHUB_OUTPUT"
+      - name: Sign verified draft identity
+        if: steps.draft.outputs.published == 'false'
+        env:
+          FRMNT_RELEASE_SIGNING_SEED: ${{ secrets.FRMNT_RELEASE_SIGNING_SEED }}
+        run: |
+          set +x
+          umask 077
+          key_file=$(mktemp "$RUNNER_TEMP/frmnt-release-key.XXXXXX")
+          trap 'rm -f "$key_file"' EXIT
+          test -n "$FRMNT_RELEASE_SIGNING_SEED" || { echo 'signed-release environment signing secret is missing' >&2; exit 1; }
+          printf '%s\n' "$FRMNT_RELEASE_SIGNING_SEED" > "$key_file"
+          unset FRMNT_RELEASE_SIGNING_SEED
+          python3 scripts/release.py sign --key "$key_file" --signer "$RUNNER_TEMP/frmnt-release-sign" \
+            --directory "$RUNNER_TEMP/frmnt-release" --state "$RUNNER_TEMP/frmnt-draft.json"
+      - name: Independently verify and test signed release in a temporary store
+        if: steps.draft.outputs.published == 'false'
+        run: |
+          previous=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_tag", ""))' "$RUNNER_TEMP/frmnt-draft.json")
+          scripts/release-smoke.sh "$RUNNER_TEMP/frmnt-release" "$TAG" "$previous"
+      - name: Verify every remote asset and publish latest
+        if: steps.draft.outputs.published == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release.py publish --signer "$RUNNER_TEMP/frmnt-release-sign" \
+            --directory "$RUNNER_TEMP/frmnt-release" --state "$RUNNER_TEMP/frmnt-draft.json"
+
+  homebrew-update:
+    needs: publish
+    if: vars.FRMNT_HOMEBREW_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch the separate Homebrew updater
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run homebrew-tap-update.yml --ref main --repo Amanse/frmnt -f tag="$TAG"

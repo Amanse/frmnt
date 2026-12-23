@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	"frmnt/internal/githubrelease"
@@ -49,6 +52,27 @@ func TestSignAndRetry(t *testing.T) {
 	if _, err := githubrelease.ParseOfficial(manifest, sig); err != nil {
 		t.Fatal(err)
 	}
+	verify := []string{"verify", "--manifest", filepath.Join(dir, "release-manifest.json"), "--signature", sigPath}
+	var verified bytes.Buffer
+	if err := runWithOutput(verify, &verified); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := githubrelease.ParseOfficial(manifest, sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := string(manifest) + "\n"; verified.String() != want {
+		t.Fatalf("verify output differs from canonical signed manifest:\ngot  %q\nwant %q (%+v)", verified.String(), want, parsed)
+	}
+	if err := os.WriteFile(sigPath, []byte(strings.Repeat("0", 128)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(verify); err == nil {
+		t.Fatal("verified tampered signature")
+	}
+	if err := os.WriteFile(sigPath, sig, 0600); err != nil {
+		t.Fatal(err)
+	}
 	githubrelease.OfficialPublicKeyHex = old
 	if err := run(args); err == nil {
 		t.Fatal("accepted unrelated trust anchor")
@@ -58,5 +82,30 @@ func TestSignAndRetry(t *testing.T) {
 	}
 	if _, err := readPrivateKey(key); err == nil {
 		t.Fatal("accepted publicly readable private key")
+	}
+}
+
+func TestReadBoundedRejectsSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBounded(fifo, 10); err == nil {
+		t.Fatal("read proof from FIFO")
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("123456"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBounded(link, 10); err == nil {
+		t.Fatal("read proof through symlink")
+	}
+	if _, err := readBounded(file, 5); err == nil {
+		t.Fatal("accepted oversized proof")
 	}
 }

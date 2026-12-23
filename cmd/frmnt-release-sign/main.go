@@ -69,11 +69,38 @@ func readPrivateKey(path string) (ed25519.PrivateKey, error) {
 }
 
 func run(args []string) error {
+	return runWithOutput(args, os.Stdout)
+}
+
+func runWithOutput(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: frmnt-release-sign keygen|public-key|sign [options]")
+		return errors.New("usage: frmnt-release-sign keygen|public-key|verify|sign [options]")
 	}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	keyPath := flags.String("key", "", "private key file (outside repository)")
+	if args[0] == "verify" {
+		manifestPath := flags.String("manifest", "", "signed release manifest")
+		signaturePath := flags.String("signature", "", "release signature")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *manifestPath == "" || *signaturePath == "" || *keyPath != "" || flags.NArg() != 0 {
+			return errors.New("verify requires --manifest and --signature")
+		}
+		manifest, err := readBounded(*manifestPath, 64<<10)
+		if err != nil {
+			return err
+		}
+		signature, err := readBounded(*signaturePath, 1024)
+		if err != nil {
+			return err
+		}
+		proof, err := githubrelease.ParseOfficial(manifest, signature)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(stdout).Encode(proof)
+	}
 	if args[0] == "keygen" {
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -88,7 +115,7 @@ func run(args []string) error {
 		if err = writeExclusive(*keyPath, []byte(hex.EncodeToString(private.Seed())+"\n"), 0600); err != nil {
 			return err
 		}
-		fmt.Println(hex.EncodeToString(public))
+		fmt.Fprintln(stdout, hex.EncodeToString(public))
 		return nil
 	}
 	if args[0] == "public-key" {
@@ -102,7 +129,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Println(hex.EncodeToString(private.Public().(ed25519.PublicKey)))
+		fmt.Fprintln(stdout, hex.EncodeToString(private.Public().(ed25519.PublicKey)))
 		return nil
 	}
 	if args[0] != "sign" {
@@ -192,6 +219,27 @@ func run(args []string) error {
 			}
 		}
 	}
-	fmt.Println("Signed", m.Tag, "SHA-256", m.SHA256)
+	fmt.Fprintln(stdout, "Signed", m.Tag, "SHA-256", m.SHA256)
 	return nil
+}
+
+func readBounded(path string, limit int64) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > limit {
+		return nil, errors.New("proof must be a bounded regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("proof exceeds size limit")
+	}
+	return data, nil
 }

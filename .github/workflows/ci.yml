@@ -1,0 +1,64 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '1'
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      TERM: dumb
+      NO_COLOR: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+      - name: Check formatting, compiler and pinned modules
+        run: |
+          test "$(uname -m)" = arm64
+          test "$(go env GOVERSION)" = "go$(awk '$1 == "go" {print $2}' go.mod)"
+          unformatted=$(git ls-files -z '*.go' | xargs -0 gofmt -l)
+          test -z "$unformatted" || { printf '%s\n' "$unformatted"; exit 1; }
+          go mod download
+          go mod verify
+      - name: Run race tests, vet and release-script fixtures
+        env:
+          GOPROXY: 'off'
+        run: |
+          go test -race -count=1 -mod=readonly ./...
+          go vet -mod=readonly ./...
+          python3 -m unittest discover -s scripts -p 'release_test.py'
+          bash -n scripts/release-build.sh
+          bash -n scripts/release-smoke.sh
+      - name: Check release build for tagged commits
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+          GOPROXY: 'off'
+        run: scripts/release-build.sh "$TAG" "$RUNNER_TEMP/frmnt-tag-build"

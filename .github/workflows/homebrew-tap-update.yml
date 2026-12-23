@@ -1,0 +1,165 @@
+name: Propose Homebrew tap update
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable frmnt release tag (vMAJOR.MINOR.PATCH)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: frmnt-homebrew-tap-update
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Amanse/frmnt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      changed: ${{ steps.prepare.outputs.changed }}
+      base: ${{ steps.prepare.outputs.base }}
+      previous-sha: ${{ steps.prepare.outputs.previous-sha }}
+      next-sha: ${{ steps.prepare.outputs.next-sha }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify published release and generate formula
+        id: prepare
+        env:
+          TAG: ${{ inputs.tag }}
+          GOTOOLCHAIN: local
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly ./packaging/homebrew
+          git clone --depth 1 --branch main https://github.com/Amanse/homebrew-frmnt.git "$RUNNER_TEMP/tap-base"
+          base=$(git -C "$RUNNER_TEMP/tap-base" rev-parse HEAD)
+          mkdir -m 700 "$RUNNER_TEMP/tap-update"
+          git -C "$RUNNER_TEMP/tap-base" show HEAD:Formula/frmnt.rb > "$RUNNER_TEMP/tap-update/previous.rb"
+          go run -mod=readonly ./packaging/homebrew --tag "$TAG" --previous "$RUNNER_TEMP/tap-update/previous.rb" > "$RUNNER_TEMP/tap-update/next.rb"
+          if cmp -s "$RUNNER_TEMP/tap-update/previous.rb" "$RUNNER_TEMP/tap-update/next.rb"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "The verified Homebrew formula is already up to date." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "previous-sha=$(sha256sum "$RUNNER_TEMP/tap-update/previous.rb" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "next-sha=$(sha256sum "$RUNNER_TEMP/tap-update/next.rb" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: steps.prepare.outputs.changed == 'true'
+        with:
+          name: verified-homebrew-formula
+          path: ${{ runner.temp }}/tap-update/*.rb
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  validate:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: verified-homebrew-formula
+          path: ${{ runner.temp }}/tap-update
+      - name: Test Homebrew install, upgrade, uninstall and reinstall
+        env:
+          PREVIOUS_SHA: ${{ needs.verify.outputs.previous-sha }}
+          NEXT_SHA: ${{ needs.verify.outputs.next-sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/tap-update"
+          printf '%s  previous.rb\n%s  next.rb\n' "$PREVIOUS_SHA" "$NEXT_SHA" | shasum -a 256 -c -
+          cd "$GITHUB_WORKSPACE"
+          packaging/homebrew/validate-on-runner.sh "$RUNNER_TEMP/tap-update/previous.rb" "$RUNNER_TEMP/tap-update/next.rb"
+
+  propose:
+    needs: [verify, validate]
+    if: github.repository == 'Amanse/frmnt' && github.ref == 'refs/heads/main' && needs.verify.outputs.changed == 'true'
+    environment: homebrew-tap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: verified-homebrew-formula
+          path: ${{ runner.temp }}/tap-update
+      - name: Create or resume tap pull request
+        env:
+          GH_TOKEN: ${{ secrets.FRMNT_HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          BASE: ${{ needs.verify.outputs.base }}
+          PREVIOUS_SHA: ${{ needs.verify.outputs.previous-sha }}
+          NEXT_SHA: ${{ needs.verify.outputs.next-sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$BASE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$PREVIOUS_SHA" =~ ^[a-f0-9]{64}$ && "$NEXT_SHA" =~ ^[a-f0-9]{64}$ ]]
+          cd "$RUNNER_TEMP/tap-update"
+          printf '%s  previous.rb\n%s  next.rb\n' "$PREVIOUS_SHA" "$NEXT_SHA" | sha256sum -c -
+          # Recheck publication and asset identity after the disposable
+          # Homebrew test. A same-tag asset replacement must stop the PR.
+          read -r release_id archive_id <<EOF
+          $(sed -n 's/^# Signed release: sequence [0-9]*, GitHub release ID \([0-9]*\), archive asset ID \([0-9]*\)$/\1 \2/p' next.rb)
+          EOF
+          archive_sha=$(sed -n 's/^  sha256 "\([a-f0-9]*\)"$/\1/p' next.rb)
+          [[ "$release_id" =~ ^[1-9][0-9]*$ && "$archive_id" =~ ^[1-9][0-9]*$ && "$archive_sha" =~ ^[a-f0-9]{64}$ ]]
+          archive_name="frmnt_${TAG#v}_darwin_arm64.tar.gz"
+          curl --fail --silent --show-error --max-time 30 https://api.github.com/repos/Amanse/frmnt/releases/latest |
+            jq -e --arg tag "$TAG" --argjson release_id "$release_id" --argjson archive_id "$archive_id"               --arg name "$archive_name" --arg digest "sha256:$archive_sha" '
+                .tag_name == $tag and .draft == false and .prerelease == false and .id == $release_id and
+                ([.assets[] | select(.name == $name)] | length == 1) and
+                ([.assets[] | select(.name == $name and .id == $archive_id and .digest == $digest and .state == "uploaded")] | length == 1)
+              ' >/dev/null
+
+          git clone --depth 1 --branch main https://github.com/Amanse/homebrew-frmnt.git "$RUNNER_TEMP/tap-pr"
+          cd "$RUNNER_TEMP/tap-pr"
+          [[ "$(git rev-parse HEAD)" = "$BASE" ]]
+          cmp Formula/frmnt.rb "$RUNNER_TEMP/tap-update/previous.rb"
+          branch="frmnt-$TAG"
+          gh auth setup-git
+          remote_branch=$(git ls-remote --heads origin "refs/heads/$branch")
+          if [[ -n "$remote_branch" ]]; then
+            # A retry may find an already-pushed branch. Never overwrite it.
+            git fetch --depth 2 origin "refs/heads/$branch:refs/remotes/origin/$branch"
+            remote="refs/remotes/origin/$branch"
+            [[ "$(git rev-parse "$remote^")" = "$BASE" ]]
+            [[ "$(git diff --name-only "$BASE" "$remote")" = "Formula/frmnt.rb" ]]
+            git show "$remote:Formula/frmnt.rb" | cmp - "$RUNNER_TEMP/tap-update/next.rb"
+          else
+            git switch -c "$branch"
+            cp "$RUNNER_TEMP/tap-update/next.rb" Formula/frmnt.rb
+            git add -- Formula/frmnt.rb
+            [[ "$(git diff --cached --name-only)" = "Formula/frmnt.rb" ]]
+            git -c user.name='frmnt release automation' -c user.email='github-actions[bot]@users.noreply.github.com' commit -m "Update frmnt to $TAG"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+          # A concurrent maintainer update invalidates the tested base.
+          [[ "$(git ls-remote --heads origin refs/heads/main | cut -f1)" = "$BASE" ]]
+          existing=$(gh pr list --repo Amanse/homebrew-frmnt --head "$branch" --base main --state open --json url --jq '.[0].url // empty')
+          if [[ -n "$existing" ]]; then
+            echo "Existing proposed update: $existing" >> "$GITHUB_STEP_SUMMARY"
+          else
+            url=$(gh pr create --repo Amanse/homebrew-frmnt --base main --head "$branch" \
+              --title "Update frmnt to $TAG" \
+              --body "Verified the signed public release, exact GitHub archive digest and arm64 Homebrew install/upgrade/uninstall/reinstall. Source release: https://github.com/Amanse/frmnt/releases/tag/$TAG. Review before merging.")
+            echo "Proposed update: $url" >> "$GITHUB_STEP_SUMMARY"
+          fi

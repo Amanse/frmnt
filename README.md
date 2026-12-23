@@ -25,7 +25,7 @@ go build -trimpath -o bin/frmnt ./cmd/frmnt
 ./bin/frmnt version
 ```
 
-A Homebrew tap is [planned](docs/HOMEBREW-PACKAGING.md). For manual signed bootstrap and recovery details, see [Manage frmnt itself](#manage-frmnt-itself).
+The first-party Homebrew tap is being prepared in [the distribution directory](packaging/homebrew/). See the [Homebrew distribution procedure](docs/HOMEBREW-PACKAGING.md) for setup and validation. For manual signed bootstrap and recovery details, see [Manage frmnt itself](#manage-frmnt-itself).
 
 ## What frmnt does
 
@@ -268,5 +268,9 @@ go test -race -count=1 -mod=readonly ./...
 go vet -mod=readonly ./...
 ```
 
-The code is organized around verified native inventory, a literal Brewfile parser, a dependency planner, scoped SQLite state, a reconciliation engine, and execution leases. See the [implementation plan](docs/EXECUTION-PLAN.md), [original design decisions](docs/DECISIONS-ORIGINAL.md), and [Homebrew packaging plan](docs/HOMEBREW-PACKAGING.md).
+The code is organized around verified native inventory, a literal Brewfile parser, a dependency planner, scoped SQLite state, a reconciliation engine, and execution leases. See the [implementation plan](docs/EXECUTION-PLAN.md), [original design decisions](docs/DECISIONS-ORIGINAL.md), and [Homebrew distribution procedure](docs/HOMEBREW-PACKAGING.md).
 - GitHub packages currently support arm64 Mach-O executables and regular-file tar.gz/zip archives. The store verifies asset digests, rejects unknown layouts and uses immutable generation receipts. Arbitrary installers are unsupported. Archive GC and self purge verify ownership, protect execution leases and preserve unrelated user state.
+
+## License
+
+frmnt is distributed under the [MIT License](LICENSE).

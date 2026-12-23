@@ -1,0 +1,53 @@
+name: Validate frmnt formula
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  formula:
+    if: github.repository == 'Amanse/homebrew-frmnt'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: Amanse/frmnt
+          ref: main
+          path: frmnt-source
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: frmnt-source/go.mod
+          cache: false
+      - name: Authenticate candidate formula before using Homebrew
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          GOTOOLCHAIN: local
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$GITHUB_WORKSPACE/Formula/frmnt.rb"
+          tag=$(sed -n 's|^  url "https://github\.com/Amanse/frmnt/releases/download/\(v[0-9.]*\)/frmnt_[0-9.]*_darwin_arm64\.tar\.gz"$|\1|p' "$candidate")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          previous="$RUNNER_TEMP/previous.rb"
+          if [[ "$EVENT" = "pull_request" ]]; then
+            [[ "$BASE" =~ ^[a-f0-9]{40}$ ]]
+            git show "$BASE:Formula/frmnt.rb" > "$previous"
+          else
+            # Initial tap validation has no separate previous formula.
+            cp "$candidate" "$previous"
+          fi
+          cd "$GITHUB_WORKSPACE/frmnt-source"
+          go run -mod=readonly ./packaging/homebrew --tag "$tag" --previous "$previous" > "$RUNNER_TEMP/verified.rb"
+          cmp "$candidate" "$RUNNER_TEMP/verified.rb"
+          packaging/homebrew/validate-on-runner.sh "$previous" "$RUNNER_TEMP/verified.rb"
