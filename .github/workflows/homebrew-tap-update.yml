@@ -38,6 +38,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           GOTOOLCHAIN: local
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail

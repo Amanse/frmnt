@@ -233,8 +233,18 @@ func run(ctx context.Context, args []string, out io.Writer, client githubrelease
 	return err
 }
 
+func environmentToken(_ context.Context, _ string) (string, error) {
+	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
+		if token := strings.TrimSpace(os.Getenv(name)); token != "" {
+			return token, nil
+		}
+	}
+	return "", nil
+}
+
 func main() {
-	if err := run(context.Background(), os.Args[1:], os.Stdout, githubrelease.Client{}); err != nil {
+	client := githubrelease.Client{Token: environmentToken}
+	if err := run(context.Background(), os.Args[1:], os.Stdout, client); err != nil {
 		fmt.Fprintln(os.Stderr, "homebrew-formula:", err)
 		os.Exit(1)
 	}

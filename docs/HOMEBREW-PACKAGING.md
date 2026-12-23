@@ -59,7 +59,7 @@ go run -mod=readonly ./packaging/homebrew --tag v0.2.2 \
 cmp packaging/homebrew/Formula/frmnt.rb /tmp/frmnt-verified-formula.rb
 ```
 
-For a later release, replace the tag and use the formula from the checked-out tap as `--previous`. The generator reads the published release anonymously and writes the generated formula to stdout. It needs no signing private key or tap credentials. The seed formula inside the upstream repository is the initial v0.2.2 fixture. The update workflow reads the current published tap formula instead.
+For a later release, replace the tag and use the formula from the checked-out tap as `--previous`. The generator reads the published release anonymously, or with `GH_TOKEN`/`GITHUB_TOKEN` when provided, and writes the generated formula to stdout. It needs no signing private key or tap credentials. The seed formula inside the upstream repository is the initial v0.2.2 fixture. The update workflow reads the current published tap formula instead.
 
 ## Automate a verified tap pull request
 

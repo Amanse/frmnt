@@ -33,6 +33,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha }}
           GOTOOLCHAIN: local
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail

@@ -247,6 +247,23 @@ func TestInitialFormulaMatchesSignedPublishedProof(t *testing.T) {
 	}
 }
 
+func TestEnvironmentTokenPrefersGitHubCLI(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "fallback")
+	t.Setenv("GH_TOKEN", "")
+	if token, err := environmentToken(context.Background(), githubrelease.SelfRepository); err != nil || token != "fallback" {
+		t.Fatalf("GITHUB_TOKEN fallback = %q, %v", token, err)
+	}
+	t.Setenv("GH_TOKEN", "preferred")
+	if token, err := environmentToken(context.Background(), githubrelease.SelfRepository); err != nil || token != "preferred" {
+		t.Fatalf("GH_TOKEN preference = %q, %v", token, err)
+	}
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	if token, err := environmentToken(context.Background(), githubrelease.SelfRepository); err != nil || token != "" {
+		t.Fatalf("anonymous fallback = %q, %v", token, err)
+	}
+}
+
 func TestPreviousFormulaRejectsLinksAndNonRegularFiles(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "frmnt.rb")
