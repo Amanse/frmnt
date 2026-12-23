@@ -53,7 +53,7 @@ if "$brew" list --formula frmnt >/dev/null 2>&1; then
 fi
 
 "$brew" install --formula Amanse/frmnt/frmnt
-"$brew" test --formula Amanse/frmnt/frmnt
+"$brew" test Amanse/frmnt/frmnt
 [[ "$("$("$brew" --prefix Amanse/frmnt/frmnt)/bin/frmnt" version)" = "frmnt $old_version" ]]
 
 # Upgrade the tap fixture to the independently verified candidate.
@@ -63,7 +63,7 @@ printf '%s\n' "$next" > "$tap_path/Formula/frmnt.rb"
 if [[ "$old_version" != "$new_version" ]]; then
   "$brew" upgrade --formula Amanse/frmnt/frmnt
 fi
-"$brew" test --formula Amanse/frmnt/frmnt
+"$brew" test Amanse/frmnt/frmnt
 [[ "$("$("$brew" --prefix Amanse/frmnt/frmnt)/bin/frmnt" version)" = "frmnt $new_version" ]]
 
 "$brew" uninstall --formula Amanse/frmnt/frmnt
@@ -72,7 +72,7 @@ if "$brew" command trust >/dev/null 2>&1; then
   "$brew" trust --formula Amanse/frmnt/frmnt
 fi
 "$brew" install --formula Amanse/frmnt/frmnt
-"$brew" test --formula Amanse/frmnt/frmnt
+"$brew" test Amanse/frmnt/frmnt
 [[ "$("$("$brew" --prefix Amanse/frmnt/frmnt)/bin/frmnt" version)" = "frmnt $new_version" ]]
 manifest_snapshot > "$fixture/after"
 diff -u "$fixture/before" "$fixture/after"
