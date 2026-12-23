@@ -360,21 +360,30 @@ func TestRenderPlainOutputHasNoANSI(t *testing.T) {
 	}
 }
 
-func TestProgressFrameShowsBarAndLastLine(t *testing.T) {
+func TestProgressFrameShowsNixCounterAndLastLine(t *testing.T) {
 	st := styleSet{color: false}
 	id := model.ID{Kind: model.Formula, Name: "alpha"}
-	lines := progressFrame("Installing", id, 1, 2, 5, false, "\x1b[31m==> Pouring alpha\x1b[0m", 100, st)
-	if len(lines) != 3 {
+	parsed := parseNativeProgressLine("\x1b[31m==> Pouring alpha\x1b[0m")
+	lines := progressFrame(progressSnapshot{
+		action:    "Installing",
+		id:        id,
+		completed: 1,
+		total:     2,
+		stage:     parsed.stage,
+		line:      parsed.text,
+		frame:     5,
+	}, 100, st)
+	if len(lines) != 2 {
 		t.Fatalf("lines: %q", lines)
 	}
 	if !strings.Contains(lines[0], "[1/2] Installing formula alpha") {
 		t.Fatalf("header: %q", lines[0])
 	}
-	if !strings.Contains(lines[1], "█") || !strings.Contains(lines[1], "░") || !strings.Contains(lines[1], "%") {
-		t.Fatalf("bar: %q", lines[1])
+	if strings.Contains(lines[0], "%") || strings.Contains(lines[0], "█") {
+		t.Fatalf("legacy bar or percent leaked into header: %q", lines[0])
 	}
-	if !strings.Contains(lines[2], "==> Pouring alpha") || strings.Contains(lines[2], "\x1b") {
-		t.Fatalf("detail: %q", lines[2])
+	if !strings.Contains(lines[1], "pour") || !strings.Contains(lines[1], "alpha") || strings.Contains(lines[1], "\x1b") {
+		t.Fatalf("detail: %q", lines[1])
 	}
 	for _, line := range lines {
 		if len([]rune(line)) > 100 {

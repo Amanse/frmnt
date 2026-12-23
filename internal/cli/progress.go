@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 )
+
+var progressSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // withProgress attaches a live terminal progress display to ctx. Buffered,
 // JSON, redirected or dumb-terminal output stays untouched.
@@ -27,34 +30,74 @@ func (a App) withProgress(ctx context.Context, o options) (context.Context, func
 	return ctx, display.stop
 }
 
+// progressSnapshot is an immutable render input for progressFrame.
+type progressSnapshot struct {
+	action    string
+	id        model.ID
+	completed int
+	total     int
+	deps      int
+	fetched   int
+	poured    int
+	removed   int
+	stage     string
+	line      string
+	frame     int
+	elapsed   time.Duration
+	done      bool
+}
+
 type progressDisplay struct {
-	mu       sync.Mutex
-	out      io.Writer
-	styles   styleSet
-	action   string
-	id       model.ID
-	index    int
-	total    int
-	line     string
-	active   bool
-	done     bool
-	frame    int
-	rendered int
-	hidden   bool
-	stopOnce sync.Once
-	stopCh   chan struct{}
-	doneCh   chan struct{}
+	mu        sync.Mutex
+	out       io.Writer
+	styles    styleSet
+	now       func() time.Time
+	startedAt time.Time
+	action    string
+	id        model.ID
+	completed int
+	total     int
+	deps      int
+	fetched   int
+	poured    int
+	removed   int
+	seenDeps  map[string]bool
+	seenFetch map[string]bool
+	seenPour  map[string]bool
+	seenRem   map[string]bool
+	stage     string
+	line      string
+	active    bool
+	done      bool
+	frame     int
+	rendered  int
+	hidden    bool
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	doneCh    chan struct{}
 }
 
 func newProgressDisplay(out io.Writer) *progressDisplay {
-	d := &progressDisplay{out: out, styles: newStyles(out), stopCh: make(chan struct{}), doneCh: make(chan struct{})}
+	now := time.Now
+	d := &progressDisplay{
+		out:       out,
+		styles:    newStyles(out),
+		now:       now,
+		startedAt: now(),
+		seenDeps:  make(map[string]bool),
+		seenFetch: make(map[string]bool),
+		seenPour:  make(map[string]bool),
+		seenRem:   make(map[string]bool),
+		stopCh:    make(chan struct{}),
+		doneCh:    make(chan struct{}),
+	}
 	go d.tick()
 	return d
 }
 
 func (d *progressDisplay) tick() {
 	defer close(d.doneCh)
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -63,7 +106,7 @@ func (d *progressDisplay) tick() {
 		case <-ticker.C:
 			d.mu.Lock()
 			if d.active && !d.done {
-				d.frame++
+				d.frame = (d.frame + 1) % len(progressSpinnerFrames)
 				d.renderLocked()
 			}
 			d.mu.Unlock()
@@ -71,33 +114,112 @@ func (d *progressDisplay) tick() {
 	}
 }
 
+func (d *progressDisplay) resetPhaseLocked(action string) {
+	d.action = action
+	d.completed = 0
+	d.total = 0
+	d.deps = 0
+	d.fetched = 0
+	d.poured = 0
+	d.removed = 0
+	clear(d.seenDeps)
+	clear(d.seenFetch)
+	clear(d.seenPour)
+	clear(d.seenRem)
+	d.stage = ""
+	d.line = ""
+	d.startedAt = d.now()
+}
+
 func (d *progressDisplay) event(ev progress.Event) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if ev.Line != "" {
-		d.line = cleanProgressLine(ev.Line)
+		if !d.active {
+			d.startedAt = d.now()
+		}
+		d.applyLineLocked(ev.Line)
 		d.active = true
 		d.renderLocked()
 		return
 	}
 	if ev.Action != "" {
-		d.action = ev.Action
-		d.id = ev.ID
-		d.index = ev.Index
-		d.total = ev.Total
-		d.line = ""
-		d.active = true
-		d.done = ev.Done
-		if !ev.Done {
-			d.frame = 0
+		actionChanged := ev.Action != d.action
+		if actionChanged {
+			d.resetPhaseLocked(ev.Action)
 		}
+		d.id = ev.ID
+		// Monotonic Nix-style progress: completed never decreases within a
+		// phase, and total only grows as additional items are discovered.
+		if ev.Done {
+			if ev.Index > d.completed {
+				d.completed = ev.Index
+			} else if ev.Total == 0 && d.total == 0 {
+				d.done = true
+			}
+		} else if ev.Index > 1 && ev.Index-1 > d.completed {
+			d.completed = ev.Index - 1
+		}
+		if ev.Total > d.total {
+			d.total = ev.Total
+		}
+		if d.completed > d.total {
+			d.total = d.completed
+		}
+		if !ev.Done {
+			d.stage = ""
+			d.line = ""
+		}
+		d.active = true
+		d.done = ev.Done && (d.total == 0 || d.completed >= d.total)
 		d.renderLocked()
 		return
 	}
 	if ev.Done {
+		if d.total > 0 && d.completed < d.total {
+			d.completed = d.total
+		}
 		d.done = true
 		d.renderLocked()
 	}
+}
+
+func (d *progressDisplay) applyLineLocked(raw string) {
+	parsed := parseNativeProgressLine(raw)
+	if parsed.text == "" {
+		return
+	}
+	for _, dep := range parsed.deps {
+		if !d.seenDeps[dep] {
+			d.seenDeps[dep] = true
+			d.deps++
+		}
+	}
+	switch parsed.kind {
+	case metricFetch:
+		if parsed.key == "" || !d.seenFetch[parsed.key] {
+			if parsed.key != "" {
+				d.seenFetch[parsed.key] = true
+			}
+			d.fetched++
+		}
+	case metricPour:
+		if parsed.key == "" || !d.seenPour[parsed.key] {
+			if parsed.key != "" {
+				d.seenPour[parsed.key] = true
+			}
+			d.poured++
+		}
+	case metricRemove:
+		if parsed.key == "" || !d.seenRem[parsed.key] {
+			if parsed.key != "" {
+				d.seenRem[parsed.key] = true
+			}
+			d.removed++
+		}
+	}
+	d.stage = parsed.stage
+	d.line = parsed.text
 }
 
 func (d *progressDisplay) stop() {
@@ -108,11 +230,33 @@ func (d *progressDisplay) stop() {
 	d.clearLocked()
 }
 
+func (d *progressDisplay) snapshotLocked() progressSnapshot {
+	elapsed := d.now().Sub(d.startedAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	return progressSnapshot{
+		action:    d.action,
+		id:        d.id,
+		completed: d.completed,
+		total:     d.total,
+		deps:      d.deps,
+		fetched:   d.fetched,
+		poured:    d.poured,
+		removed:   d.removed,
+		stage:     d.stage,
+		line:      d.line,
+		frame:     d.frame,
+		elapsed:   elapsed,
+		done:      d.done,
+	}
+}
+
 func (d *progressDisplay) renderLocked() {
 	if !d.active {
 		return
 	}
-	lines := progressFrame(d.action, d.id, d.index, d.total, d.frame, d.done, d.line, terminalWidth(d.out), d.styles)
+	lines := progressFrame(d.snapshotLocked(), terminalWidth(d.out), d.styles)
 	var b strings.Builder
 	if d.rendered > 0 {
 		fmt.Fprintf(&b, "\x1b[%dA\r\x1b[J", d.rendered)
@@ -155,15 +299,18 @@ func terminalWidth(w io.Writer) int {
 	return 100
 }
 
+// cleanProgressLine sanitizes untrusted native command output for single-line
+// terminal rendering: strips ANSI sequences, control characters, and bidi
+// formatting overrides, collapses whitespace, and caps length at 512 runes.
 func cleanProgressLine(line string) string {
 	line = ansi.Strip(line)
 	line = strings.Map(func(r rune) rune {
 		switch {
-		case r == '\t':
-			return ' '
-		case r == '\n' || r == '\r':
+		case r == '\t' || r == '\n' || r == '\r':
 			return ' '
 		case unicode.IsControl(r):
+			return -1
+		case unicode.Is(unicode.Cf, r) && r != '\u200c' && r != '\u200d':
 			return -1
 		default:
 			return r
@@ -176,86 +323,317 @@ func cleanProgressLine(line string) string {
 	return line
 }
 
-func pulseValue(frame int) float64 {
-	const period = 36
-	x := frame % period
-	if x < 0 {
-		x = -x
-	}
-	if x > period/2 {
-		x = period - x
-	}
-	return float64(x) / float64(period/2)
+type progressMetric uint8
+
+const (
+	metricNone progressMetric = iota
+	metricFetch
+	metricPour
+	metricRemove
+)
+
+type parsedProgressLine struct {
+	stage string
+	text  string
+	kind  progressMetric
+	key   string
+	deps  []string
 }
 
-// progressFrame builds the transient progress panel. It never returns lines
-// wider than width, and includes the latest native output line beneath the bar.
-func progressFrame(action string, id model.ID, index, total, frame int, done bool, line string, width int, st styleSet) []string {
+func parseNativeProgressLine(raw string) parsedProgressLine {
+	clean := cleanProgressLine(raw)
+	if clean == "" {
+		return parsedProgressLine{}
+	}
+	// Turn raw curl ASCII progress bars ("####### 42.3%") into a tidy download
+	// indicator instead of letting ASCII hashes clutter the last line.
+	if pct, ok := parseCurlPercentLine(clean); ok {
+		return parsedProgressLine{stage: "download", text: pct}
+	}
+	if rest, ok := strings.CutPrefix(clean, "==> "); ok {
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return parsedProgressLine{}
+		}
+		if deps, summary, ok := parseBrewDependencyList(rest); ok {
+			return parsedProgressLine{stage: "deps", text: summary, deps: deps}
+		}
+		switch {
+		case strings.HasPrefix(rest, "Fetching downloads for:"):
+			target := strings.TrimSpace(strings.TrimPrefix(rest, "Fetching downloads for:"))
+			return parsedProgressLine{stage: "fetch", text: target}
+		case strings.HasPrefix(rest, "Fetching "):
+			what := strings.TrimSpace(strings.TrimPrefix(rest, "Fetching "))
+			return parsedProgressLine{stage: "fetch", text: what, kind: metricFetch, key: normalizeMetricKey(what)}
+		case strings.HasPrefix(rest, "Downloading "):
+			what := strings.TrimSpace(strings.TrimPrefix(rest, "Downloading "))
+			return parsedProgressLine{stage: "download", text: what}
+		case strings.HasPrefix(rest, "Pouring "):
+			what := strings.TrimSpace(strings.TrimPrefix(rest, "Pouring "))
+			return parsedProgressLine{stage: "pour", text: what, kind: metricPour, key: normalizeMetricKey(what)}
+		case strings.HasPrefix(rest, "Installing "):
+			what := strings.TrimSpace(strings.TrimPrefix(rest, "Installing "))
+			return parsedProgressLine{stage: "install", text: what}
+		case strings.HasPrefix(rest, "Moving App ") || strings.HasPrefix(rest, "Linking "):
+			return parsedProgressLine{stage: "link", text: rest, kind: metricPour, key: normalizeMetricKey(rest)}
+		case strings.HasPrefix(rest, "Uninstalling ") || strings.HasPrefix(rest, "Removing ") || strings.HasPrefix(rest, "Purging "):
+			return parsedProgressLine{stage: "remove", text: rest, kind: metricRemove, key: normalizeMetricKey(rest)}
+		default:
+			return parsedProgressLine{stage: "step", text: rest}
+		}
+	}
+	if rest, ok := strings.CutPrefix(clean, "🍺"); ok {
+		return parsedProgressLine{stage: "done", text: strings.TrimSpace(rest)}
+	}
+	if rest, ok := strings.CutPrefix(clean, "Already downloaded: "); ok {
+		rest = strings.TrimSpace(rest)
+		if base := filepath.Base(rest); base != "" && base != "." && base != "/" {
+			rest = base
+		}
+		return parsedProgressLine{stage: "cached", text: rest}
+	}
+	if rest, ok := strings.CutPrefix(clean, "Warning: "); ok {
+		return parsedProgressLine{stage: "warn", text: strings.TrimSpace(rest)}
+	}
+	return parsedProgressLine{text: clean}
+}
+
+func parseBrewDependencyList(rest string) (deps []string, summary string, ok bool) {
+	var body string
+	switch {
+	case strings.HasPrefix(rest, "Fetching dependencies for "):
+		body = strings.TrimPrefix(rest, "Fetching dependencies for ")
+	case strings.HasPrefix(rest, "Installing dependencies for "):
+		body = strings.TrimPrefix(rest, "Installing dependencies for ")
+	default:
+		return nil, "", false
+	}
+	_, list, found := strings.Cut(body, ":")
+	if !found {
+		return nil, "", false
+	}
+	for _, item := range strings.Split(list, ",") {
+		name := strings.TrimSpace(item)
+		if name != "" {
+			deps = append(deps, name)
+		}
+	}
+	if len(deps) == 0 {
+		return nil, "", false
+	}
+	return deps, strings.TrimSpace(body), true
+}
+
+func normalizeMetricKey(s string) string {
+	s = strings.TrimSpace(s)
+	if before, _, ok := strings.Cut(s, "--"); ok && before != "" {
+		return strings.ToLower(strings.TrimSpace(before))
+	}
+	return strings.ToLower(s)
+}
+
+func parseCurlPercentLine(s string) (string, bool) {
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return "", false
+	}
+	last := fields[len(fields)-1]
+	if !strings.HasSuffix(last, "%") || len(last) < 2 {
+		return "", false
+	}
+	num := strings.TrimSuffix(last, "%")
+	digits := false
+	for _, r := range num {
+		if r >= '0' && r <= '9' {
+			digits = true
+		} else if r != '.' {
+			return "", false
+		}
+	}
+	if !digits {
+		return "", false
+	}
+	// Ensure preceding tokens are only curl bar glyphs (#, O, -, =).
+	for _, tok := range fields[:len(fields)-1] {
+		for _, r := range tok {
+			if r != '#' && r != 'O' && r != '-' && r != '=' {
+				return "", false
+			}
+		}
+	}
+	return last, true
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	totalSec := int(d / time.Second)
+	mins := totalSec / 60
+	secs := totalSec % 60
+	return fmt.Sprintf("%d:%02d", mins, secs)
+}
+
+func renderStageTag(stage string, st styleSet) string {
+	switch stage {
+	case "deps":
+		return st.paint(ansiFlamingo, "deps")
+	case "fetch":
+		return st.paint(ansiSky, "fetch")
+	case "download":
+		return st.paint(ansiSky, "download")
+	case "cached":
+		return st.paint(ansiTeal, "cached")
+	case "pour":
+		return st.paint(ansiPink, "pour")
+	case "install":
+		return st.paint(ansiPink, "install")
+	case "link":
+		return st.paint(ansiTeal, "link")
+	case "remove":
+		return st.paint(ansiCoral, "remove")
+	case "done":
+		return st.paint(ansiMint, "done")
+	case "warn":
+		return st.paint(ansiYellow, "warn")
+	case "step":
+		return st.paint(ansiMauve, "step")
+	default:
+		return ""
+	}
+}
+
+func renderCounterBracket(snap progressSnapshot, includeSub bool, st styleSet) string {
+	var parts []string
+	if snap.total > 0 {
+		parts = append(parts, st.paint(ansiPinkBold, fmt.Sprintf("%d/%d", snap.completed, snap.total)))
+	}
+	if includeSub {
+		if snap.deps > 0 {
+			parts = append(parts, st.paint(ansiFlamingo, fmt.Sprintf("+%d deps", snap.deps)))
+		}
+		if snap.fetched > 0 {
+			parts = append(parts, st.paint(ansiSky, fmt.Sprintf("↓%d", snap.fetched)))
+		}
+		if snap.poured > 0 {
+			parts = append(parts, st.paint(ansiTeal, fmt.Sprintf("◈%d", snap.poured)))
+		}
+		if snap.removed > 0 {
+			parts = append(parts, st.paint(ansiCoral, fmt.Sprintf("−%d", snap.removed)))
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	sep := st.paint(ansiFaint, " · ")
+	return st.paint(ansiFaint, "[") + strings.Join(parts, sep) + st.paint(ansiFaint, "]")
+}
+
+// progressFrame builds a Nix-flakes-inspired, strictly monotonic progress view
+// with Catppuccin Mocha pink accents. It never draws a shrinking bar or fake
+// percentage, and guarantees every returned line fits within width cells.
+func progressFrame(snap progressSnapshot, width int, st styleSet) []string {
 	if width < 1 {
 		width = 1
 	}
+	action := snap.action
 	if action == "" {
 		action = "Working"
 	}
-	header := ""
-	if total > 0 {
-		header += st.accent(fmt.Sprintf("[%d/%d] ", index, total))
-	}
-	header += st.bold(action)
-	if id.Name != "" {
-		header += " " + st.kind(id.Kind) + " " + st.title(id.Name)
-	}
-	header = ansi.Truncate(header, width, "…")
 
-	barWidth := 24
-	if width < 56 {
-		barWidth = max(width-14, 1)
-	}
-	fraction := 0.0
-	switch {
-	case done:
-		if total > 0 && index < total {
-			if index < 0 {
-				index = 0
-			}
-			fraction = float64(index) / float64(total)
-		} else {
-			fraction = 1
-		}
-	case total > 0:
-		base := float64(index - 1)
-		if base < 0 {
-			base = 0
-		}
-		fraction = (base + 0.25 + 0.60*pulseValue(frame)) / float64(total)
-	default:
-		fraction = 0.15 + 0.70*pulseValue(frame)
-	}
-	if fraction < 0 {
-		fraction = 0
-	}
-	if fraction > 1 {
-		fraction = 1
-	}
-	filled := int(fraction*float64(barWidth) + 0.5)
-	if filled > barWidth {
-		filled = barWidth
-	}
-	bar := st.paint(ansiBarFill, strings.Repeat("█", filled)) +
-		st.paint(ansiBarRest, strings.Repeat("░", barWidth-filled))
-	barLine := bar + " " + st.dim(fmt.Sprintf("%3d%%", int(fraction*100+0.5)))
-	barLine = ansi.Truncate(barLine, width, "…")
-
-	detail := cleanProgressLine(line)
-	if detail == "" {
-		detail = "waiting for native output…"
-	}
-	var detailLine string
-	if width > 4 {
-		detail = ansi.Truncate(detail, width-4, "…")
-		detailLine = "  " + st.dim("↳ ") + detail
+	var lead string
+	if snap.done {
+		lead = st.paint(ansiMint, "✓")
 	} else {
-		detailLine = ansi.Truncate(detail, width, "…")
+		idx := snap.frame % len(progressSpinnerFrames)
+		if idx < 0 {
+			idx = -idx
+		}
+		lead = st.paint(ansiPinkBold, progressSpinnerFrames[idx])
 	}
-	return []string{header, barLine, detailLine}
+
+	detail := cleanProgressLine(snap.line)
+	stageTag := renderStageTag(snap.stage, st)
+
+	// Compact single-line Nix-flakes form on narrow terminals:
+	// "⠋ [1/3] Installing ripgrep: pour ripgrep--14.1.1…"
+	if width < 52 {
+		bracket := renderCounterBracket(snap, false, st)
+		var head strings.Builder
+		head.WriteString(lead)
+		if bracket != "" {
+			head.WriteByte(' ')
+			head.WriteString(bracket)
+		}
+		head.WriteByte(' ')
+		head.WriteString(st.bold(action))
+		if snap.id.Name != "" {
+			head.WriteByte(' ')
+			head.WriteString(st.paint(ansiRosewater, snap.id.Name))
+		}
+		if detail != "" {
+			head.WriteString(st.paint(ansiFaint, ": "))
+			if stageTag != "" {
+				head.WriteString(stageTag)
+				head.WriteByte(' ')
+			}
+			head.WriteString(st.paint(ansiSubtext, detail))
+		}
+		return []string{ansi.Truncate(head.String(), width, "…")}
+	}
+
+	// Normal terminals (>= 52 cols): crisp 2-line Nix-flakes activity ticker
+	// Line 1: ⠋ [1/3 · +4 deps · ↓3 ◈2] Installing formula ffmpeg          0:04
+	// Line 2:   ╰─ pour  dav1d--1.5.1.arm64_sonoma.bottle.tar.gz
+	bracket := renderCounterBracket(snap, width >= 68, st)
+	var left strings.Builder
+	left.WriteString(lead)
+	if bracket != "" {
+		left.WriteByte(' ')
+		left.WriteString(bracket)
+	}
+	left.WriteByte(' ')
+	left.WriteString(st.bold(action))
+	if snap.id.Name != "" {
+		left.WriteByte(' ')
+		left.WriteString(st.kindCatppuccin(snap.id.Kind))
+		left.WriteByte(' ')
+		left.WriteString(st.paint(ansiRosewater, snap.id.Name))
+	}
+
+	right := st.paint(ansiOverlay, formatElapsed(snap.elapsed))
+	header := left.String()
+	lw, rw := ansi.StringWidth(header), ansi.StringWidth(right)
+	if lw+rw+2 <= width {
+		header = header + strings.Repeat(" ", width-lw-rw) + right
+	} else {
+		header = ansi.Truncate(header, width, "…")
+	}
+
+	prefix := "  " + st.paint(ansiFaint, "╰─ ")
+	prefixW := ansi.StringWidth(prefix)
+	avail := max(width-prefixW, 1)
+
+	var detailLine string
+	switch {
+	case detail == "" && snap.done:
+		detailLine = prefix + st.paint(ansiOverlay, ansi.Truncate("done", avail, "…"))
+	case detail == "":
+		detailLine = prefix + st.paint(ansiOverlay, ansi.Truncate("waiting for native output…", avail, "…"))
+	case stageTag != "":
+		tagPart := stageTag + "  "
+		tagW := ansi.StringWidth(tagPart)
+		if tagW+4 <= avail {
+			detailLine = prefix + tagPart + st.paint(ansiSubtext, ansi.Truncate(detail, avail-tagW, "…"))
+		} else {
+			detailLine = prefix + st.paint(ansiSubtext, ansi.Truncate(detail, avail, "…"))
+		}
+	default:
+		detailLine = prefix + st.paint(ansiSubtext, ansi.Truncate(detail, avail, "…"))
+	}
+
+	return []string{
+		ansi.Truncate(header, width, "…"),
+		ansi.Truncate(detailLine, width, "…"),
+	}
 }

@@ -35,15 +35,27 @@ func colorEnabled(w io.Writer) bool {
 }
 
 const (
-	ansiBold    = "1"
-	ansiDim     = "2"
-	ansiRed     = "1;38;5;203"
-	ansiGreen   = "1;38;5;79"
-	ansiAmber   = "1;38;5;179"
-	ansiCyan    = "1;38;5;80"
-	ansiBlue    = "38;5;75"
-	ansiBarFill = "38;5;79"
-	ansiBarRest = "2;38;5;240"
+	ansiBold      = "1"
+	ansiDim       = "2"
+	ansiRed       = "1;38;5;203"
+	ansiGreen     = "1;38;5;79"
+	ansiAmber     = "1;38;5;179"
+	ansiCyan      = "1;38;5;80"
+	ansiBlue      = "38;5;75"
+	ansiPink      = "38;2;245;194;231"   // Catppuccin Mocha Pink (#f5c2e7)
+	ansiPinkBold  = "1;38;2;245;194;231" // Bold Mocha Pink
+	ansiFlamingo  = "38;2;242;205;205"   // Catppuccin Mocha Flamingo (#f2cdcd)
+	ansiRosewater = "1;38;2;245;224;220" // Bold Mocha Rosewater (#f5e0dc)
+	ansiMauve     = "38;2;203;166;247"   // Catppuccin Mocha Mauve (#cba6f7)
+	ansiSky       = "38;2;137;180;250"   // Catppuccin Mocha Blue (#89b4fa)
+	ansiTeal      = "38;2;148;226;213"   // Catppuccin Mocha Teal (#94e2d5)
+	ansiPeach     = "38;2;250;179;135"   // Catppuccin Mocha Peach (#fab387)
+	ansiMint      = "1;38;2;166;227;161" // Bold Mocha Green (#a6e3a1)
+	ansiCoral     = "38;2;243;139;168"   // Catppuccin Mocha Red (#f38ba8)
+	ansiYellow    = "38;2;249;226;175"   // Catppuccin Mocha Yellow (#f9e2af)
+	ansiSubtext   = "38;2;186;194;222"   // Catppuccin Mocha Subtext1 (#bac2de)
+	ansiOverlay   = "38;2;127;132;156"   // Catppuccin Mocha Overlay1 (#7f849c)
+	ansiFaint     = "38;2;108;112;134"   // Catppuccin Mocha Overlay0 (#6c7086)
 )
 
 func (s styleSet) paint(code, text string) string {
@@ -61,6 +73,19 @@ func (s styleSet) warning(text string) string { return s.paint(ansiAmber, text) 
 func (s styleSet) danger(text string) string  { return s.paint(ansiRed, text) }
 func (s styleSet) accent(text string) string  { return s.paint(ansiBlue, text) }
 func (s styleSet) kind(k model.Kind) string   { return s.paint(ansiBlue, string(k)) }
+
+func (s styleSet) kindCatppuccin(k model.Kind) string {
+	switch k {
+	case model.Formula:
+		return s.paint(ansiMauve, string(k))
+	case model.Cask:
+		return s.paint(ansiSky, string(k))
+	case model.Tap:
+		return s.paint(ansiPeach, string(k))
+	default:
+		return s.paint(ansiFlamingo, string(k))
+	}
+}
 
 func (s styleSet) operationStatus(status string) string {
 	switch status {
