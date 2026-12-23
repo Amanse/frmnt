@@ -433,3 +433,67 @@ func TestMouseClickUsesDisplayedFrameAfterLayoutChanges(t *testing.T) {
 		t.Fatal("stale selection was reapplied")
 	}
 }
+
+func TestReviewPreviewsRetainedRemovalSelections(t *testing.T) {
+	deno := model.ID{Kind: model.Formula, Name: "deno"}
+	stow := model.ID{Kind: model.Formula, Name: "stow"}
+	m := NewPackages(PackageOptions{Verified: true, Installed: []PackageChoice{{ID: deno}, {ID: stow}},
+		PreviewRemovals: func(_ context.Context, ids []model.ID) (map[model.ID]string, error) {
+			if len(ids) != 2 || ids[0] != deno || ids[1] != stow {
+				t.Fatalf("preview removals: %+v", ids)
+			}
+			return map[model.ID]string{deno: "Keep: required by yt-dlp"}, nil
+		},
+	})
+	m.pending[deno] = PackageRemove
+	m.pending[stow] = PackageRemove
+	m.width, m.height = 100, 24
+	quit, cmd := m.key("enter")
+	if quit || cmd == nil || !m.reviewLoading {
+		t.Fatal("confirmation did not start the read-only preview")
+	}
+	if quit, _ := m.key("enter"); quit {
+		t.Fatal("applied while preview was still pending")
+	}
+	m.Update(cmd())
+	view := ansi.Strip(m.View().Content)
+	for _, want := range []string{"Requested removals needing attention: 1", "deno · Keep: required by yt-dlp", "stow"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in review: %s", want, view)
+		}
+	}
+	if quit, _ := m.key("enter"); !quit || !m.done {
+		t.Fatal("preview did not permit explicit confirmation")
+	}
+	if len(m.Result().Remove) != 2 {
+		t.Fatal("preview changed selected declarations")
+	}
+}
+
+func TestCancelledReviewPreviewCannotAffectNewSelection(t *testing.T) {
+	deno := model.ID{Kind: model.Formula, Name: "deno"}
+	stow := model.ID{Kind: model.Formula, Name: "stow"}
+	m := NewPackages(PackageOptions{Verified: true, Installed: []PackageChoice{{ID: deno}, {ID: stow}},
+		PreviewRemovals: func(_ context.Context, ids []model.ID) (map[model.ID]string, error) {
+			return map[model.ID]string{ids[0]: "Keep: test reason"}, nil
+		},
+	})
+	m.pending[deno] = PackageRemove
+	_, first := m.key("enter")
+	if first == nil {
+		t.Fatal("missing initial preview")
+	}
+	oldResult := first()
+	m.key("esc")
+	delete(m.pending, deno)
+	m.pending[stow] = PackageRemove
+	_, second := m.key("enter")
+	m.Update(oldResult)
+	if !m.reviewLoading || len(m.reviewReasons) != 0 {
+		t.Fatal("stale review result was accepted")
+	}
+	m.Update(second())
+	if m.reviewLoading || m.reviewReasons[stow] != "Keep: test reason" || len(m.reviewReasons) != 1 {
+		t.Fatalf("unexpected review result: %+v", m.reviewReasons)
+	}
+}

@@ -72,6 +72,9 @@ type PackageOptions struct {
 	// Describe returns optional short package metadata. It is called lazily
 	// for the focused package and must be read-only. Nil disables details.
 	Describe func(context.Context, model.ID) (PackageDetail, error)
+	// PreviewRemovals returns explanations for selected removals that the
+	// current reconciliation plan would retain or block. It must be read-only.
+	PreviewRemovals func(context.Context, []model.ID) (map[model.ID]string, error)
 }
 
 const packageDescribeDebounce = 140 * time.Millisecond
@@ -85,6 +88,12 @@ type packageDescribeResultMsg struct {
 	id     model.ID
 	detail PackageDetail
 	err    error
+}
+
+type packageReviewResultMsg struct {
+	seq     int
+	reasons map[model.ID]string
+	err     error
 }
 
 type packageSearchTickMsg struct {
@@ -134,6 +143,12 @@ type PackageModel struct {
 	describeSeq     int
 	review          bool
 	reviewCursor    int
+	previewRemovals func(context.Context, []model.ID) (map[model.ID]string, error)
+	reviewCancel    context.CancelFunc
+	reviewSeq       int
+	reviewLoading   bool
+	reviewReasons   map[model.ID]string
+	reviewErr       string
 	focused         bool
 	done, cancelled bool
 }
@@ -225,6 +240,7 @@ func NewPackages(opts PackageOptions) *PackageModel {
 		installedByID:   make(map[model.ID]PackageChoice),
 		search:          opts.Search,
 		describe:        opts.Describe,
+		previewRemovals: opts.PreviewRemovals,
 		details:         make(map[model.ID]PackageDetail),
 		describeMiss:    make(map[model.ID]bool),
 		describeLoading: make(map[model.ID]bool),
@@ -276,6 +292,21 @@ func (m *PackageModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = tea.Batch(cmd, m.scheduleDescribe())
 		}
 		return m, cmd
+	case packageReviewResultMsg:
+		if m.review && msg.seq == m.reviewSeq {
+			m.reviewLoading = false
+			m.reviewCancel = nil
+			m.reviewReasons = make(map[model.ID]string)
+			if msg.err != nil {
+				m.reviewErr = displayText(msg.err.Error())
+			} else {
+				for id, reason := range msg.reasons {
+					if m.pending[id] == PackageRemove {
+						m.reviewReasons[id] = displayText(reason)
+					}
+				}
+			}
+		}
 	case packageDescribeTickMsg:
 		if msg.seq != m.describeSeq || msg.id != m.describePending || m.describe == nil {
 			return m, nil
@@ -620,9 +651,54 @@ func (m *PackageModel) queryChanged() tea.Cmd {
 	return m.scheduleSearch()
 }
 
+func (m *PackageModel) cancelRemovalPreview() {
+	if m.reviewCancel != nil {
+		m.reviewCancel()
+		m.reviewCancel = nil
+	}
+	m.reviewSeq++
+	m.reviewLoading = false
+	m.reviewReasons = nil
+	m.reviewErr = ""
+}
+
+func (m *PackageModel) startRemovalPreview() tea.Cmd {
+	m.cancelRemovalPreview()
+	if m.previewRemovals == nil {
+		return nil
+	}
+	var removals []model.ID
+	for id, action := range m.pending {
+		if action == PackageRemove {
+			removals = append(removals, id)
+		}
+	}
+	if len(removals) == 0 {
+		return nil
+	}
+	sort.Slice(removals, func(i, j int) bool { return lessPackageID(removals[i], removals[j]) })
+	ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
+	m.reviewCancel = cancel
+	m.reviewLoading = true
+	seq, preview := m.reviewSeq, m.previewRemovals
+	return func() tea.Msg {
+		defer cancel()
+		// Share the native-query lock so a cancelled search or review cannot
+		// overlap the next review or the caller's eventual mutation.
+		m.searchLock.Lock()
+		defer m.searchLock.Unlock()
+		if err := ctx.Err(); err != nil {
+			return packageReviewResultMsg{seq: seq, err: err}
+		}
+		reasons, err := preview(ctx, removals)
+		return packageReviewResultMsg{seq: seq, reasons: reasons, err: err}
+	}
+}
+
 func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 	if key == "ctrl+c" {
 		m.cancelSearch()
+		m.cancelRemovalPreview()
 		m.cancelled = true
 		m.done = true
 		return true, nil
@@ -633,9 +709,13 @@ func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 	if m.review {
 		switch key {
 		case "esc":
+			m.cancelRemovalPreview()
 			m.review = false
 			return false, m.queryChanged()
 		case "enter":
+			if m.reviewLoading {
+				return false, nil
+			}
 			m.cancelSearch()
 			m.done = true
 			return true, nil
@@ -665,7 +745,7 @@ func (m *PackageModel) key(key string) (bool, tea.Cmd) {
 		if len(m.pending) > 0 {
 			m.review = true
 			m.reviewCursor = 0
-			return false, nil
+			return false, m.startRemovalPreview()
 		}
 		m.done = true
 		return true, nil
@@ -1272,6 +1352,16 @@ func (m *PackageModel) reviewView() tea.View {
 	if m.prefix != "" {
 		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catOverlay1).Render(string(m.backend)+" · "+m.prefix))
 	}
+	if m.reviewLoading {
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render("Checking removal dependencies…"))
+	} else if m.reviewErr != "" {
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render("Removal preview unavailable: "+m.reviewErr))
+	} else if len(m.reviewReasons) > 0 {
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catYellow).Render(fmt.Sprintf("Requested removals needing attention: %d", len(m.reviewReasons))))
+	}
+	if len(result.Install) > 0 && m.previewRemovals != nil && len(result.Remove) > 0 {
+		lines = append(lines, "  "+lipgloss.NewStyle().Foreground(catOverlay1).Render("Removal preview uses the current inventory; rechecked after installs."))
+	}
 	visibleRows := max(m.height-len(lines)-2, 1)
 	start := max(m.reviewCursor-visibleRows+1, 0)
 	end := min(start+visibleRows, len(rows))
@@ -1285,6 +1375,9 @@ func (m *PackageModel) reviewView() tea.View {
 		signColor := catGreen
 		if !row.install {
 			sign, signColor = "-", catRed
+			if m.reviewReasons[row.id] != "" {
+				sign, signColor = "!", catYellow
+			}
 		}
 		nameStyle := lipgloss.NewStyle().Foreground(catText)
 		if i == m.reviewCursor {
@@ -1295,11 +1388,18 @@ func (m *PackageModel) reviewView() tea.View {
 			packageKindEmoji(row.id.Kind) + " " +
 			lipgloss.NewStyle().Foreground(catOverlay0).Render(string(row.id.Kind)) + " " +
 			nameStyle.Render(row.id.Name)
+		if reason := m.reviewReasons[row.id]; reason != "" {
+			line += " · " + lipgloss.NewStyle().Foreground(catYellow).Render(reason)
+		}
 		lines = append(lines, line)
+	}
+	controls := "↑/↓ inspect · Enter apply · Esc edit · Ctrl+C cancel"
+	if m.reviewLoading {
+		controls = "↑/↓ inspect · Esc edit · Ctrl+C cancel"
 	}
 	lines = append(lines,
 		"  "+lipgloss.NewStyle().Foreground(catOverlay1).Render(fmt.Sprintf("%d–%d of %d selected", start+1, end, len(rows))),
-		"  "+lipgloss.NewStyle().Foreground(catOverlay1).Render("↑/↓ inspect · Enter apply · Esc edit · Ctrl+C cancel"),
+		"  "+lipgloss.NewStyle().Foreground(catOverlay1).Render(controls),
 	)
 	for i, line := range lines {
 		lines[i] = clipWidth(line, width, "…")
@@ -1359,8 +1459,8 @@ func SelectPackages(ctx context.Context, opts PackageOptions, in io.Reader, out 
 	m.ctx = ctx
 	program := tea.NewProgram(m, tea.WithContext(ctx), tea.WithInput(in), tea.WithOutput(out))
 	final, err := program.Run()
-	// End every queued/in-flight search, then wait for the native runner to
-	// return before presenting any selection to the mutation caller.
+	// End queued/in-flight searches and removal previews, then wait for the
+	// native runner before presenting any selection to the mutation caller.
 	cancel()
 	m.searchLock.Lock()
 	m.searchLock.Unlock()

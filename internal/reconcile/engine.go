@@ -76,12 +76,13 @@ type Request struct {
 	TemporaryEntries []manifest.Entry
 }
 type Result struct {
-	Plan            plan.Plan      `json:"plan"`
-	Snapshot        model.Snapshot `json:"snapshot"`
-	Operation       string         `json:"operation,omitempty"`
-	ManifestChanged bool           `json:"manifest_changed,omitempty"`
-	Installed       []model.ID     `json:"installed,omitempty"`
-	Removed         []model.ID     `json:"removed,omitempty"`
+	Plan              plan.Plan      `json:"plan"`
+	Snapshot          model.Snapshot `json:"snapshot"`
+	Operation         string         `json:"operation,omitempty"`
+	ManifestChanged   bool           `json:"manifest_changed,omitempty"`
+	Installed         []model.ID     `json:"installed,omitempty"`
+	Removed           []model.ID     `json:"removed,omitempty"`
+	RequestedRetained []plan.Action  `json:"requested_retained,omitempty"`
 }
 
 func (e Engine) Scope() state.Scope {
@@ -478,7 +479,19 @@ func (e Engine) Preview(ctx context.Context, req Request) (Result, error) {
 	other.Leases = e.activeLeases(ctx, other.Leases)
 	d = sharedProtection(d, other)
 	_, _, _, _, p, err := e.prepare(ctx, s, d, req)
-	return Result{Plan: p, Snapshot: s}, err
+	return Result{Plan: p, Snapshot: s, RequestedRetained: requestedRetained(p, req.Remove)}, err
+}
+
+// requestedRetained surfaces the subset of the retention plan the user
+// explicitly asked to remove. The rest of the installed closure can be large.
+func requestedRetained(p plan.Plan, requested []model.ID) []plan.Action {
+	var retained []plan.Action
+	for _, action := range p.Retained {
+		if contains(requested, action.ID) {
+			retained = append(retained, action)
+		}
+	}
+	return retained
 }
 
 func (e Engine) Run(ctx context.Context, req Request) (result Result, err error) {
@@ -536,6 +549,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	}
 	result.Plan = p
 	result.Snapshot = s
+	result.RequestedRetained = requestedRetained(p, req.Remove)
 	if (len(p.Install) > 0 || len(p.Remove) > 0) && !s.Verified {
 		return result, errors.New("native inventory must be independently verified before package changes")
 	}
@@ -954,6 +968,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	}
 	result.Plan = p
 	result.Snapshot = s
+	result.RequestedRetained = requestedRetained(p, req.Remove)
 	if len(p.Blocked) > 0 {
 		return result, fmt.Errorf("%d removals blocked by verification or dependency protection", len(p.Blocked))
 	}

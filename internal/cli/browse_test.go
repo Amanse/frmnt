@@ -541,3 +541,55 @@ func TestCaskMetadataKeepsCanonicalIdentityAcrossTaps(t *testing.T) {
 		}
 	}
 }
+
+func TestUninstallExplainsRequestedDependenciesKeptInstalled(t *testing.T) {
+	stow := model.ID{Kind: model.Formula, Name: "stow"}
+	deno := model.ID{Kind: model.Formula, Name: "deno"}
+	zstd := model.ID{Kind: model.Formula, Name: "zstd"}
+	ytdlp := model.ID{Kind: model.Formula, Name: "yt-dlp"}
+	cfg, engine, backend, out := browseEngineFixture(t, "brew 'stow'\nbrew 'yt-dlp'\n", []model.ID{stow, deno, zstd, ytdlp})
+	for i := range backend.snapshot.Packages {
+		pkg := &backend.snapshot.Packages[i]
+		switch pkg.ID {
+		case ytdlp:
+			pkg.Dependencies = []model.ID{deno}
+		case deno:
+			pkg.Dependencies = []model.ID{zstd}
+		}
+	}
+	selection := tui.PackageSelection{Remove: []model.ID{stow, deno, zstd}}
+	a := App{Out: out, Err: out}
+	ctx := context.Background()
+	if code := a.applyPackageSelection(ctx, cfg, engine, options{DryRun: true}, selection); code != 0 {
+		t.Fatalf("preview code=%d output=%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), "Would keep 2 requested packages installed") || !strings.Contains(out.String(), "deno — required by yt-dlp") || !strings.Contains(out.String(), "zstd — required by deno") {
+		t.Fatalf("preview hid retained selections: %s", out.String())
+	}
+	if len(backend.calls) != 0 {
+		t.Fatalf("preview mutated packages: %v", backend.calls)
+	}
+	out.Reset()
+	if code := a.applyPackageSelection(ctx, cfg, engine, options{}, selection); code != 0 {
+		t.Fatalf("apply code=%d output=%s", code, out.String())
+	}
+	if len(backend.calls) != 1 || backend.calls[0] != "remove stow" {
+		t.Fatalf("removed a required dependency: %v", backend.calls)
+	}
+	for _, expected := range []string{"Removed 1 package", "Kept 2 requested packages installed", "deno — required by yt-dlp", "zstd — required by deno"} {
+		if !strings.Contains(out.String(), expected) {
+			t.Fatalf("missing %q in result: %s", expected, out.String())
+		}
+	}
+	content, err := os.ReadFile(cfg.Paths.Brewfile)
+	if err != nil || string(content) != "brew 'yt-dlp'\n" {
+		t.Fatalf("unexpected declarations %q err=%v", content, err)
+	}
+	out.Reset()
+	if code := a.dispatch(ctx, cfg, engine, options{Command: "uninstall", Args: []string{"deno", "zstd"}, DryRun: true, JSON: true}); code != 0 {
+		t.Fatalf("CLI preview code=%d output=%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), `"requested_retained"`) {
+		t.Fatalf("structured output lacks explicit retention: %s", out.String())
+	}
+}

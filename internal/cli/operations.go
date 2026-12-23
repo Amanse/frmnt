@@ -358,6 +358,17 @@ func (a App) renderResult(o options, cfg config.Config, r reconcile.Result) int 
 		}
 		fmt.Fprintln(a.Out, st.dim("Operation "+r.Operation))
 	}
+	if len(r.RequestedRetained) > 0 {
+		verb := "Kept"
+		if o.DryRun || r.Operation == "" {
+			verb = "Would keep"
+		}
+		fmt.Fprintln(a.Out, st.warning(verb+" "+plural(len(r.RequestedRetained), "requested package", "requested packages")+" installed"))
+		for _, action := range r.RequestedRetained {
+			fmt.Fprintf(a.Out, "  %s %s %s %s %s\n", st.warning("·"), st.kind(action.ID.Kind), st.bold(action.ID.Name), st.dim("—"), st.dim(action.Reason))
+		}
+		fmt.Fprintln(a.Out)
+	}
 	manifest := cfg.Paths.Brewfile
 	if o.File != "" {
 		manifest = o.File

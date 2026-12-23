@@ -80,6 +80,22 @@ func (a App) browse(ctx context.Context, cfg config.Config, e reconcile.Engine, 
 		Describe: func(describeCtx context.Context, id model.ID) (tui.PackageDetail, error) {
 			return a.describePackage(describeCtx, cfg, id)
 		},
+		PreviewRemovals: func(previewCtx context.Context, ids []model.ID) (map[model.ID]string, error) {
+			result, err := e.Preview(previewCtx, reconcile.Request{Kind: "uninstall", File: o.File, Remove: ids})
+			if err != nil {
+				return nil, err
+			}
+			reasons := make(map[model.ID]string)
+			for _, action := range result.RequestedRetained {
+				reasons[action.ID] = "Keep: " + action.Reason
+			}
+			for _, action := range result.Plan.Blocked {
+				if containsID(ids, action.ID) {
+					reasons[action.ID] = "Blocked: " + action.Reason
+				}
+			}
+			return reasons, nil
+		},
 	}
 	if !snapshot.Verified {
 		opts.Notice = "Install/remove mutations will be blocked until inventory verification succeeds."
