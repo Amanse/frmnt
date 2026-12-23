@@ -185,12 +185,12 @@ frmnt self uninstall
 
 Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager.
 
-For a manual or offline bootstrap, obtain a trusted copy of `install.sh` from the repository and download `frmnt_0.2.3_darwin_arm64.tar.gz`, `release-manifest.json`, and `release-manifest.sig` from the release into the same directory. Verify the signed release before extracting the executable.
+For a manual or offline bootstrap, obtain a trusted copy of `install.sh` from the repository and download `frmnt_0.2.4_darwin_arm64.tar.gz`, `release-manifest.json`, and `release-manifest.sig` from the release into the same directory. Verify the signed release before extracting the executable.
 
 ```sh
-FRMNT_VERSION=v0.2.3 sh ./install.sh --verify-only "$PWD"
-tar -xzf frmnt_0.2.3_darwin_arm64.tar.gz
-./frmnt self install --from "$PWD/frmnt_0.2.3_darwin_arm64.tar.gz" --yes
+FRMNT_VERSION=v0.2.4 sh ./install.sh --verify-only "$PWD"
+tar -xzf frmnt_0.2.4_darwin_arm64.tar.gz
+./frmnt self install --from "$PWD/frmnt_0.2.4_darwin_arm64.tar.gz" --yes
 eval "$("$PWD/frmnt" env)"
 ```
 
