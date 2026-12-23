@@ -35,7 +35,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 40
     outputs:
       artifact_id: ${{ steps.artifact.outputs.artifact-id }}
@@ -83,7 +83,7 @@ jobs:
 
   publish:
     needs: build
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     # Provision this environment on the official repository before use.
     environment: signed-release
