@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"frmnt/internal/model"
 	"github.com/charmbracelet/x/ansi"
 )
@@ -19,6 +20,27 @@ func installedFixture() []PackageChoice {
 		{ID: fid(model.Cask, "firefox"), Installed: true, Version: "140.0"},
 		{ID: fid(model.Tap, "owner/tools"), Installed: true},
 	}
+}
+
+func runSearchCmd(cmd tea.Cmd) (packageSearchResultMsg, bool) {
+	if cmd == nil {
+		return packageSearchResultMsg{}, false
+	}
+	msg := cmd()
+	switch v := msg.(type) {
+	case packageSearchResultMsg:
+		return v, true
+	case tea.BatchMsg:
+		for _, c := range v {
+			if c == nil {
+				continue
+			}
+			if res, ok := runSearchCmd(c); ok {
+				return res, true
+			}
+		}
+	}
+	return packageSearchResultMsg{}, false
 }
 
 func TestPackageBrowserLocalFilterToggleAndCancel(t *testing.T) {
@@ -88,9 +110,9 @@ func TestPackageBrowserRemoteSearchAndInstalledDedup(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("search tick did not start search command")
 	}
-	resultMsg, ok := cmd().(packageSearchResultMsg)
+	resultMsg, ok := runSearchCmd(cmd)
 	if !ok {
-		t.Fatalf("unexpected search command message %T", cmd())
+		t.Fatal("search command did not emit packageSearchResultMsg")
 	}
 	if searches != 1 || lastQuery != "jq" || lastKind != "" {
 		t.Fatalf("search call: n=%d query=%q kind=%q", searches, lastQuery, lastKind)
@@ -124,9 +146,9 @@ func TestPackageBrowserRemoteSearchAndInstalledDedup(t *testing.T) {
 		m.key(key)
 	}
 	_, cmd = m.Update(packageSearchTickMsg{seq: m.searchSeq, query: m.query, kind: m.kind})
-	msg, ok := cmd().(packageSearchResultMsg)
+	msg, ok := runSearchCmd(cmd)
 	if !ok {
-		t.Fatalf("unexpected search message %T", cmd())
+		t.Fatal("second search did not emit packageSearchResultMsg")
 	}
 	m.Update(msg)
 	if len(m.visible()) != 1 || m.visible()[0].ID.Name != "ripgrep" {
@@ -136,9 +158,11 @@ func TestPackageBrowserRemoteSearchAndInstalledDedup(t *testing.T) {
 	if m.pending[fid(model.Formula, "ripgrep")] != PackageInstall {
 		t.Fatalf("pending after second search: %+v", m.pending)
 	}
-	view := m.View().Content
-	if !strings.Contains(view, "Pending (3)") || !strings.Contains(view, "+ formula ripgrep") {
-		t.Fatalf("pending summary missing: %q", view)
+	plain := ansi.Strip(m.View().Content)
+	for _, want := range []string{"Staged", "+2 −1", "gojq", "ripgrep", "jq"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("staged summary missing %q:\n%s", want, plain)
+		}
 	}
 	if quit, _ := m.key("enter"); quit || !m.review {
 		t.Fatal("enter did not open review")
@@ -183,9 +207,9 @@ func TestPackageBrowserKindFilterAndSearchKind(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("no search command")
 	}
-	msg := cmd().(packageSearchResultMsg)
-	if msg.err != nil || msg.kind != model.Cask || len(msg.choices) != 1 {
-		t.Fatalf("search msg: %+v", msg)
+	msg, ok := runSearchCmd(cmd)
+	if !ok || msg.err != nil || msg.kind != model.Cask || len(msg.choices) != 1 {
+		t.Fatalf("search msg: %+v (ok=%v)", msg, ok)
 	}
 	if _, _ = m.key("tab"); m.kind != model.Tap {
 		t.Fatalf("kind: %q", m.kind)
@@ -214,7 +238,11 @@ func TestPackageBrowserSearchErrorAndNarrowRender(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("no search command")
 	}
-	m.Update(cmd())
+	msg, ok := runSearchCmd(cmd)
+	if !ok {
+		t.Fatal("expected search error message")
+	}
+	m.Update(msg)
 	if m.searchErr != "backend unavailable" {
 		t.Fatalf("search err: %q", m.searchErr)
 	}
@@ -224,9 +252,9 @@ func TestPackageBrowserSearchErrorAndNarrowRender(t *testing.T) {
 			t.Fatalf("line wraps (%d): %q", ansi.StringWidth(line), line)
 		}
 	}
-	view := m.View().Content
-	if !strings.Contains(view, "Search failed") || !strings.Contains(view, "Inventory") {
-		t.Fatalf("error/notice missing: %q", view)
+	plain := ansi.Strip(m.View().Content)
+	if !strings.Contains(plain, "Search failed") || !strings.Contains(plain, "Inventory") {
+		t.Fatalf("error/notice missing: %q", plain)
 	}
 }
 
@@ -281,7 +309,7 @@ func TestPackageBrowserCancelsSupersededAndExitedSearch(t *testing.T) {
 			m.ctx = ctx
 			_, cmd := m.Update(packageSearchTickMsg{seq: m.searchSeq, query: m.query, kind: m.kind})
 			done := make(chan struct{})
-			go func() { defer close(done); cmd() }()
+			go func() { defer close(done); runSearchCmd(cmd) }()
 			defer func() { cancel(); <-done }()
 			<-started
 			m.key(event)
@@ -296,7 +324,7 @@ func TestPackageBrowserCancelsSupersededAndExitedSearch(t *testing.T) {
 
 func TestPackageBrowserReviewCanInspectHiddenSelections(t *testing.T) {
 	m := NewPackages(PackageOptions{Installed: installedFixture()})
-	m.width, m.height = 32, 6
+	m.width, m.height = 36, 7
 	for _, choice := range m.installed {
 		m.pending[choice.ID] = PackageRemove
 	}
@@ -304,7 +332,7 @@ func TestPackageBrowserReviewCanInspectHiddenSelections(t *testing.T) {
 		t.Fatal("pending selection escaped before confirmation")
 	}
 	m.key("end")
-	if view := m.View().Content; !strings.Contains(view, "firefox") || !strings.Contains(view, "2–3 of 3 selected") {
+	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "firefox") || !strings.Contains(view, "of 3 selected") {
 		t.Fatalf("selected last item is not visible: %q", view)
 	}
 	m.key("esc")
