@@ -25,11 +25,11 @@ The environment should contain only the signing secret. A separate environment a
 
 1. Update `internal/cli/cli.go` so `frmnt version` reports the intended release version. Review and commit the source and workflows on main.
 2. Create and push the intended annotated version tag at that exact main commit. The workflow uses an existing tag and fails if its reference changes, including an annotated tag resolving to a different commit.
-3. Select a signed sequence greater than every signed historical release and draft. The next sequence after v0.2.2 is 4, provided no later sequence has been signed. Dispatch the release workflow from main with these inputs. For example, after preparing v0.2.3:
+3. Select a signed sequence greater than every signed historical release and draft. The next sequence after v0.2.3 is 5, provided no later sequence has been signed. Dispatch the release workflow from main with these inputs. For example, after preparing v0.2.4:
 
    ```sh
    gh workflow run release.yml --repo Amanse/frmnt --ref main \
-     -f tag=v0.2.3 -f sequence=4
+     -f tag=v0.2.4 -f sequence=5
    ```
 
 4. Review the run and any environment approval. The pipeline creates or recovers a draft, confirms the actual repository/release/archive IDs and remote archive digest, and verifies signed historical manifests before signing. It independently verifies the signed bundle using `install.sh --verify-only` and uses temporary stores to test installation, upgrade from the previous public signed release, rollback, reinstall, purge and replay rejection. Only after all checks pass does it upload proofs, verify all four remote assets and publish the draft as latest.
@@ -78,9 +78,9 @@ Create a draft GitHub release for the version tag and upload the archive. Obtain
 ```sh
 go run ./cmd/frmnt-release-sign sign \
   --key /absolute/private/path/frmnt-release-seed \
-  --archive staging/frmnt_0.2.2_darwin_arm64.tar.gz \
+  --archive staging/frmnt_0.2.3_darwin_arm64.tar.gz \
   --repo-id "$FRMNT_REPO_ID" --release-id "$FRMNT_RELEASE_ID" \
-  --asset-id "$FRMNT_ASSET_ID" --tag v0.2.2 --sequence 3 \
+  --asset-id "$FRMNT_ASSET_ID" --tag v0.2.3 --sequence 4 \
   --min-os 14.0 --output staging
 ```
 
@@ -101,9 +101,9 @@ Run fixture tests and a disposable macOS smoke test with the exact public key be
 After downloading the release and its proof files, use a trusted copy of `install.sh` to independently verify the signature and exact archive digest before extraction. Keep the archive and proof files together for offline install. The installer needs OpenSSL 3 or newer, or Apple CryptoKit through existing Command Line Tools/Xcode.
 
 ```sh
-FRMNT_VERSION=v0.2.2 sh ./install.sh --verify-only "$PWD"
-tar -xzf frmnt_0.2.2_darwin_arm64.tar.gz
-./frmnt self install --from "$PWD/frmnt_0.2.2_darwin_arm64.tar.gz" --yes
+FRMNT_VERSION=v0.2.3 sh ./install.sh --verify-only "$PWD"
+tar -xzf frmnt_0.2.3_darwin_arm64.tar.gz
+./frmnt self install --from "$PWD/frmnt_0.2.3_darwin_arm64.tar.gz" --yes
 ./frmnt env
 ```
 
