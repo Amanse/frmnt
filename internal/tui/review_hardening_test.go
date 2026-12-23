@@ -109,8 +109,8 @@ func TestDriftMediumReasonPreservesFocusScrollbarAndHitboxes(t *testing.T) {
 	// Every rendered row hitbox must visually contain that row's package name.
 	for _, hit := range render.rows {
 		line := ansi.Strip(render.lines[hit.yStart])
-		if !strings.Contains(line, hit.id.Name) {
-			t.Fatalf("row hitbox at y=%d expected %q, line was %q", hit.yStart, hit.id.Name, line)
+		if !strings.Contains(line, hit.choice.id.Name) {
+			t.Fatalf("row hitbox at y=%d expected %q, line was %q", hit.yStart, hit.choice.id.Name, line)
 		}
 	}
 }

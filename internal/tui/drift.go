@@ -38,7 +38,11 @@ const (
 )
 
 type driftModeClickMsg struct{ m mode }
-type driftRowClickMsg struct{ id model.ID }
+type driftRowClickMsg struct {
+	id       model.ID
+	action   mode
+	selected mode
+}
 
 type Model struct {
 	choices                    []Choice
@@ -105,7 +109,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mode = msg.m
 		}
 	case driftRowClickMsg:
-		if !m.done {
+		if !m.done && m.mode == msg.action && m.selection[msg.id] == msg.selected {
 			for i, idx := range m.filtered() {
 				if m.choices[idx].ID == msg.id {
 					m.cursor = i
@@ -302,7 +306,7 @@ type driftModeHit struct {
 }
 
 type driftRowHit struct {
-	id           model.ID
+	choice       driftRowClickMsg
 	xStart, xEnd int
 	yStart, yEnd int
 }
@@ -332,8 +336,8 @@ func (r driftRender) onMouse(msg tea.MouseMsg) tea.Cmd {
 	}
 	for _, h := range r.rows {
 		if click.Y >= h.yStart && click.Y < h.yEnd && click.X >= h.xStart && click.X < h.xEnd {
-			id := h.id
-			return func() tea.Msg { return driftRowClickMsg{id: id} }
+			choice := h.choice
+			return func() tea.Msg { return choice }
 		}
 	}
 	return nil
@@ -583,7 +587,11 @@ func (m *Model) renderDrift() driftRender {
 				listBody = append(listBody, padRight(row, listContentW)+" "+rail[i-start])
 				rowY := listStartY + (i - start)
 				render.rows = append(render.rows, driftRowHit{
-					id:     c.ID,
+					choice: driftRowClickMsg{
+						id:       c.ID,
+						action:   m.mode,
+						selected: m.selection[c.ID],
+					},
 					xStart: 1,
 					xEnd:   max(leftW-4, 2),
 					yStart: rowY,
@@ -660,7 +668,11 @@ func (m *Model) renderDrift() driftRender {
 					rowY := len(lines)
 					lines = append(lines, m.renderDriftRow(c, i == m.cursor, width))
 					render.rows = append(render.rows, driftRowHit{
-						id:     c.ID,
+						choice: driftRowClickMsg{
+							id:       c.ID,
+							action:   m.mode,
+							selected: m.selection[c.ID],
+						},
 						xStart: 0,
 						xEnd:   width,
 						yStart: rowY,

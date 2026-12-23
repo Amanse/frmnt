@@ -87,6 +87,61 @@ func TestDriftThemedViewAndMouseModeSwitch(t *testing.T) {
 	}
 }
 
+func TestDriftStaleClickCannotRemoveOnModeSwitchOrCancelOnDoubleClick(t *testing.T) {
+	a := model.ID{Kind: model.Formula, Name: "ripgrep"}
+	m := New([]Choice{{ID: a, CanAdopt: true, CanRemove: true, Reason: "unmanaged root"}})
+	m.width, m.height = 104, 24
+
+	// Capture frame while in Import (adopt) mode.
+	adoptView := m.View()
+	render := m.renderDrift()
+	click := tea.MouseClickMsg{X: render.rows[0].xStart + 2, Y: render.rows[0].yStart, Button: tea.MouseLeft}
+	staleImportClick := adoptView.OnMouse(click)
+	if staleImportClick == nil {
+		t.Fatal("adopt row click did not resolve")
+	}
+
+	// P1: Action mode switches to Remove before the Import click is processed.
+	// The stale Import click must NOT stage an unintended uninstall.
+	m.key("tab")
+	if m.mode != remove {
+		t.Fatalf("expected remove mode, got %v", m.mode)
+	}
+	m.Update(staleImportClick())
+	if got := m.selection[a]; got != 0 {
+		t.Fatalf("stale Import click mutated selection in Remove mode: got %v, want unselected", got)
+	}
+
+	// P2: Switch back to Import mode and process two clicks against the same
+	// rendered view. The first stages adopt; the second must NOT cancel it.
+	m.key("tab")
+	adoptView = m.View()
+	first := adoptView.OnMouse(click)
+	second := adoptView.OnMouse(click)
+	if first == nil || second == nil {
+		t.Fatal("clicks from same frame did not resolve")
+	}
+	m.Update(first())
+	if m.selection[a] != adopt {
+		t.Fatalf("first click did not stage adopt: %+v", m.selection)
+	}
+	m.Update(second())
+	if m.selection[a] != adopt {
+		t.Fatalf("second click from same rendered view cancelled staged selection: %+v", m.selection)
+	}
+
+	// A fresh rendered view after staging CAN explicitly unstage the item.
+	freshView := m.View()
+	unstage := freshView.OnMouse(click)
+	if unstage == nil {
+		t.Fatal("fresh unstage click did not resolve")
+	}
+	m.Update(unstage())
+	if m.selection[a] != 0 {
+		t.Fatalf("fresh click did not unstage selection: %+v", m.selection)
+	}
+}
+
 func TestNarrowTerminal(t *testing.T) {
 	m := New([]Choice{{ID: model.ID{Kind: model.Formula, Name: "example/long-tap/very-long-package-name"}, CanAdopt: true, Reason: "a long reason"}})
 	for _, sz := range [][2]int{{110, 26}, {80, 22}, {24, 10}} {
