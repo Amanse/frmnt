@@ -269,7 +269,7 @@ func TestBottleFailureAndNativeFailureNoFallback(t *testing.T) {
 		return "", nil
 	}
 	err := a.Install(context.Background(), id(model.Formula, "thing"), Options{})
-	if err == nil || !strings.Contains(err.Error(), "allow source") {
+	if err == nil || !strings.Contains(err.Error(), "--allow-source") || !strings.Contains(err.Error(), "requires bottle evidence") {
 		t.Fatalf("%v", err)
 	}
 	for _, c := range f.calls {
@@ -370,7 +370,7 @@ func TestBrewVerifiedItemAndPartialGrant(t *testing.T) {
 		return "", nil
 	}
 	err := a.Install(ctx, id(model.Formula, "owner/tools/thing"), Options{Trusted: true})
-	if err == nil || !strings.Contains(err.Error(), "trust may already have been granted") {
+	if err == nil || !strings.Contains(err.Error(), "trust already granted") {
 		t.Fatalf("missing partial trust warning: %v", err)
 	}
 	args(t, f, 0, "tap")

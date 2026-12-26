@@ -184,7 +184,7 @@ func (a Adapter) Install(ctx context.Context, id model.ID, o Options) (err error
 		}
 		defer func() {
 			if granted && err != nil {
-				err = fmt.Errorf("item trust may already have been granted for %q: %w", id.Name, err)
+				err = fmt.Errorf("%w (Homebrew trust already granted)", err)
 			}
 		}()
 	}
@@ -473,7 +473,7 @@ type bottleInfo struct {
 // observation. The requested formula is additionally passed --force-bottle.
 func (a Adapter) bottles(ctx context.Context, name string) error {
 	fail := func(err error) error {
-		return fmt.Errorf("compatible bottles could not be verified for %q; pass --allow-source to explicitly allow source builds, or update frmnt if this macOS version is newer than its bottle map: %w", name, err)
+		return fmt.Errorf("cannot verify Homebrew bottles for %q: %w; use --allow-source to skip bottle verification", name, err)
 	}
 	result, err := a.Runner.Run(ctx, model.Command{Executable: "/usr/bin/sw_vers", Args: []string{"-productVersion"}})
 	if err != nil {
@@ -496,7 +496,7 @@ func (a Adapter) bottles(ctx context.Context, name string) error {
 		}
 	}
 	if !known {
-		return fail(fmt.Errorf("frmnt does not recognize macOS %q yet (update frmnt; supported bottle tags end at arm64_golden_gate)", version))
+		return fail(fmt.Errorf("macOS %s is not in frmnt's bottle map; update frmnt", version))
 	}
 	deps, err := a.run(ctx, "deps", "--formula", "--full-name", name)
 	if err != nil {
@@ -555,7 +555,11 @@ func (a Adapter) bottles(ctx context.Context, name string) error {
 			}
 		}
 		if !compatible {
-			return fail(fmt.Errorf("no compatible arm64 bottle evidence for %q", n))
+			subject := fmt.Sprintf("%q", n)
+			if n != name {
+				subject = fmt.Sprintf("dependency %q of %q", n, name)
+			}
+			return fmt.Errorf("no compatible arm64 bottle for %s on macOS %s; frmnt requires bottle evidence by default, so use --allow-source to allow a source build or prebuilt formula archive", subject, version)
 		}
 	}
 	return nil
