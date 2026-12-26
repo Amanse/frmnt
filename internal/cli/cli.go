@@ -23,7 +23,7 @@ import (
 	"frmnt/internal/verify"
 )
 
-var Version = "0.2.5"
+var Version = "0.2.6"
 
 type App struct {
 	Runner      model.Runner
