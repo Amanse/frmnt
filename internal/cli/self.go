@@ -799,8 +799,14 @@ func parseGitOriginURL(configText string) (string, error) {
 		}
 		keyLower := strings.ToLower(strings.TrimSpace(k))
 		switch keyLower {
-		case "insteadof", "pushinsteadof", "pushurl", "hookspath", "sshcommand", "gitproxy", "fsmonitor", "worktreeconfig":
+		case "insteadof", "pushinsteadof", "pushurl", "hookspath", "sshcommand", "gitproxy", "worktreeconfig":
 			return "", fmt.Errorf("unsupported git config key %s", keyLower)
+		case "fsmonitor":
+			// Homebrew's `brew tap` writes `core.fsmonitor = false` to disable
+			// fsmonitor hooks; allow only an explicit `false` under [core].
+			if section != "core" || !strings.EqualFold(strings.TrimSpace(v), "false") {
+				return "", fmt.Errorf("unsupported git config key %s", keyLower)
+			}
 		}
 		if section == "remote" && subsection == "origin" && keyLower == "url" {
 			if origin != "" {
@@ -838,8 +844,12 @@ func verifyGitConfigEntries(cfgPath, expectedOrigin string) error {
 			}
 		}
 		switch lowerKey {
-		case "remote.origin.pushurl", "core.hookspath", "core.sshcommand", "core.gitproxy", "core.fsmonitor":
+		case "remote.origin.pushurl", "core.hookspath", "core.sshcommand", "core.gitproxy":
 			return fmt.Errorf("forbidden git config entry %q", key)
+		case "core.fsmonitor":
+			if !hasVal || !strings.EqualFold(strings.TrimSpace(val), "false") {
+				return fmt.Errorf("forbidden git config entry %q", key)
+			}
 		case "remote.origin.url":
 			if !hasVal {
 				return errors.New("remote.origin.url missing value")

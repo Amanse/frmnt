@@ -981,6 +981,31 @@ fi
 		}
 	})
 
+	t.Run("core.fsmonitor=false written by Homebrew is allowed while enabled fsmonitor is rejected", func(t *testing.T) {
+		fx := newSelfTapFixture(t, model.Homebrew, "frmnt")
+		fx.tapped = true
+		fx.trusted = true
+		fx.versions = []string{"0.2.5"}
+		fx.tapConfigExtra = "[core]\n\tfsmonitor = false\n\tautocrlf = false\n"
+		fx.syncFilesystem(t)
+
+		var out, errOut bytes.Buffer
+		app := App{Runner: fx, In: strings.NewReader(""), Out: &out, Err: &errOut}
+		if code := app.Run(context.Background(), []string{"--config", fx.configPath, "self", "install", "--dry-run", "--json"}); code != 0 {
+			t.Fatalf("core.fsmonitor=false should be accepted, got code=%d out=%s err=%s", code, out.String(), errOut.String())
+		}
+
+		for _, badVal := range []string{"true", "/tmp/evil-fsmonitor"} {
+			fx.tapConfigExtra = "[core]\n\tfsmonitor = " + badVal + "\n"
+			fx.syncFilesystem(t)
+			out.Reset()
+			errOut.Reset()
+			if code := app.Run(context.Background(), []string{"--config", fx.configPath, "self", "upgrade"}); code == 0 {
+				t.Fatalf("core.fsmonitor=%s was accepted! stdout=%s", badVal, out.String())
+			}
+		}
+	})
+
 	t.Run("symlink/.. in HOMEBREW_GIT_PATH and HOMEBREW_PATH follows kernel resolution", func(t *testing.T) {
 		fx := newSelfTapFixture(t, model.Homebrew, "frmnt")
 		fx.syncFilesystem(t)
