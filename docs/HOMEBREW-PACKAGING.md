@@ -2,17 +2,18 @@
 
 ## Current status
 
-The first-party binary formula candidate for `Amanse/homebrew-frmnt` is at [`packaging/homebrew/Formula/frmnt.rb`](../packaging/homebrew/Formula/frmnt.rb). It pins the public, signed v0.2.2 release for Apple Silicon macOS 14.0 and newer. The source license is MIT. The public tap repository and automation credentials still require deployment, and the disposable Homebrew runner has yet to execute the first live formula validation.
+The first-party tap is live at [Amanse/homebrew-frmnt](https://github.com/Amanse/homebrew-frmnt). Its formula currently pins the public, signed v0.2.5 release for Apple Silicon macOS 14.0 and newer. The source license is MIT.
 
 | Release | Signed sequence | GitHub release ID | Archive asset ID |
 |---|---:|---:|---:|
-| v0.2.2 | 3 | 493351007 | 923310980 |
+| v0.2.5 (live tap) | 6 | 495202824 | 930335699 |
+| v0.2.2 (tap seed fixture) | 3 | 493351007 | 923310980 |
 
-The seed formula records the verified archive SHA-256 `aca320fb95f3145d6b30830a1e4804750b00edb2622a0d325b2a6f3ea489878c` and downloads the exact release tag. Homebrew validates the archive against this checksum before installation. The tap updater independently verifies the official Ed25519 release proof before deriving that checksum.
+The live formula records the verified archive SHA-256 `a8fbaabaac622e2165d04ed95e4b4d150c88a839e2e7c0b7c0e42dcd4765446b` and downloads the exact release tag. The checked-in seed at [`packaging/homebrew/Formula/frmnt.rb`](../packaging/homebrew/Formula/frmnt.rb) remains the initial v0.2.2 fixture (`aca320fb95f3145d6b30830a1e4804750b00edb2622a0d325b2a6f3ea489878c`) used by tests. Homebrew validates the archive against the formula checksum before installation. The tap updater independently verifies the official Ed25519 release proof before deriving that checksum.
 
 ## First-party tap
 
-Once published, installation is through the fully qualified formula name.
+Installation is through the fully qualified formula name.
 
 ```sh
 brew tap Amanse/frmnt
@@ -29,9 +30,11 @@ brew "Amanse/frmnt/frmnt"
 
 The formula installs the `frmnt` executable in Homebrew's normal keg layout and includes license documentation when present in the archive. It has no post-install action. Homebrew owns upgrades and removal of that executable through `brew upgrade Amanse/frmnt/frmnt` and `brew uninstall Amanse/frmnt/frmnt`. The frmnt-managed release store remains a separate explicit installation with its own verified updater and PATH setup. Choose the lifecycle you intend to use.
 
-## Stage the tap repository
+## Tap repository
 
-From the root of the frmnt checkout, create an empty staging directory and populate it with the reviewed formula, the MIT license, and the supplied tap files.
+The tap repository at [Amanse/homebrew-frmnt](https://github.com/Amanse/homebrew-frmnt) contains `Formula/frmnt.rb`, the MIT `LICENSE`, the end-user `README.md`, and `.github/workflows/validate.yml`. The formula is updated by pull requests after validation.
+
+The initial seed can be reproduced from the root of the frmnt checkout by creating an empty staging directory and populating it with the reviewed formula, license, and supplied tap files:
 
 ```sh
 tap_stage=$(mktemp -d)
@@ -43,7 +46,7 @@ ruby -c "$tap_stage/Formula/frmnt.rb"
 printf '%s\n' "$tap_stage"
 ```
 
-This staging operation requires no package installation or tap registration. When the distribution is approved, use the staged files as the initial `main` commit of `Amanse/homebrew-frmnt`. The tap workflow can then be dispatched on `main` to validate the first formula. It validates pull requests targeting `main` as well. Require the **Validate frmnt formula** check for changes to the tap formula when branch protection is configured.
+This staging operation requires no package installation or tap registration. The tap workflow validates pull requests targeting `main` and can be dispatched manually on `main`.
 
 ## Generate formula updates
 
@@ -81,9 +84,11 @@ GitHub Actions events created by a workflow's repository token do not normally t
 
 ## Validation scope and follow-up
 
-The seed formula matches the official signed v0.2.2 proof. The updater has offline fixtures for forged signatures, wrong repository/release/asset identity, draft or prerelease metadata, missing or mismatching GitHub digests, corrupted downloads, version/sequence rollback and edited formulae. The actual brew lifecycle validation is staged as a workflow for a disposable Apple Silicon macOS VM. It intentionally refuses to run on the user's development Mac.
+The seed formula matches the official signed v0.2.2 proof. The updater has offline fixtures for forged signatures, wrong repository/release/asset identity, draft or prerelease metadata, missing or mismatching GitHub digests, corrupted downloads, version/sequence rollback and edited formulae. Homebrew lifecycle validation runs on a disposable GitHub-hosted Apple Silicon macOS runner and intentionally refuses to run on the user's development Mac.
 
-The first runner result is needed before claiming full Homebrew distribution validation. The packaged wrapper can then undergo broader disposable native backend tests, including pure Homebrew, pure Malt, both installed, and the dedicated project store. Confirm native-owned frmnt stays protected when reconciliation runs from the formula executable. A conventional source formula and architecture-specific Homebrew bottles are a later step after the binary tap and release workflow are stable.
+The first live distribution run completed on 2026-12-26. Source workflow run `51950350031` verified the signed v0.2.5 release, exercised install/version/audit/upgrade/uninstall/reinstall from v0.2.2 to v0.2.5 with unchanged frmnt package state, and opened tap pull request [#2](https://github.com/Amanse/homebrew-frmnt/pull/2). The tap pull request validation (`51950587219`) and main-branch validation (`51951333496`) also passed, verifying the 0.2.5 lifecycle and unchanged frmnt package state. The pull request was merged into the tap's `main` branch.
+
+The packaged formula can now undergo broader disposable native backend tests, including pure Homebrew, pure Malt, both installed, and the dedicated project store. Confirm native-owned frmnt stays protected when reconciliation runs from the formula executable. A conventional source formula and architecture-specific Homebrew bottles are a later step after the binary tap and release workflow are stable.
 
 References
 

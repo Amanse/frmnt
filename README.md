@@ -25,7 +25,15 @@ go build -trimpath -o bin/frmnt ./cmd/frmnt
 ./bin/frmnt version
 ```
 
-The first-party Homebrew tap is being prepared in [the distribution directory](packaging/homebrew/). See the [Homebrew distribution procedure](docs/HOMEBREW-PACKAGING.md) for setup and validation. For manual signed bootstrap and recovery details, see [Manage frmnt itself](#manage-frmnt-itself).
+Alternatively, install the first-party Homebrew formula. Homebrew manages the `frmnt` executable and its updates:
+
+```sh
+brew tap Amanse/frmnt
+brew install Amanse/frmnt/frmnt
+brew upgrade Amanse/frmnt/frmnt
+```
+
+The [Homebrew distribution procedure](docs/HOMEBREW-PACKAGING.md) documents tap generation, verification and release automation. For manual signed bootstrap and recovery details, see [Manage frmnt itself](#manage-frmnt-itself).
 
 ## What frmnt does
 
