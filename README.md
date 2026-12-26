@@ -215,6 +215,10 @@ Formulae, casks and taps are enabled by default. Optional management of App Stor
 
 The `frmnt` executable works directly after installation. It does not replace Homebrew or Malt's existing shim or edit shell startup files. An optional, separate frmnt-owned shim can be created explicitly with `frmnt shim install --name brew`; `frmnt shim env` prints the PATH opt-in for that directory. A pre-existing shell alias or function still takes precedence. The original Malt shim is preserved.
 
+## Use frmnt from an MCP client
+
+`frmnt mcp` exposes separate project and system tools for search, package details, inventory, and add/remove previews. Package changes require a write-enabled profile and approval of the preview. See the [MCP setup guide](docs/MCP.md).
+
 ## Command reference
 
 | Command | Purpose |

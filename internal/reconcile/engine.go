@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,6 +72,7 @@ type Request struct {
 	Zap                                     bool
 	Clear                                   bool
 	Confirm                                 func(plan.Plan) error
+	Targeted                                *Targeted
 	// TemporaryEntries carries declarative options and prerequisite taps for
 	// temporary project execution without editing the system manifest.
 	TemporaryEntries []manifest.Entry
@@ -282,6 +284,19 @@ func (e Engine) viewPlan(s model.Snapshot, v desiredView, d state.Data, req Requ
 		p.Remove = nil
 		p.Blocked = nil
 	}
+	if req.Targeted != nil {
+		p.Remove = slices.DeleteFunc(p.Remove, func(a plan.Action) bool { return a.ID.Kind != model.Formula && a.ID.Kind != model.Cask })
+		p.Blocked = slices.DeleteFunc(p.Blocked, func(a plan.Action) bool { return a.ID.Kind != model.Formula && a.ID.Kind != model.Cask })
+		if e.Config.Backend == model.Homebrew {
+			p.Remove = slices.DeleteFunc(p.Remove, func(a plan.Action) bool {
+				if strings.Contains(a.ID.Name, "/") {
+					p.Blocked = append(p.Blocked, plan.Action{ID: a.ID, Reason: "Homebrew may revoke item trust during a tap-qualified uninstall. Use the frmnt CLI."})
+					return true
+				}
+				return false
+			})
+		}
+	}
 	if (req.Kind == "uninstall" || req.Kind == "exec-gc") && len(p.Install) > 0 {
 		for _, a := range p.Remove {
 			a.Reason = "desired packages missing; apply before removal"
@@ -352,6 +367,13 @@ func (e Engine) prepare(ctx context.Context, s model.Snapshot, data state.Data, 
 	}
 	if s.Verified {
 		data.Managed = union(data.Managed, closure(s, enabledRoots(initial.ids, e.enabled())))
+	}
+	if req.Targeted != nil && req.Kind == "uninstall" {
+		for _, id := range req.Remove {
+			if _, declared := initial.entries[id]; !declared {
+				return before, after, exists, v, p, errors.New("explicit removal target is not declared in this Brewfile")
+			}
+		}
 	}
 	if req.AdoptAll {
 		var orig plan.Plan
@@ -501,7 +523,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if req.Kind == "" {
 		req.Kind = "apply"
 	}
-	if e.Prepare != nil {
+	if e.Prepare != nil && req.Targeted == nil {
 		if err = e.Prepare(ctx); err != nil {
 			return result, err
 		}
@@ -511,16 +533,50 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		return result, err
 	}
 	defer lock.Close()
+	if req.Targeted != nil {
+		if err := req.Targeted.CheckTarget(ctx); err != nil {
+			return result, err
+		}
+		prior, err := state.OperationReadOnly(ctx, e.StatePath(), e.Scope(), req.Targeted.OperationID)
+		if err != nil {
+			return result, err
+		}
+		if prior.ID != "" {
+			return result, errors.New("reviewed change already has an operation record")
+		}
+		preview, err := e.PreviewChange(ctx, req)
+		if err != nil {
+			return result, err
+		}
+		if err := req.Targeted.CheckPlan(preview); err != nil {
+			return result, err
+		}
+	}
 	db, err := state.Open(e.StatePath())
 	if err != nil {
 		return result, err
 	}
 	defer db.Close()
 	scope := e.Scope()
-	if err = e.pruneStaleLeases(ctx, db, scope); err != nil {
-		return result, err
+	var s model.Snapshot
+	load := func() (state.Data, error) {
+		if req.Targeted != nil {
+			return e.targetedProtection(ctx, req, s, func(scope state.Scope) (state.Data, error) { return db.Load(ctx, scope) })
+		}
+		return e.loadProtection(ctx, db, scope)
 	}
-	data, err := e.loadProtection(ctx, db, scope)
+	if req.Targeted == nil {
+		if err = e.pruneStaleLeases(ctx, db, scope); err != nil {
+			return result, err
+		}
+	}
+	if req.Targeted != nil {
+		s, err = e.Observe(ctx)
+		if err != nil {
+			return result, err
+		}
+	}
+	data, err := load()
 	if err != nil {
 		return result, err
 	}
@@ -536,9 +592,11 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			return result, fmt.Errorf("alternate manifest must be registered as a project for mutation: %s", target)
 		}
 	}
-	s, err := e.Observe(ctx)
-	if err != nil {
-		return result, err
+	if req.Targeted == nil {
+		s, err = e.Observe(ctx)
+		if err != nil {
+			return result, err
+		}
 	}
 	if req.Kind == "uninstall" || req.Kind == "exec-gc" {
 		req.uninstallScope = closure(s, req.Remove)
@@ -588,7 +646,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 	}
 	var promotions []model.ID
-	if req.Kind == "install" && !req.Temporary {
+	if req.Kind == "install" && !req.Temporary && req.Targeted == nil {
 		for _, id := range req.Add {
 			if id.Kind == model.Formula && has(s, id) {
 				if _, wasDeclared := oldView.entries[id]; !wasDeclared {
@@ -647,15 +705,39 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			return result, err
 		}
 	}
+	checkTarget := func() error {
+		if req.Targeted != nil {
+			return req.Targeted.CheckTarget(ctx)
+		}
+		return nil
+	}
+	var reviewedChange Change
+	if req.Targeted != nil {
+		if err := checkTarget(); err != nil {
+			return result, err
+		}
+		change, err := e.describeChange(ctx, req, s, p, before, after)
+		if err != nil {
+			return result, err
+		}
+		if err := req.Targeted.CheckPlan(change); err != nil {
+			return result, err
+		}
+		reviewedChange = change
+	}
 	allowed := map[model.ID]bool{}
 	for _, a := range p.Remove {
 		allowed[a.ID] = true
 	}
 	op := state.Operation{ID: newID(), Kind: req.Kind, Status: "planned", Before: before.Source, After: after.Source, ManifestPath: e.target(req), Started: e.now()}
-	result.Operation = op.ID
+	if req.Targeted != nil {
+		op.ID = req.Targeted.OperationID
+		recordChangeOutcome(&op, result, req)
+	}
 	if err = db.Record(ctx, scope, op); err != nil {
 		return result, err
 	}
+	result.Operation = op.ID
 	defer func() {
 		if err != nil {
 			op.Status = "failed"
@@ -663,6 +745,9 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		} else {
 			op.Status = "complete"
 			op.Message = ""
+		}
+		if req.Targeted != nil {
+			recordChangeOutcome(&op, result, req)
 		}
 		journalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -675,14 +760,24 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		return result, err
 	}
 	if !req.Temporary && !req.Clear && !(req.Kind == "gc" && !exists) && (!exists || !bytes.Equal(before.Source, after.Source)) {
-		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return result, err
+		if req.Targeted == nil {
+			if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				return result, err
+			}
 		}
 		old := before.Source
 		if exists && old == nil {
 			old = []byte{}
 		}
-		if err = manifest.Write(path, old, after.Source); err != nil {
+		if err = checkTarget(); err != nil {
+			return result, err
+		}
+		if req.Targeted != nil {
+			err = manifest.WriteChecked(path, reviewedChange.ManifestPath, reviewedChange.ManifestInfo, reviewedChange.ParentInfo, old, after.Source)
+		} else {
+			err = manifest.Write(path, old, after.Source)
+		}
+		if err != nil {
 			return result, err
 		}
 		result.ManifestChanged = true
@@ -700,10 +795,17 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if err = checkFiles(v); err != nil {
 		return result, err
 	}
-	if err = db.Update(ctx, scope, func(d *state.Data) error { refreshProjects(d, v.projectRoots); return nil }); err != nil {
+	registryScope := scope
+	if req.Targeted != nil && req.Targeted.ProjectRegistry != nil {
+		registryScope = *req.Targeted.ProjectRegistry
+	}
+	if err = db.Update(ctx, registryScope, func(d *state.Data) error { refreshProjects(d, v.projectRoots); return nil }); err != nil {
 		return result, err
 	}
 	op.Status = "manifest_committed"
+	if req.Targeted != nil {
+		recordChangeOutcome(&op, result, req)
+	}
 	if err = db.Record(ctx, scope, op); err != nil {
 		return result, err
 	}
@@ -780,6 +882,15 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 		prev := s
 		progress.Emit(ctx, progress.Event{Action: "Installing", ID: a.ID, Index: i + 1, Total: len(p.Install)})
+		if err = checkTarget(); err != nil {
+			return result, err
+		}
+		if req.Targeted != nil {
+			effect, effectErr := e.installEffect(ctx, req, a.ID)
+			if effectErr != nil || !slices.ContainsFunc(reviewedChange.InstallEffects, func(old installEffect) bool { return reflect.DeepEqual(old, effect) }) {
+				return result, errors.New("installation recipe or dependencies changed after approval")
+			}
+		}
 		if err = e.Mutator.Install(ctx, a.ID, opt); err != nil {
 			return result, fmt.Errorf("install %s: %w", a.ID.Name, err)
 		}
@@ -798,6 +909,12 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 		result.Snapshot = s
 		result.Installed = append(result.Installed, a.ID)
+		if req.Targeted != nil {
+			recordChangeOutcome(&op, result, req)
+			if err = db.Record(ctx, scope, op); err != nil {
+				return result, err
+			}
+		}
 		if action, serviceErr := serviceAction(v.entries[a.ID]); serviceErr != nil {
 			return result, serviceErr
 		} else if action != "" {
@@ -825,7 +942,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 			return result, err
 		}
 	}
-	data, err = e.loadProtection(ctx, db, scope)
+	data, err = load()
 	if err != nil {
 		return result, err
 	}
@@ -856,7 +973,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		if err != nil {
 			return result, err
 		}
-		data, err = e.loadProtection(ctx, db, scope)
+		data, err = load()
 		if err != nil {
 			return result, err
 		}
@@ -901,6 +1018,12 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 				return result, fmt.Errorf("stop service %s: %w", a.ID.Name, err)
 			}
 		}
+		if err = checkTarget(); err != nil {
+			return result, err
+		}
+		if req.Targeted != nil && !reviewedChange.matchesRemoval(s, a.ID) {
+			return result, errors.New("installed package changed after approval")
+		}
 		removedCount++
 		progress.Emit(ctx, progress.Event{Action: "Removing", ID: a.ID, Index: removedCount, Total: removalTotal})
 		if req.Zap && contains(req.Remove, a.ID) {
@@ -933,7 +1056,7 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		if err = db.Update(ctx, scope, func(d *state.Data) error { d.Managed = without(d.Managed, a.ID); return nil }); err != nil {
 			return result, err
 		}
-		data, err = e.loadProtection(ctx, db, scope)
+		data, err = load()
 		if err != nil {
 			return result, err
 		}
@@ -943,6 +1066,12 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 		}
 		result.Snapshot = s
 		result.Removed = append(result.Removed, a.ID)
+		if req.Targeted != nil {
+			recordChangeOutcome(&op, result, req)
+			if err = db.Record(ctx, scope, op); err != nil {
+				return result, err
+			}
+		}
 		progress.Emit(ctx, progress.Event{Action: "Removing", ID: a.ID, Index: removedCount, Total: removalTotal, Done: true})
 	}
 	if req.Clear {

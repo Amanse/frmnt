@@ -297,14 +297,9 @@ func (s *Store) History(ctx context.Context, scope Scope) ([]Operation, error) {
 		if err = rows.Scan(&id, &b); err != nil {
 			return nil, err
 		}
-		if err = checkShape(b, reflect.TypeOf(op)); err != nil {
-			return nil, fmt.Errorf("invalid operation %q shape: %w", id, err)
-		}
-		if err = decode(b, &op); err != nil {
-			return nil, fmt.Errorf("invalid operation %q: %w", id, err)
-		}
-		if op.ID != id || validateOperation(op) != nil {
-			return nil, fmt.Errorf("invalid operation %q", id)
+		op, err = decodeOperation(id, b)
+		if err != nil {
+			return nil, err
 		}
 		ops = append(ops, op)
 	}
@@ -312,4 +307,18 @@ func (s *Store) History(ctx context.Context, scope Scope) ([]Operation, error) {
 		return nil, err
 	}
 	return ops, nil
+}
+
+func decodeOperation(id string, b []byte) (Operation, error) {
+	var op Operation
+	if err := checkShape(b, reflect.TypeOf(op)); err != nil {
+		return Operation{}, fmt.Errorf("invalid operation %q shape: %w", id, err)
+	}
+	if err := decode(b, &op); err != nil {
+		return Operation{}, fmt.Errorf("invalid operation %q: %w", id, err)
+	}
+	if op.ID != id || validateOperation(op) != nil {
+		return Operation{}, fmt.Errorf("invalid operation %q", id)
+	}
+	return op, nil
 }

@@ -25,6 +25,23 @@ func HistoryReadOnly(ctx context.Context, path string, scope Scope) ([]Operation
 	return readOnly(ctx, path, func(db *sql.DB) ([]Operation, error) { return (&Store{db: db}).History(ctx, scope) })
 }
 
+func OperationReadOnly(ctx context.Context, path string, scope Scope, id string) (Operation, error) {
+	if err := scope.validate(); err != nil {
+		return Operation{}, err
+	}
+	return readOnly(ctx, path, func(db *sql.DB) (Operation, error) {
+		var payload []byte
+		err := db.QueryRowContext(ctx, "SELECT payload FROM operations WHERE scope=? AND id=?", scope.Key(), id).Scan(&payload)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Operation{}, nil
+		}
+		if err != nil {
+			return Operation{}, err
+		}
+		return decodeOperation(id, payload)
+	})
+}
+
 func readOnly[T any](ctx context.Context, path string, read func(*sql.DB) (T, error)) (T, error) {
 	var zero T
 	if err := ctx.Err(); err != nil {

@@ -179,6 +179,9 @@ func parse(args []string) (options, error) {
 }
 
 func (a App) Run(ctx context.Context, args []string) int {
+	if len(args) > 0 && args[0] == "mcp" {
+		return a.mcp(ctx, args[1:])
+	}
 	o, err := parse(args)
 	if err != nil {
 		return a.fail(err, 2)
@@ -416,6 +419,7 @@ func (a App) help() {
 		{"upgrade / update", "Explicit package/metadata updates"},
 		{"shim", "Install/remove frmnt-owned shim"},
 		{"history", "View operation journal"},
+		{"mcp", "Serve project or system package tools over MCP stdio"},
 		{"version", "Wrapper version"},
 	}
 	for _, row := range rows {

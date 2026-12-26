@@ -2,11 +2,13 @@ package manifest
 
 import (
 	"bytes"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // Write replaces the resolved regular file atomically. A nil before denotes
@@ -131,4 +133,74 @@ func syncDir(path string) error {
 	}
 	defer f.Close()
 	return f.Sync()
+}
+
+// WriteChecked replaces an existing reviewed manifest. All temporary writes and
+// replacement are relative to an open handle for the approved physical parent.
+func WriteChecked(path, target string, expected, parent os.FileInfo, before, after []byte) error {
+	root, err := os.OpenRoot(filepath.Dir(target))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	dir, err := root.Stat(".")
+	if err != nil || !os.SameFile(dir, parent) {
+		return fmt.Errorf("manifest directory identity changed")
+	}
+	name := filepath.Base(target)
+	check := func() error {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil || resolved != target {
+			return errors.New("manifest target changed")
+		}
+		fi, err := os.Stat(path)
+		if err != nil || !os.SameFile(fi, expected) {
+			return errors.New("manifest file changed")
+		}
+		f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || !os.SameFile(info, expected) {
+			return errors.New("manifest file identity changed")
+		}
+		b, err := io.ReadAll(io.LimitReader(f, int64(len(before))+1))
+		if err != nil || !bytes.Equal(b, before) {
+			return errors.New("manifest content changed")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	temp := ".frmnt-manifest-" + rand.Text()
+	f, err := root.OpenFile(temp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(temp)
+	err = f.Chmod(expected.Mode().Perm())
+	if err == nil {
+		_, err = f.Write(after)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := root.Rename(temp, name); err != nil {
+		return err
+	}
+	openedDir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer openedDir.Close()
+	return openedDir.Sync()
 }

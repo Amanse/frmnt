@@ -19,31 +19,29 @@ import (
 )
 
 // ExecRunner runs commands with inherited environment and explicit overrides.
-type ExecRunner struct{}
+type ExecRunner struct{ Dir string }
 
 var _ model.Runner = ExecRunner{}
 
 // Run executes a command and buffers stdout and stderr.
-func (ExecRunner) Run(ctx context.Context, spec model.Command) (model.Result, error) {
-	return run(ctx, spec, nil)
+func (r ExecRunner) Run(ctx context.Context, spec model.Command) (model.Result, error) {
+	return r.run(ctx, spec, nil)
 }
 
 // RunStream executes a command like Run, additionally reporting each complete
 // stdout or stderr line to onLine as it arrives. Output splitting treats both
 // newline and carriage return as line boundaries so native progress output
 // updates the reported line instead of growing without bound.
-func (ExecRunner) RunStream(ctx context.Context, spec model.Command, onLine func(string)) (model.Result, error) {
-	if onLine == nil {
-		return run(ctx, spec, nil)
-	}
-	return run(ctx, spec, onLine)
+func (r ExecRunner) RunStream(ctx context.Context, spec model.Command, onLine func(string)) (model.Result, error) {
+	return r.run(ctx, spec, onLine)
 }
 
-func run(ctx context.Context, spec model.Command, onLine func(string)) (model.Result, error) {
+func (r ExecRunner) run(ctx context.Context, spec model.Command, onLine func(string)) (model.Result, error) {
 	if !filepath.IsAbs(spec.Executable) {
 		return model.Result{}, fmt.Errorf("executable must be absolute")
 	}
 	cmd := exec.CommandContext(ctx, spec.Executable, spec.Args...)
+	cmd.Dir = r.Dir
 	// Commands are noninteractive. Give each one its own process group so
 	// cancellation also terminates children that inherit our output pipes.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -56,7 +54,7 @@ func run(ctx context.Context, spec model.Command, onLine func(string)) (model.Re
 	}
 	// Bound pipe draining if a descendant outlives the direct child.
 	cmd.WaitDelay = 500 * time.Millisecond
-	env := os.Environ()
+	env := cmd.Environ()
 	for key, value := range spec.Env {
 		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, '\x00') {
 			return model.Result{}, fmt.Errorf("invalid environment override %q", key)

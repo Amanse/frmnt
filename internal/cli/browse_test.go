@@ -13,6 +13,7 @@ import (
 	"frmnt/internal/backend/mutate"
 	"frmnt/internal/config"
 	"frmnt/internal/model"
+	"frmnt/internal/packages"
 	"frmnt/internal/reconcile"
 	"frmnt/internal/tui"
 )
@@ -32,11 +33,11 @@ func (r *browseRunner) Run(_ context.Context, spec model.Command) (model.Result,
 
 func TestParseNativeSearchFiltersHeadersAndInvalidLines(t *testing.T) {
 	stdout := []byte("==> Formulae\nripgrep\nripgrep-all\nripgrep\nError: ignored\nWarning: ignored\nnot valid\n")
-	got := parseNativeSearch(stdout, model.Formula)
+	got := packageChoices(packages.ParseSearch(stdout, model.Formula))
 	if len(got) != 2 || got[0].ID.Name != "ripgrep" || got[0].ID.Kind != model.Formula || got[1].ID.Name != "ripgrep-all" {
 		t.Fatalf("parsed: %+v", got)
 	}
-	if got := parseNativeSearch([]byte(""), model.Cask); len(got) != 0 {
+	if got := packages.ParseSearch([]byte(""), model.Cask); len(got) != 0 {
 		t.Fatalf("empty parse: %+v", got)
 	}
 }

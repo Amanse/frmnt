@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"frmnt/internal/backend/homebrew"
 	"frmnt/internal/config"
 	"frmnt/internal/model"
+	"frmnt/internal/packages"
 	"frmnt/internal/reconcile"
 	"frmnt/internal/tui"
 )
@@ -196,7 +196,7 @@ func (a App) prefetchCasks(ctx context.Context, cfg config.Config, names []strin
 	if err != nil {
 		return out
 	}
-	var data homebrewInfoPayload
+	var data packages.InfoPayload
 	if err = json.Unmarshal(r.Stdout, &data); err != nil {
 		return out
 	}
@@ -217,7 +217,8 @@ func (a App) prefetchCasks(ctx context.Context, cfg config.Config, names []strin
 			continue
 		}
 		seen[id] = true
-		detail := caskDetail(cask)
+		info := packages.CaskDetail(cask)
+		detail := tui.PackageDetail{Description: info.Description, Developer: info.Developer}
 		if detail.Description != "" || detail.Developer != "" {
 			out[id] = detail
 		}
@@ -225,213 +226,26 @@ func (a App) prefetchCasks(ctx context.Context, cfg config.Config, names []strin
 	return out
 }
 
-// searchPackages performs read-only native package searches. Homebrew/Malt
-// output is parsed per kind so formula and cask results retain typed IDs.
 func (a App) searchPackages(ctx context.Context, cfg config.Config, query string, kind model.Kind) ([]tui.PackageChoice, error) {
-	query = strings.TrimSpace(query)
-	if query == "" || strings.HasPrefix(query, "-") {
-		return nil, nil
-	}
-	enabled := enabledKinds(cfg)
-	var kinds []model.Kind
-	switch kind {
-	case model.Formula:
-		if enabled[model.Formula] {
-			kinds = append(kinds, model.Formula)
-		}
-	case model.Cask:
-		if enabled[model.Cask] {
-			kinds = append(kinds, model.Cask)
-		}
-	case model.Tap:
-		// Native search lists formulae/casks; installed taps remain locally
-		// filterable without inventing remote tap search results.
-		return nil, nil
-	case "":
-		if enabled[model.Formula] {
-			kinds = append(kinds, model.Formula)
-		}
-		if enabled[model.Cask] {
-			kinds = append(kinds, model.Cask)
-		}
-	default:
-		// Extension kinds are not searched through native formula/cask search.
-		return nil, nil
-	}
-	executable, env := native(cfg)
-	if cfg.StoreSourceBrewExecutable != "" {
-		executable = cfg.StoreSourceBrewExecutable
-	}
-	var out []tui.PackageChoice
-	seen := map[model.ID]bool{}
-	for _, searchKind := range kinds {
-		args := []string{"search", query, "--" + string(searchKind)}
-		r, err := a.Runner.Run(ctx, model.Command{Executable: executable, Args: args, Env: env})
-		if err != nil {
-			if searchNoMatches(r) {
-				continue
-			}
-			return nil, fmt.Errorf("%s search %q: %w", searchKind, query, err)
-		}
-		for _, choice := range parseNativeSearch(r.Stdout, searchKind) {
-			if !seen[choice.ID] {
-				seen[choice.ID] = true
-				out = append(out, choice)
-			}
-		}
-	}
-	return out, nil
+	ids, err := (packages.Catalog{Runner: a.Runner}).Search(ctx, cfg, query, kind)
+	return packageChoices(ids), err
 }
 
-func searchNoMatches(result model.Result) bool {
-	text := strings.ToLower(string(result.Stderr) + "\n" + string(result.Stdout))
-	return strings.Contains(text, "no formulae or casks found") ||
-		strings.Contains(text, "no formula or cask found") ||
-		strings.Contains(text, "no formulae found") ||
-		strings.Contains(text, "no formula found") ||
-		strings.Contains(text, "no casks found") ||
-		strings.Contains(text, "no cask found") ||
-		strings.Contains(text, "no packages found")
-}
-
-// describePackage reads optional short metadata from Homebrew's local
-// formula/cask JSON. Details are best-effort UI hints and never block browsing.
 func (a App) describePackage(ctx context.Context, cfg config.Config, id model.ID) (tui.PackageDetail, error) {
-	if a.Runner == nil || (id.Kind != model.Formula && id.Kind != model.Cask) {
+	detail, err := (packages.Catalog{Runner: a.Runner}).Describe(ctx, cfg, id, true)
+	if errors.Is(err, packages.ErrAmbiguous) {
 		return tui.PackageDetail{}, nil
 	}
-	if cfg.Backend != model.Homebrew && cfg.StoreSourceBrewExecutable == "" {
-		return tui.PackageDetail{}, nil
-	}
-	executable := cfg.Brew.Executable
-	if cfg.StoreSourceBrewExecutable != "" {
-		executable = cfg.StoreSourceBrewExecutable
-	}
-	env := map[string]string{"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_REQUIRE_TAP_TRUST": ""}
-	r, err := a.Runner.Run(ctx, model.Command{
-		Executable: executable,
-		Args:       []string{"info", "--json=v2", "--" + string(id.Kind), id.Name},
-		Env:        env,
-	})
-	if err != nil {
-		return tui.PackageDetail{}, err
-	}
-	var data homebrewInfoPayload
-	if err = json.Unmarshal(r.Stdout, &data); err != nil {
-		return tui.PackageDetail{}, err
-	}
-	var detail tui.PackageDetail
-	matched := false
-	if id.Kind == model.Formula {
-		for _, formula := range data.Formulae {
-			candidate, err := homebrew.CanonicalPackageID(model.Formula, formula.Name, formula.FullName, formula.Tap)
-			if err != nil || candidate != id {
-				continue
-			}
-			if matched {
-				return tui.PackageDetail{}, nil
-			}
-			matched = true
-			detail = tui.PackageDetail{
-				Description: strings.TrimSpace(formula.Desc),
-				Developer:   homebrewDeveloper(formula.Tap, formula.Homepage),
-			}
-		}
-	} else {
-		for _, cask := range data.Casks {
-			candidate, err := homebrew.CanonicalPackageID(model.Cask, cask.Token, cask.FullToken, cask.Tap)
-			if err != nil || candidate != id {
-				continue
-			}
-			if matched {
-				return tui.PackageDetail{}, nil
-			}
-			matched = true
-			detail = caskDetail(cask)
-		}
-	}
-	return detail, nil
+	return tui.PackageDetail{Description: detail.Description, Developer: detail.Developer}, err
 }
 
-type homebrewInfoPayload struct {
-	Formulae []struct {
-		FullName string `json:"full_name"`
-		Name     string `json:"name"`
-		Desc     string `json:"desc"`
-		Homepage string `json:"homepage"`
-		Tap      string `json:"tap"`
-	} `json:"formulae"`
-	Casks []homebrewCaskInfo `json:"casks"`
-}
-
-type homebrewCaskInfo struct {
-	FullToken string   `json:"full_token"`
-	Token     string   `json:"token"`
-	Desc      string   `json:"desc"`
-	Homepage  string   `json:"homepage"`
-	Tap       string   `json:"tap"`
-	Name      []string `json:"name"`
-}
-
-func caskDetail(cask homebrewCaskInfo) tui.PackageDetail {
-	developer := homebrewDeveloper(cask.Tap, cask.Homepage)
-	if developer == "" && len(cask.Name) > 0 {
-		developer = strings.TrimSpace(cask.Name[0])
+func packageChoices(ids []model.ID) []tui.PackageChoice {
+	if len(ids) == 0 {
+		return nil
 	}
-	return tui.PackageDetail{
-		Description: strings.TrimSpace(cask.Desc),
-		Developer:   developer,
-	}
-}
-
-// homebrewDeveloper derives a concise publisher label. Homebrew metadata has
-// no dedicated developer field, so third-party tap owners are used directly
-// and official taps fall back to the project homepage host.
-func homebrewDeveloper(tap, homepage string) string {
-	owner := ""
-	if before, _, ok := strings.Cut(tap, "/"); ok {
-		owner = strings.TrimSpace(before)
-	}
-	if owner != "" && !strings.EqualFold(owner, "homebrew") {
-		return owner
-	}
-	if homepage != "" {
-		if parsed, err := url.Parse(homepage); err == nil && parsed.Host != "" {
-			host := strings.ToLower(parsed.Hostname())
-			if host == "github.com" || host == "www.github.com" {
-				if parts := strings.Split(strings.Trim(parsed.Path, "/"), "/"); len(parts) > 0 && parts[0] != "" {
-					return parts[0]
-				}
-			}
-			host = strings.TrimPrefix(host, "www.")
-			if label, _, ok := strings.Cut(host, "."); ok && label != "" && label != "github" && label != "homebrew" {
-				return label
-			}
-		}
-	}
-	return owner
-}
-
-func parseNativeSearch(stdout []byte, kind model.Kind) []tui.PackageChoice {
-	var out []tui.PackageChoice
-	seen := map[model.ID]bool{}
-	for _, raw := range strings.Split(string(stdout), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "==>") || strings.HasPrefix(strings.ToLower(line), "error:") || strings.HasPrefix(strings.ToLower(line), "warning:") {
-			continue
-		}
-		if strings.ContainsAny(line, " \t") {
-			continue
-		}
-		id, err := model.Canonical(model.ID{Kind: kind, Name: line})
-		if err != nil {
-			continue
-		}
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, tui.PackageChoice{ID: id})
+	out := make([]tui.PackageChoice, len(ids))
+	for i, id := range ids {
+		out[i].ID = id
 	}
 	return out
 }

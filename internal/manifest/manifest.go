@@ -477,6 +477,13 @@ func load(path string, github bool) (Document, error) {
 		return Document{}, e
 	}
 	defer f.Close()
+	return readFile(f, github)
+}
+
+// ReadFile parses a manifest from an already-open, scope-checked file.
+func ReadFile(f *os.File) (Document, error) { return readFile(f, false) }
+
+func readFile(f *os.File, github bool) (Document, error) {
 	st, e := f.Stat()
 	if e != nil {
 		return Document{}, e
