@@ -332,6 +332,66 @@ func (a Adapter) RemoveStore(ctx context.Context, id model.ID) error {
 	return err
 }
 
+// RemoveAllVersions removes every installed keg of a system Homebrew formula
+// in one atomic uninstall after explicitly enforcing item trust, pin
+// protection, and installed-dependent checks. This avoids Homebrew's item-trust
+// revocation on the first keg breaking subsequent multi-keg removal steps.
+func (a Adapter) RemoveAllVersions(ctx context.Context, id model.ID) error {
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := validateID(id); err != nil {
+		return err
+	}
+	if a.Config.Backend != model.Homebrew || id.Kind != model.Formula {
+		return fmt.Errorf("all-version removal requires a Homebrew formula")
+	}
+	name, _, err := a.prepareBrew(ctx, id, false)
+	if err != nil {
+		return err
+	}
+	raw, err := a.run(ctx, "info", "--json=v2", "--formula", name)
+	if err != nil {
+		return err
+	}
+	var info struct {
+		Formulae []struct {
+			Name     string `json:"name"`
+			FullName string `json:"full_name"`
+			Pinned   *bool  `json:"pinned"`
+		} `json:"formulae"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil || len(info.Formulae) != 1 {
+		return fmt.Errorf("cannot verify pin state for %s", id.Name)
+	}
+	f := info.Formulae[0]
+	if f.FullName != name && !(f.Name == name && (f.FullName == name || f.FullName == "homebrew/core/"+name)) {
+		return fmt.Errorf("unexpected formula identity for %s", id.Name)
+	}
+	if f.Pinned == nil {
+		return fmt.Errorf("cannot verify pin state for %s: missing pinned field", id.Name)
+	}
+	if *f.Pinned {
+		return fmt.Errorf("formula %s is pinned; unpin it before uninstalling", id.Name)
+	}
+	usesRaw, err := a.run(ctx, "uses", "--installed", "--formula", name)
+	if err != nil {
+		return err
+	}
+	var dependents []string
+	for _, line := range strings.Split(string(usesRaw), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			dependents = append(dependents, line)
+		}
+	}
+	if len(dependents) > 0 {
+		return fmt.Errorf("installed formulae depend on %s: %s", id.Name, strings.Join(dependents, ", "))
+	}
+	_, err = a.run(ctx, "uninstall", "--formula", "--force", name)
+	return err
+}
+
 func (a Adapter) Upgrade(ctx context.Context, id model.ID, allowSource bool) error {
 	if err := a.check(); err != nil {
 		return err

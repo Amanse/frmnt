@@ -179,28 +179,42 @@ if [ -n "${FRMNT_CONFIG:-}" ]; then
 		*) fail "FRMNT_CONFIG must be an absolute path" ;;
 	esac
 fi
-printf 'Installing frmnt %s with self-management...\n' "$version" >&2
-"$workdir/frmnt" "$@" self install --from "$workdir/$asset" --yes >&2 || fail "frmnt self install failed"
+printf 'Installing frmnt %s via the official Homebrew tap...\n' "$version" >&2
+"$workdir/frmnt" "$@" self install --yes >&2 || fail "frmnt self install failed"
 
-# Resolve the exact managed launcher from structured output, not a shell
-# expression or a potentially unrelated frmnt already on PATH.
-"$workdir/frmnt" "$@" env --json > "$workdir/env.json" || fail "could not determine the frmnt release PATH"
-bin=$(/usr/bin/plutil -extract bin raw -expect string -o - "$workdir/env.json") || fail "invalid release PATH"
-case "$bin" in
-	/*) ;;
-	*) fail "invalid release PATH" ;;
-esac
-managed="$bin/frmnt"
-[ -x "$managed" ] || fail "installed frmnt was not found at its managed path"
-"$managed" "$@" self status >&2 || fail "managed frmnt status failed"
-
-shell_quote() {
-	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+check_installed_tap() {
+	status_json="$workdir/self-status.json"
+	"$workdir/frmnt" "$@" self status --json > "$status_json" || fail "frmnt self status failed"
+	installed_prefix=$(/usr/bin/plutil -extract prefix raw -expect string -o - "$status_json" 2>/dev/null) \
+		|| fail "could not determine Homebrew prefix from self status"
+	tap_official=$(/usr/bin/plutil -extract tap_official raw -expect bool -o - "$status_json" 2>/dev/null || true)
+	formula_trusted=$(/usr/bin/plutil -extract formula_trusted raw -expect bool -o - "$status_json" 2>/dev/null || true)
+	prefix_bin_owned=$(/usr/bin/plutil -extract prefix_bin_owned raw -expect bool -o - "$status_json" 2>/dev/null || true)
+	installed_bin="$installed_prefix/bin/frmnt"
+	# Verify ownership through the cryptographically verified bootstrap BEFORE
+	# executing <prefix>/bin/frmnt so a foreign binary at that path is never run.
+	if [ "$tap_official" != "true" ] || [ "$formula_trusted" != "true" ]; then
+		fail "official item-trusted Homebrew tap formula Amanse/frmnt/frmnt was not verified"
+	fi
+	if [ "$prefix_bin_owned" != "true" ]; then
+		if [ -e "$installed_bin" ] || [ -L "$installed_bin" ]; then
+			fail "$installed_bin is not owned by the official Homebrew tap formula Amanse/frmnt/frmnt"
+		fi
+		observed_version=""
+		return 1
+	fi
+	[ -x "$installed_bin" ] || { observed_version=""; return 1; }
+	observed_version=$("$installed_bin" version 2>/dev/null || true)
+	[ "$observed_version" = "frmnt $version" ]
 }
-printf 'frmnt %s is installed at %s\n' "$version" "$managed" >&2
-printf 'Activate it in this shell (or add this line to ~/.zshrc):\n' >&2
-printf 'eval "$(%s' "$(shell_quote "$managed")"
-if [ "$#" -gt 0 ]; then
-	printf ' --config %s' "$(shell_quote "$FRMNT_CONFIG")"
+
+observed_version=""
+if ! check_installed_tap "$@"; then
+	printf 'Updating Homebrew tap to install frmnt %s...\n' "$version" >&2
+	"$workdir/frmnt" "$@" self upgrade --yes >&2 || fail "frmnt self upgrade failed"
+	if ! check_installed_tap "$@"; then
+		fail "Homebrew tap Amanse/frmnt/frmnt installed '${observed_version:-unknown}' instead of requested 'frmnt $version'"
+	fi
 fi
-printf ' env)"\n'
+"$workdir/frmnt" "$@" self status >&2 || fail "frmnt self status failed"
+printf 'frmnt %s is installed via Homebrew tap Amanse/frmnt/frmnt\n' "$version" >&2

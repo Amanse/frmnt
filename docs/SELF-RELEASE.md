@@ -1,6 +1,6 @@
 # Producing a self-manageable frmnt release
 
-The official Ed25519 public trust anchor is embedded in the source beginning with v0.2.0. `self install`, upgrade and rollback require signed official release metadata. v0.1.1 predates self-management. The production private key is stored outside the repository.
+The official Ed25519 public trust anchor is embedded in the source beginning with v0.2.0. Release manifests and archives are signed with Ed25519; `install.sh` and the Homebrew tap updater verify those signed proofs before installing or updating `Amanse/frmnt/frmnt`. v0.1.1 predates signed releases. The production private key is stored outside the repository.
 
 ## Automated release workflow
 
@@ -32,7 +32,7 @@ The environment should contain only the signing secret. A separate environment a
      -f tag=v0.2.6 -f sequence=7
    ```
 
-4. Review the run and any environment approval. The pipeline creates or recovers a draft, confirms the actual repository/release/archive IDs and remote archive digest, and verifies signed historical manifests before signing. It independently verifies the signed bundle using `install.sh --verify-only` and uses temporary stores to test installation, upgrade from the previous public signed release, rollback, reinstall, purge and replay rejection. Only after all checks pass does it upload proofs, verify all four remote assets and publish the draft as latest.
+4. Review the run and any environment approval. The pipeline creates or recovers a draft, confirms the actual repository/release/archive IDs and remote archive digest, and verifies signed historical manifests before signing. It independently verifies the signed bundle using `install.sh --verify-only` and runs `scripts/release-smoke.sh` against an isolated Homebrew tap fixture to test `self status`, `self install`, `self upgrade`, `self uninstall`, and `self purge`. Only after all checks pass does it upload proofs, verify all four remote assets and publish the draft as latest.
 
 Keep every previously signed release and draft proof and protect its tag and assets against replacement/deletion. The workflow verifies the signed sequence in every extant release, including complete signed drafts, and rejects any other incomplete signed draft. It also has a committed high-water floor of 3 for the initial v0.2.0–v0.2.2 history. Deleting later signed history can erase evidence of consumed sequences. An unpublished signed sequence is still consumed, and manually publishing must be serialized with automation.
 
@@ -96,20 +96,32 @@ The verifier emits canonical signed metadata only after validating the embedded 
 
 Run fixture tests and a disposable macOS smoke test with the exact public key before publication. Test the current launcher against the next version; the launcher protocol and state compatibility fields must match the actual executable. Key rotation across stable launchers requires a separately reviewed trust transition.
 
-## Bootstrap
+## Bootstrap and Homebrew tap self-management
 
-After downloading the release and its proof files, use a trusted copy of `install.sh` to independently verify the signature and exact archive digest before extraction. Keep the archive and proof files together for offline install. The installer needs OpenSSL 3 or newer, or Apple CryptoKit through existing Command Line Tools/Xcode.
+After downloading a release and its proof files, use a trusted copy of `install.sh` to independently verify the signature and exact archive digest before extraction. Keep the archive and proof files together for offline verification. The installer needs OpenSSL 3 or newer, or Apple CryptoKit through existing Command Line Tools/Xcode.
 
 ```sh
 FRMNT_VERSION=v0.2.5 sh ./install.sh --verify-only "$PWD"
-tar -xzf frmnt_0.2.5_darwin_arm64.tar.gz
-./frmnt self install --from "$PWD/frmnt_0.2.5_darwin_arm64.tar.gz" --yes
-./frmnt env
 ```
 
-For a private GitHub repository, use `--github-auth gh` with an authenticated GitHub CLI, or `--github-auth env` with an explicitly supplied `GH_TOKEN`. After opting into the printed PATH, run `frmnt self status` to verify the active managed executable. `frmnt self upgrade` and `frmnt self rollback` use the signed release policy. Ordinary garbage collection protects all verified self recovery versions. `frmnt self uninstall --yes` deliberately deactivates the manager while leaving verified recovery data and user declarations/history that are unrelated to the self package. It requires `--keep-packages` if other release packages are active. After uninstall, an independently verified external bootstrap can run `./frmnt self purge --dry-run` followed by `./frmnt self purge --yes`. This removes verified inactive self payloads and unreferenced self archives while retaining replay protection and unrelated state. `frmnt gc --github --cache` separately collects unreferenced verified archive blobs.
+End-user self-management uses the first-party Homebrew tap formula (`Amanse/frmnt/frmnt`), whose formula updates independently verify these signed Ed25519 release proofs:
 
-An independently verified bootstrap remains usable when the active manager or GitHub credentials are unavailable. The optional Homebrew distribution remains independent of the GitHub release store.
+```sh
+frmnt self install
+frmnt self status
+frmnt self upgrade
+frmnt self uninstall
+```
+
+Running `install.sh` (optionally with `FRMNT_VERSION=vX.Y.Z`) downloads and
+cryptographically verifies the signed bootstrap binary, invokes
+`frmnt self install --yes` (and `frmnt self upgrade --yes` if an older tap
+formula is already installed), and verifies that `<prefix>/bin/frmnt` reports
+the exact requested version from the official, item-trusted tap formula before
+succeeding. If the Homebrew tap lags behind the requested version, `install.sh`
+fails explicitly instead of claiming the requested release was installed.
+
+Users migrating from an earlier GitHub-release self-installation can run `frmnt self purge --dry-run` followed by `frmnt self purge` from their Homebrew-installed `frmnt` binary to deactivate the legacy entry and reclaim old recovery payloads while preserving unrelated GitHub packages and state. `frmnt gc --github --cache` separately collects unreferenced verified archive blobs.
 
 Workflow references:
 

@@ -114,6 +114,22 @@ func TestSelfPurgeKeepsOtherPackagesAndSignedHighWater(t *testing.T) {
 	if _, err := s.PreviewSelfPurge(ctx, source); err == nil {
 		t.Fatal("active self allowed purge")
 	}
+	projected, err := s.PreviewSelfPurgeProjected(ctx, source)
+	if err != nil || projected.HighWater != 2 || len(projected.Removed) != 3 || projected.LauncherRemoved || len(projected.Archives.Removed) != 1 {
+		t.Fatalf("projected purge preview = %+v, error = %v", projected, err)
+	}
+	// Symlink outside the store pointing to a self binary inside the store must be rejected.
+	selfPathActive, err := s.Executable(second, "frmnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	externalLink := filepath.Join(t.TempDir(), "frmnt-link")
+	if err := os.Symlink(selfPathActive, externalLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PreviewSelfPurgeProjected(ctx, externalLink); err == nil {
+		t.Fatal("symlink into release store allowed projected purge")
+	}
 	if err := s.DeactivateSelf(ctx, current, []githubrelease.Resolved{other}, source); err != nil {
 		t.Fatal(err)
 	}

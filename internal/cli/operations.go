@@ -1403,7 +1403,7 @@ func (a App) upgrade(ctx context.Context, cfg config.Config, e reconcile.Engine,
 			}
 			if executable, err := os.Executable(); err == nil {
 				if owner, uncertain := nativeSelfOwner(snapshot, executable); uncertain || (owner != nil && *owner == id) {
-					return errors.New("running frmnt's native package is protected; migrate to the signed self-managed installation before upgrading it")
+					return errors.New("running frmnt's native package is protected during general upgrades; use frmnt self upgrade")
 				}
 			}
 			if id.Kind == model.Cask {

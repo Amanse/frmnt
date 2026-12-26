@@ -972,7 +972,37 @@ func (e Engine) Run(ctx context.Context, req Request) (result Result, err error)
 	if len(p.Blocked) > 0 {
 		return result, fmt.Errorf("%d removals blocked by verification or dependency protection", len(p.Blocked))
 	}
+	if (req.Kind == "apply" || req.Kind == "restore") && !req.Temporary && s.Verified && len(p.Install) == 0 && len(p.Remove) == 0 {
+		if err = checkFiles(v); err != nil {
+			return result, err
+		}
+		if err = supersedeInterruptedOperations(ctx, db, scope, op); err != nil {
+			return result, err
+		}
+	}
 	return result, nil
+}
+
+func supersedeInterruptedOperations(ctx context.Context, db *state.Store, scope state.Scope, current state.Operation) error {
+	ops, err := db.History(ctx, scope)
+	if err != nil {
+		return err
+	}
+	for _, prev := range ops {
+		if prev.ID == current.ID {
+			continue
+		}
+		switch prev.Status {
+		case "complete", "failed", "error", "recovered":
+			continue
+		}
+		prev.Status = "recovered"
+		prev.Message = fmt.Sprintf("superseded by %s %s", current.Kind, current.ID)
+		if err := db.Record(ctx, scope, prev); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 func newID() string {
 	b := make([]byte, 16)

@@ -325,6 +325,12 @@ func TestPendingActivationRecoveryAndPreview(t *testing.T) {
 	if err := e.WithTransactionLock(ctx, func() error { t.Fatal("collection reached pending state"); return nil }); err == nil {
 		t.Fatal("pending transaction did not block collection")
 	}
+	if err := e.PurgeSelfTransaction(ctx, true, nil, func() error { t.Fatal("purge reached pending state"); return nil }); err == nil {
+		t.Fatal("pending transaction did not block PurgeSelfTransaction")
+	}
+	if err := e.PurgeSelfTransaction(ctx, false, nil, func() error { t.Fatal("purge reached pending state"); return nil }); err == nil {
+		t.Fatal("pending transaction did not block PurgeSelfTransaction without deactivate")
+	}
 	s.failAfter = false
 	got, err = e.Run(ctx, Request{Kind: "apply"})
 	if err != nil || !got.Recovered || got.Pending || len(got.Active) != 1 || r.calls != 1 {

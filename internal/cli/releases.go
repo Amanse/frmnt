@@ -6,11 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -21,7 +19,6 @@ import (
 	"frmnt/internal/releaseengine"
 	"frmnt/internal/releasemanifest"
 	"frmnt/internal/releasestore"
-	"frmnt/internal/shim"
 )
 
 func releaseStore(cfg config.Config, companion string) releasestore.Store {
@@ -95,9 +92,10 @@ func physicalAncestor(root, path string) (string, bool) {
 	if !filepath.IsAbs(root) || !filepath.IsAbs(path) {
 		return "", false
 	}
+	rootClean := filepath.Clean(root)
 	rootInfo, rootErr := os.Stat(root)
 	for at := filepath.Clean(path); ; at = filepath.Dir(at) {
-		if strings.EqualFold(at, filepath.Clean(root)) {
+		if at == rootClean {
 			return at, true
 		}
 		if rootErr == nil {
@@ -308,12 +306,6 @@ func (a App) releaseCommand(ctx context.Context, cfg config.Config, o options) i
 		fmt.Fprintln(a.Out, store.Root, "ready", ready)
 		return 0
 	}
-	if o.Command == "self" {
-		if o.Project {
-			return a.fail(errors.New("self management is global-only"), 2)
-		}
-		return a.selfCommand(ctx, cfg, o, engine, store)
-	}
 	if o.SelfFrom != "" || o.KeepPackages || o.Prune || o.AdoptAll || o.Select || o.AllowSource || o.Formulae != "" {
 		return a.fail(errors.New("unsupported option for GitHub release commands"), 2)
 	}
@@ -426,7 +418,7 @@ func (a App) releaseRequest(o options, engine releaseengine.Engine) (releaseengi
 			return req, err
 		}
 		if repo == githubrelease.SelfRepository {
-			return req, errors.New("use frmnt self install for the official package")
+			return req, errors.New("frmnt itself is managed via its Homebrew tap; use frmnt self install")
 		}
 		req.Repo = repo
 		if o.GitHubAsset == "" && len(o.GitHubBins) == 0 {
@@ -462,7 +454,7 @@ func (a App) releaseRequest(o options, engine releaseengine.Engine) (releaseengi
 				return req, err
 			}
 			if repo == githubrelease.SelfRepository {
-				return req, errors.New("use frmnt self upgrade or self uninstall")
+				return req, errors.New("frmnt itself is managed via its Homebrew tap; use frmnt self upgrade or self uninstall")
 			}
 			req.Repo = repo
 		}
@@ -847,211 +839,6 @@ func (a App) releaseExec(ctx context.Context, cfg config.Config, o options, engi
 	}
 	if err != nil {
 		return a.fail(err, 1)
-	}
-	return code
-}
-
-// localSelfResolver is a signed, offline bundle. Stage independently verifies
-// the archive bytes before publishing a generation.
-type localSelfResolver struct {
-	archive  string
-	resolved githubrelease.Resolved
-}
-
-func (l localSelfResolver) Resolve(_ context.Context, r githubrelease.Recipe) (githubrelease.Resolved, error) {
-	if err := l.resolved.Matches(r); err != nil {
-		return githubrelease.Resolved{}, err
-	}
-	return l.resolved, nil
-}
-func (l localSelfResolver) Download(ctx context.Context, r githubrelease.Resolved, w io.Writer) error {
-	if r.SHA256 != l.resolved.SHA256 {
-		return errors.New("local self asset differs from request")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	f, err := os.Open(l.archive)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = io.Copy(w, io.LimitReader(f, r.Size+1))
-	return err
-}
-
-func (a App) selfCommand(ctx context.Context, cfg config.Config, o options, engine releaseengine.Engine, store releasestore.Store) int {
-	if len(o.Args) != 1 {
-		return a.fail(errors.New("self requires install, status, upgrade, rollback, uninstall or purge"), 2)
-	}
-	if o.GitHubAsset != "" || len(o.GitHubBins) > 0 || o.GitHubSHA256 != "" || o.GitHubChecksums != "" {
-		return a.fail(errors.New("self uses the official signed release recipe"), 2)
-	}
-	action := o.Args[0]
-	if action != "install" && action != "upgrade" && o.SelfFrom != "" {
-		return a.fail(errors.New("--from is only valid for self install or upgrade"), 2)
-	}
-	if action != "install" && action != "upgrade" && action != "rollback" && o.GitHubTag != "" {
-		return a.fail(errors.New("--tag is only valid for self install, upgrade or rollback"), 2)
-	}
-	if action != "upgrade" && action != "install" && o.Latest {
-		return a.fail(errors.New("--latest is only valid for self install or upgrade"), 2)
-	}
-	if action != "uninstall" && o.KeepPackages {
-		return a.fail(errors.New("--keep-packages is only valid for self uninstall"), 2)
-	}
-	if action == "purge" {
-		return a.purgeSelf(ctx, cfg, o, engine, store)
-	}
-	req := releaseengine.Request{Repo: githubrelease.SelfRepository, DryRun: o.DryRun, AllowSelf: true}
-	var removeShims []selfShim
-	switch action {
-	case "status":
-		active, err := store.Active(ctx)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		current, _ := os.Executable()
-		report := map[string]any{"running": current, "launcher": filepath.Join(store.BinPath(), "frmnt"), "official_key_configured": githubrelease.OfficialPublicKeyHex != ""}
-		for _, r := range active {
-			if r.IsSelf() {
-				report["active"] = r
-				break
-			}
-		}
-		if o.JSON {
-			return a.writeJSON(report)
-		}
-		fmt.Fprintln(a.Out, "Running", current)
-		fmt.Fprintln(a.Out, "Managed command", report["launcher"])
-		if r, ok := report["active"].(githubrelease.Resolved); ok {
-			fmt.Fprintln(a.Out, "Installed", r.Tag)
-		} else {
-			fmt.Fprintln(a.Out, "No active self-managed installation")
-		}
-		return 0
-	case "install", "upgrade":
-		version := o.GitHubTag
-		if version == "" {
-			version = "latest"
-		}
-		recipe := githubrelease.SelfRecipe(version)
-		req.Kind = "install"
-		req.Recipe = &recipe
-		if action == "upgrade" && !o.Latest && o.GitHubTag == "" && o.SelfFrom == "" {
-			req.Kind = "upgrade"
-			req.Recipe = nil
-		} else if action == "upgrade" {
-			req.Kind = "upgrade"
-		}
-		if o.SelfFrom != "" {
-			absolute, err := filepath.Abs(o.SelfFrom)
-			if err != nil {
-				return a.fail(err, 1)
-			}
-			dir := filepath.Dir(absolute)
-			readProof := func(name string, limit int64) ([]byte, error) {
-				f, err := os.Open(filepath.Join(dir, name))
-				if err != nil {
-					return nil, err
-				}
-				defer f.Close()
-				b, err := io.ReadAll(io.LimitReader(f, limit+1))
-				if int64(len(b)) > limit {
-					return nil, errors.New("local self proof too large")
-				}
-				return b, err
-			}
-			manifest, err := readProof("release-manifest.json", 64<<10)
-			if err != nil {
-				return a.fail(err, 1)
-			}
-			signature, err := readProof("release-manifest.sig", 1024)
-			if err != nil {
-				return a.fail(err, 1)
-			}
-			r, err := githubrelease.ResolveOfficialLocal(recipe, manifest, signature)
-			if err != nil {
-				return a.fail(err, 1)
-			}
-			if filepath.Base(absolute) != r.Asset {
-				return a.fail(errors.New("local archive filename differs from signed release"), 1)
-			}
-			engine.Resolver = localSelfResolver{absolute, r}
-		}
-	case "rollback":
-		versions, err := store.SelfVersions(ctx)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		active, err := store.Active(ctx)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		var current uint64
-		for _, r := range active {
-			if r.IsSelf() {
-				current = r.SelfSequence()
-			}
-		}
-		sort.Slice(versions, func(i, j int) bool { return versions[i].SelfSequence() > versions[j].SelfSequence() })
-		var selected githubrelease.Resolved
-		for _, r := range versions {
-			if r.SelfSequence() < current && (o.GitHubTag == "" || r.Tag == o.GitHubTag) {
-				selected = r
-				break
-			}
-		}
-		if selected.Repo == "" {
-			return a.fail(errors.New("no verified rollback version available"), 1)
-		}
-		recipe := githubrelease.SelfRecipe(selected.Tag)
-		selected.RecipeFingerprint, err = recipe.Fingerprint()
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		req.Kind = "install"
-		req.Recipe = &recipe
-		req.Resolved = &selected
-		req.AllowSelfRollback = true
-		if !o.DryRun && !o.Yes && !a.confirm("Rollback frmnt to "+selected.Tag+"?") {
-			return a.fail(errors.New("rollback declined"), 1)
-		}
-	case "uninstall":
-		active, err := store.Active(ctx)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		for _, r := range active {
-			if !r.IsSelf() && !o.KeepPackages {
-				return a.fail(errors.New("other GitHub packages remain; use --keep-packages to preserve their launcher and payloads"), 1)
-			}
-		}
-		req.Kind = "uninstall"
-		req.AllowSelfRemoval = true
-		removeShims, err = selfShims(ctx, cfg, store)
-		if err != nil {
-			return a.fail(err, 1)
-		}
-		for _, owned := range removeShims {
-			fmt.Fprintln(a.Err, "Deactivate owned shim", filepath.Join(cfg.Paths.Data, "shims", owned.name))
-		}
-		if !o.DryRun && !o.Yes && !a.confirm("Deactivate frmnt and retain its verified recovery generation?") {
-			return a.fail(errors.New("self uninstall declined"), 1)
-		}
-	default:
-		return a.fail(fmt.Errorf("unsupported self command %s", action), 2)
-	}
-	code := a.runReleaseRequest(ctx, o, engine, req, store)
-	if code == 0 && !o.DryRun && action == "uninstall" {
-		for _, owned := range removeShims {
-			if err := shim.Remove(filepath.Join(cfg.Paths.Data, "shims"), owned.name, owned.path, owned.backend); err != nil {
-				return a.fail(fmt.Errorf("self deactivated; shim cleanup pending: %w", err), 1)
-			}
-		}
-	}
-	if code == 0 && !o.DryRun && !o.JSON && action == "uninstall" {
-		fmt.Fprintln(a.Out, "Self installation deactivated. Verified recovery payloads and user state retained.")
 	}
 	return code
 }

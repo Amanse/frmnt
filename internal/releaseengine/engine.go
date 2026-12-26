@@ -154,6 +154,22 @@ func (e Engine) Status(ctx context.Context) (Result, error) {
 	return e.Preview(ctx, Request{Kind: "status"})
 }
 
+// HasPendingTransaction reports whether an interrupted release transaction
+// journal exists, without evaluating unrelated manifest declarations.
+func (e Engine) HasPendingTransaction(ctx context.Context) (bool, error) {
+	if err := e.validatePaths(); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	pending, err := e.readJournal()
+	if err != nil {
+		return false, err
+	}
+	return pending != nil, nil
+}
+
 // WithTransactionLock serializes release-store collection with manifest
 // publication and staging. A pending transaction might still reference an
 // inactive generation, so collection must refuse it until recovery finishes.
@@ -187,6 +203,93 @@ func (e Engine) WithTransactionLock(ctx context.Context, fn func() error) error 
 		return err
 	}
 	return fn()
+}
+
+// PurgeSelfTransaction serializes optional legacy self deactivation and store
+// purge under a single release transaction lock. It refuses to proceed while an
+// unrelated release transaction journal is pending recovery.
+func (e Engine) PurgeSelfTransaction(ctx context.Context, deactivate bool, beforeDeactivate func() error, after func() error) error {
+	if after == nil {
+		return errors.New("release purge action is required")
+	}
+	if e.Store == nil {
+		return errors.New("release store is required")
+	}
+	if err := e.validatePaths(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := e.prepareStateDir(); err != nil {
+		return err
+	}
+	if err := e.checkLock(); err != nil {
+		return err
+	}
+	lock, err := state.Acquire(ctx, e.lockPath())
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	pending, err := e.readJournal()
+	if err != nil {
+		return err
+	}
+	if pending != nil {
+		return errors.New("self purge is blocked by a pending release transaction; run apply --github to recover it first")
+	}
+	if deactivate {
+		if beforeDeactivate != nil {
+			if err := beforeDeactivate(); err != nil {
+				return err
+			}
+		}
+		req, err := normalizedRequest(Request{
+			Kind:             "uninstall",
+			Repo:             selfRepo,
+			AllowSelf:        true,
+			AllowSelfRemoval: true,
+		})
+		if err != nil {
+			return err
+		}
+		s, err := e.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		p, err := e.plan(ctx, req, s)
+		if err != nil {
+			return err
+		}
+		for _, a := range p.result.Actions {
+			if a.Kind == "blocked" || a.Kind == "unresolved" {
+				return fmt.Errorf("release %s: %s", a.Repo, a.Reason)
+			}
+		}
+		if p.transaction.changed() {
+			if err := e.validateTransaction(p.transaction); err != nil {
+				return err
+			}
+			if err := e.compareBefore(ctx, p.transaction); err != nil {
+				return err
+			}
+			if err := e.publishJournal(p.transaction); err != nil {
+				return err
+			}
+			if err := e.finish(ctx, p.transaction); err != nil {
+				aborted := e.abortBefore(ctx, p.transaction)
+				if aborted {
+					return err
+				}
+				return fmt.Errorf("release transaction is pending recovery: %w", err)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return after()
 }
 
 func (e Engine) Run(ctx context.Context, request Request) (Result, error) {

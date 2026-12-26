@@ -213,7 +213,10 @@ func (a App) Run(ctx context.Context, args []string) int {
 	if err = cfg.Validate(); err != nil {
 		return a.fail(err, 2)
 	}
-	if o.Command == "self" || o.Command == "env" || o.Kind == "github" {
+	if o.Command == "self" {
+		return a.selfCommand(ctx, cfg, o)
+	}
+	if o.Command == "env" || o.Kind == "github" {
 		return a.releaseCommand(ctx, cfg, o)
 	}
 	if o.Command == "--version" {
@@ -403,7 +406,7 @@ func (a App) help() {
 		{"browse [QUERY]", "Interactively search, install, and uninstall packages"},
 		{"install / uninstall", "Declare or remove packages"},
 		{"install --github", "Declare a verified GitHub release package"},
-		{"self", "Install, upgrade, rollback, uninstall or purge frmnt itself"},
+		{"self", "Install, upgrade, inspect or uninstall frmnt via its Homebrew tap"},
 		{"env", "Print the release-package PATH setup"},
 		{"exec / x", "Run formula tools temporarily"},
 		{"run / shell", "Registered project environment"},

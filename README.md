@@ -4,13 +4,14 @@
 
 ## Install
 
-On Apple Silicon macOS, paste this to install the latest signed release with self-management:
+On Apple Silicon macOS, install the first-party Homebrew tap formula:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Amanse/frmnt/main/install.sh | sh
+brew tap Amanse/frmnt
+brew install Amanse/frmnt/frmnt
 ```
 
-The installer independently verifies the release manifest with the embedded Ed25519 public key, checks the exact signed archive size and SHA-256, and only then extracts and runs `frmnt self install`. This requires OpenSSL 3 or newer, or Apple Command Line Tools/Xcode with CryptoKit. The script itself is obtained from the trusted repository. Paste the printed line to activate `frmnt` in the current shell, and add it to `~/.zshrc` (or your shell startup file) to keep it on `PATH` in new shells. The installer honors XDG paths and an absolute `FRMNT_CONFIG` environment variable for a custom configuration file. Subsequent commands must use `frmnt --config PATH ...` for that custom file.
+Once installed, manage `frmnt` itself through the Homebrew tap with `frmnt self`:
 
 ```sh
 frmnt self status
@@ -18,22 +19,14 @@ frmnt self upgrade --dry-run
 frmnt self upgrade
 ```
 
-The installer is plain POSIX shell at [install.sh](install.sh); inspect it before running if you prefer. To build from source with Go 1.26.8 and the macOS Command Line Tools (SQLite uses CGO):
+To build from source with Go 1.26.8 and the macOS Command Line Tools (SQLite uses CGO):
 
 ```sh
 go build -trimpath -o bin/frmnt ./cmd/frmnt
 ./bin/frmnt version
 ```
 
-Alternatively, install the first-party Homebrew formula. Homebrew manages the `frmnt` executable and its updates:
-
-```sh
-brew tap Amanse/frmnt
-brew install Amanse/frmnt/frmnt
-brew upgrade Amanse/frmnt/frmnt
-```
-
-The [Homebrew distribution procedure](docs/HOMEBREW-PACKAGING.md) documents tap generation, verification and release automation. For manual signed bootstrap and recovery details, see [Manage frmnt itself](#manage-frmnt-itself).
+The [Homebrew distribution procedure](docs/HOMEBREW-PACKAGING.md) documents tap generation, verification and release automation. See [Manage frmnt itself](#manage-frmnt-itself) for tap self-management and cleanup of legacy GitHub self-installations.
 
 ## What frmnt does
 
@@ -181,28 +174,18 @@ Use `--github-auth gh` with an existing GitHub CLI session or `--github-auth env
 
 ### Manage frmnt itself
 
-The [installer](#install) is the recommended way to bootstrap a self-managed installation. It verifies the signed release before extraction, then runs `frmnt self install` and prints the full-path activation line.
+`frmnt self` manages the first-party Homebrew tap formula (`Amanse/frmnt/frmnt`):
 
 ```sh
-eval "$("$HOME/.local/share/frmnt/releases/global/bin/frmnt" env)"
 frmnt self status
+frmnt self install
 frmnt self upgrade
-frmnt self rollback
 frmnt self uninstall
 ```
 
-Self-management verifies a maintainer-signed release manifest, stages immutable payloads, checks candidate version and compatibility, migrates the stable launcher atomically, and retains verified recovery versions. Ordinary apply, uninstall and collection protect the manager.
+`frmnt self install` taps `Amanse/frmnt`, grants explicit item trust for `Amanse/frmnt/frmnt`, installs the prebuilt release formula, and declares `tap 'amanse/frmnt'` and `brew 'amanse/frmnt/frmnt', trusted: true` in your Brewfile when using the Homebrew backend. `frmnt self upgrade` refreshes Homebrew metadata and upgrades the formula in place; ordinary `frmnt upgrade` keeps the running native `frmnt` package protected and directs you to `frmnt self upgrade`. `frmnt self uninstall` removes the formula, cleans up verified `frmnt`-owned shims pointing to it, and removes its Brewfile declaration.
 
-For a manual or offline bootstrap, obtain a trusted copy of `install.sh` from the repository and download `frmnt_0.2.5_darwin_arm64.tar.gz`, `release-manifest.json`, and `release-manifest.sig` from the release into the same directory. Verify the signed release before extracting the executable.
-
-```sh
-FRMNT_VERSION=v0.2.5 sh ./install.sh --verify-only "$PWD"
-tar -xzf frmnt_0.2.5_darwin_arm64.tar.gz
-./frmnt self install --from "$PWD/frmnt_0.2.5_darwin_arm64.tar.gz" --yes
-eval "$("$PWD/frmnt" env)"
-```
-
-Explicit self uninstall deactivates frmnt and its verified owned shims, preserving user state and recovery files. It requires `--keep-packages` when other release packages remain. To reclaim inactive self recovery payloads and their unreferenced archives, use an independently verified bootstrap outside the store to run `./frmnt self purge --dry-run` followed by `./frmnt self purge --yes`. Purge preserves the signed replay-protection record and unrelated user state. See the [maintainer release procedure](docs/SELF-RELEASE.md).
+If you previously installed `frmnt` using the older GitHub release self-installer, run `frmnt self purge --dry-run` followed by `frmnt self purge` from your Homebrew-installed `frmnt` to deactivate the legacy entry and reclaim old recovery payloads while keeping unrelated GitHub release packages and user state intact. See [docs/HOMEBREW-PACKAGING.md](docs/HOMEBREW-PACKAGING.md) and [docs/SELF-RELEASE.md](docs/SELF-RELEASE.md) for signed release verification details.
 
 ## Configuration
 

@@ -479,7 +479,7 @@ func (s Store) inspectCleanup(ctx context.Context, ignored map[string]bool) (cle
 	return v, nil
 }
 
-func (v cleanupInventory) archivePlan(excluding map[string]bool, selected map[string]bool) ArchiveCollection {
+func (v cleanupInventory) archivePlan(excluding map[string]bool, selected map[string]bool, ignoreActiveSelf bool) ArchiveCollection {
 	out := emptyArchiveCollection()
 	protected := map[string]bool{}
 	for path, r := range v.generations {
@@ -488,6 +488,9 @@ func (v cleanupInventory) archivePlan(excluding map[string]bool, selected map[st
 		}
 	}
 	for _, r := range v.index.Packages {
+		if ignoreActiveSelf && r.IsSelf() {
+			continue
+		}
 		protected[r.SHA256] = true
 	}
 	for _, l := range v.leases {
@@ -561,7 +564,7 @@ func (s Store) archiveGC(ctx context.Context, preview bool) (ArchiveCollection, 
 	if err != nil {
 		return out, err
 	}
-	plan := v.archivePlan(nil, nil)
+	plan := v.archivePlan(nil, nil, false)
 	if preview {
 		return plan, nil
 	}
@@ -983,13 +986,20 @@ func (s Store) purgeTarget(ctx context.Context, r purgeRecord) error {
 }
 
 func (s Store) PreviewSelfPurge(ctx context.Context, runningExecutable string) (SelfPurgeResult, error) {
-	return s.selfPurge(ctx, runningExecutable, true)
-}
-func (s Store) PurgeSelf(ctx context.Context, runningExecutable string) (SelfPurgeResult, error) {
-	return s.selfPurge(ctx, runningExecutable, false)
+	return s.selfPurge(ctx, runningExecutable, true, false)
 }
 
-func (s Store) selfPurge(ctx context.Context, runningExecutable string, preview bool) (SelfPurgeResult, error) {
+// PreviewSelfPurgeProjected validates the full purge plan as if an active
+// legacy self installation were deactivated first, without mutating anything.
+func (s Store) PreviewSelfPurgeProjected(ctx context.Context, runningExecutable string) (SelfPurgeResult, error) {
+	return s.selfPurge(ctx, runningExecutable, true, true)
+}
+
+func (s Store) PurgeSelf(ctx context.Context, runningExecutable string) (SelfPurgeResult, error) {
+	return s.selfPurge(ctx, runningExecutable, false, false)
+}
+
+func (s Store) selfPurge(ctx context.Context, runningExecutable string, preview bool, allowActiveSelf bool) (SelfPurgeResult, error) {
 	out := emptySelfPurge()
 	if !filepath.IsAbs(runningExecutable) {
 		return out, errors.New("self purge requires an external bootstrap executable")
@@ -1046,7 +1056,8 @@ func (s Store) selfPurge(ctx context.Context, runningExecutable string, preview 
 	if err != nil {
 		return out, err
 	}
-	if selfOf(v.index) != nil {
+	activeSelf := selfOf(v.index)
+	if activeSelf != nil && !allowActiveSelf {
 		return out, errors.New("deactivate the active frmnt installation before self purge")
 	}
 	for _, l := range v.leases {
@@ -1059,6 +1070,14 @@ func (s Store) selfPurge(ctx context.Context, runningExecutable string, preview 
 	water, err := s.selfWatermark()
 	if err != nil {
 		return out, err
+	}
+	if activeSelf != nil {
+		if water == nil || activeSelf.SelfSequence() > water.SelfSequence() {
+			copy := *activeSelf
+			water = &copy
+		} else if activeSelf.SelfSequence() == water.SelfSequence() && !sameSelfAsset(*activeSelf, *water) {
+			return out, errors.New("conflicting activated self releases")
+		}
 	}
 	for _, r := range v.retirements {
 		if !r.IsSelf() {
@@ -1074,7 +1093,13 @@ func (s Store) selfPurge(ctx context.Context, runningExecutable string, preview 
 	if water != nil {
 		out.HighWater = water.SelfSequence()
 	}
-	keepLauncher := len(v.index.Packages) > 0 || len(v.leases) > 0
+	keepLauncher := len(v.leases) > 0
+	for _, pkg := range v.index.Packages {
+		if !pkg.IsSelf() {
+			keepLauncher = true
+			break
+		}
+	}
 	for path, receipt := range v.generations {
 		if !receipt.Release.IsSelf() {
 			keepLauncher = true
@@ -1136,12 +1161,12 @@ func (s Store) selfPurge(ctx context.Context, runningExecutable string, preview 
 				}
 			}
 		}
-		out.Archives = v.archivePlan(planned, selected)
+		out.Archives = v.archivePlan(planned, selected, allowActiveSelf)
 		return out, nil
 	}
 	// Plan everything before the first write or deletion. Durable metadata
 	// permits idempotent continuation after any interrupted filesystem step.
-	plan := v.archivePlan(planned, selected)
+	plan := v.archivePlan(planned, selected, false)
 	if err = s.writeSelfWatermark(water); err != nil {
 		return emptySelfPurge(), err
 	}
